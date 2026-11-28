@@ -894,7 +894,10 @@ impl ParallelQueryExecutor {
         plan: &QueryPlan,
         cancel: Option<&CancelToken>,
     ) -> Result<Option<Vec<(String, RowRef)>>> {
-        let Some(limit) = plan.limit else { return Ok(None) };
+        // Unbounded filtered scans are the common full-scan shape. Treat them
+        // as an unlimited page so rejected rows are never materialised as
+        // (String, Pointer) pairs; the shape gate below is unchanged.
+        let limit = plan.limit.unwrap_or(usize::MAX);
         if !Self::residual_filter_eligible(plan) {
             return Ok(None);
         }
