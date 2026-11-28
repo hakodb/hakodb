@@ -85,6 +85,36 @@ fn fused_projected_page_matches_decoded_reference() {
 }
 
 #[test]
+fn projected_sidecar_invalidates_on_patch() {
+    let d = dir("sidecar");
+    let db = open(&d);
+    db.create_index("records", "name").expect("index");
+    assert!(db.await_quiescent(std::time::Duration::from_secs(30)));
+
+    let q = Query::new("records")
+        .where_filter("name", Operator::Eq, Value::String("name-7".into()))
+        .limit(10);
+
+    let before = projected(&db, &q);
+    assert!(!before.is_empty(), "sidecar seed query returned no rows");
+    let target = before[0].0.clone();
+    db.patch(
+        "records",
+        &target,
+        vec![("key".into(), Value::String("patched".into()))],
+    )
+    .expect("patch");
+
+    let after = projected(&db, &q);
+    assert_eq!(
+        after.iter().find(|(id, _)| id == &target).map(|(_, v)| v.clone()),
+        Some(Some(Value::String("patched".into()))),
+        "stale sidecar entry survived patch"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn declined_projected_shape_keeps_its_rows() {
     let d = dir("declined");
     let db = open(&d);

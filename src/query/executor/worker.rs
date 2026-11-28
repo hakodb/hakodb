@@ -149,10 +149,20 @@ pub fn run_task_projected(task: QueryTask) -> Vec<(String, Vec<(String, Value)>)
     let optimized_plan = prepare_optimized_plan(&task.plan);
 
     for (id, pointer) in task.docs {
+        if optimized_plan.filters_satisfied_by_index
+            && optimized_plan.or_groups.is_empty()
+            && optimized_plan.elem_match.is_empty()
+        {
+            if let Some(cached) = storage_guard.projected_sidecar_get(&id, &optimized_plan.projection) {
+                out.push((id, cached));
+                continue;
+            }
+        }
         // ponytail: shared read â€” the projected match borrows, no clone.
         if let Ok(Some(bytes)) = storage_guard.read_pointer_shared(&pointer) {
             // HIGH PERFORMANCE: Single-pass filtering and partial decoding.
             if let Some(fields) = unified_match_projected(&id, &bytes, &optimized_plan) {
+                storage_guard.projected_sidecar_put(&id, &fields);
                 out.push((id, fields));
             }
         }
