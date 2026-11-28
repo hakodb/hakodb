@@ -1622,6 +1622,13 @@ impl ParallelQueryExecutor {
         {
             return None;
         }
+        struct AggEntry {
+            op: AggregateOp,
+            key: String,
+            aux: Option<String>,
+            out: Option<String>,
+        }
+
         let targets: Vec<&str> = ops
             .iter()
             .filter_map(|op| match op {
@@ -1635,6 +1642,42 @@ impl ParallelQueryExecutor {
         if targets.is_empty() {
             return None;
         }
+        // Hoist result-key strings and op matching out of the per-row loop.
+        // Fold order and key bytes stay byte-for-byte identical.
+        let planned: Vec<Vec<AggEntry>> = targets
+            .iter()
+            .map(|target| {
+                ops.iter()
+                    .filter_map(|op| match op {
+                        AggregateOp::Sum(field) if field == target => Some(AggEntry {
+                            op: op.clone(),
+                            key: format!("sum_{target}"),
+                            aux: None,
+                            out: None,
+                        }),
+                        AggregateOp::Avg(field) if field == target => Some(AggEntry {
+                            op: op.clone(),
+                            key: format!("avg_tmp_{target}"),
+                            aux: Some(format!("avg_cnt_{target}")),
+                            out: Some(format!("avg_{target}")),
+                        }),
+                        AggregateOp::Min(field) if field == target => Some(AggEntry {
+                            op: op.clone(),
+                            key: format!("min_{target}"),
+                            aux: None,
+                            out: None,
+                        }),
+                        AggregateOp::Max(field) if field == target => Some(AggEntry {
+                            op: op.clone(),
+                            key: format!("max_{target}"),
+                            aux: None,
+                            out: None,
+                        }),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect();
         let mut values: HashMap<&str, Value> = HashMap::new();
         for filter in &plan.filters {
             if filter.op != crate::query::filter::Operator::Eq {
@@ -1672,15 +1715,16 @@ impl ParallelQueryExecutor {
             let range =
                 crate::index::composite::range_builder::build_prefix_range(&idx.definition, &prefix_values);
             let wants_count = ops.iter().any(|op| matches!(op, AggregateOp::Count));
+            let count_key = "count".to_string();
             let mut res: HashMap<String, f64> = HashMap::new();
             for (key, _) in idx.tree.range((
                 std::ops::Bound::Included(range.start),
                 std::ops::Bound::Included(range.end),
             )) {
                 if wants_count {
-                    *res.entry("count".to_string()).or_insert(0.0) += 1.0;
+                    *res.entry(count_key.clone()).or_insert(0.0) += 1.0;
                 }
-                for target in &targets {
+                for (target, entries) in targets.iter().zip(&planned) {
                     let Some(num) = decode_composite_numeric(
                         &idx.definition,
                         key,
@@ -1689,35 +1733,40 @@ impl ParallelQueryExecutor {
                     ) else {
                         continue;
                     };
-                    for op in ops {
-                        match op {
+                    for entry in entries {
+                        match &entry.op {
                             AggregateOp::Count => {}
-                            AggregateOp::Sum(field) if field == target => {
-                                *res.entry(format!("sum_{target}")).or_insert(0.0) += num;
+                            AggregateOp::Sum(_) => {
+                                *res.entry(entry.key.clone()).or_insert(0.0) += num;
                             }
-                            AggregateOp::Avg(field) if field == target => {
-                                *res.entry(format!("avg_tmp_{target}")).or_insert(0.0) += num;
-                                *res.entry(format!("avg_cnt_{target}")).or_insert(0.0) += 1.0;
+                            AggregateOp::Avg(_) => {
+                                *res.entry(entry.key.clone()).or_insert(0.0) += num;
+                                let cnt = entry.aux.as_ref().expect("avg aux key");
+                                *res.entry(cnt.clone()).or_insert(0.0) += 1.0;
                             }
-                            AggregateOp::Min(field) if field == target => {
-                                let entry = res.entry(format!("min_{target}")).or_insert(num);
-                                *entry = entry.min(num);
+                            AggregateOp::Min(_) => {
+                                let slot = res.entry(entry.key.clone()).or_insert(num);
+                                *slot = slot.min(num);
                             }
-                            AggregateOp::Max(field) if field == target => {
-                                let entry = res.entry(format!("max_{target}")).or_insert(num);
-                                *entry = entry.max(num);
+                            AggregateOp::Max(_) => {
+                                let slot = res.entry(entry.key.clone()).or_insert(num);
+                                *slot = slot.max(num);
                             }
-                            _ => {}
                         }
                     }
                 }
             }
-            for target in &targets {
-                let tmp_key = format!("avg_tmp_{target}");
-                if let Some(sum) = res.remove(&tmp_key) {
-                    let count = res.remove(&format!("avg_cnt_{target}")).unwrap_or(0.0);
-                    if count > 0.0 {
-                        res.insert(format!("avg_{target}"), sum / count);
+            for entries in &planned {
+                for entry in entries {
+                    if let AggregateOp::Avg(_) = &entry.op {
+                        if let Some(sum) = res.remove(&entry.key) {
+                            let cnt = entry.aux.as_ref().expect("avg aux key");
+                            let count = res.remove(cnt).unwrap_or(0.0);
+                            if count > 0.0 {
+                                let out = entry.out.as_ref().expect("avg out key");
+                                res.insert(out.clone(), sum / count);
+                            }
+                        }
                     }
                 }
             }
