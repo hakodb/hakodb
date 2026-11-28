@@ -15,6 +15,7 @@ use super::segment::Segment;
 use super::wal::{Wal, WalOp};
 use crossbeam_channel::Sender as CrossbeamSender;
 use crate::document::hako_doc::HakoDoc;
+use crate::document::value::Value;
 
 /// Successful narrow-lock tier merges since process start: test
 /// tripwire (a compaction race test that never merges is vacuous) and
@@ -128,7 +129,15 @@ pub struct StorageEngine {
     // pub(crate) in_flight_blob_bytes: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) blob_flush_queue: std::collections::VecDeque<BlobWork>, 
     pub(crate) total_pending_blob_bytes: std::sync::atomic::AtomicUsize,
+    /// Lazy projected-field cache for covering scans. Only top-level
+    /// `key`/`score` are stored; every pointer update invalidates the entry.
+    projected_sidecar: parking_lot::Mutex<HashMap<String, HashMap<String, Value>>>,
+    projected_sidecar_ready: std::sync::atomic::AtomicBool,
 }
+
+/// Upper bound for the lazy sidecar. Coarse clear on overflow keeps the
+/// steady-state map bounded without an eviction worker.
+const PROJECTED_SIDECAR_CAP: usize = 4096;
 
 impl StorageEngine {
     pub fn open(
@@ -244,6 +253,8 @@ impl StorageEngine {
             logical_name,
             blob_flush_queue: std::collections::VecDeque::with_capacity(1024),
             total_pending_blob_bytes: std::sync::atomic::AtomicUsize::new(0),
+            projected_sidecar: parking_lot::Mutex::new(HashMap::new()),
+            projected_sidecar_ready: std::sync::atomic::AtomicBool::new(false),
         };
 
         let engine_wal_ops_replayed = engine.recover()?;
@@ -354,6 +365,47 @@ impl StorageEngine {
         n
     }
 
+    /// Serve a projected row without a pointer read or document decode.
+    /// Fail-closed: any field outside the cached hot set falls through.
+    pub(crate) fn projected_sidecar_get(
+        &self,
+        id: &str,
+        fields: &[String],
+    ) -> Option<Vec<(String, Value)>> {
+        if fields.iter().any(|f| !matches!(f.as_str(), "key" | "score")) {
+            return None;
+        }
+        if !self.projected_sidecar_ready.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let sidecar = self.projected_sidecar.lock();
+        let cached = sidecar.get(id)?;
+        let mut out = Vec::with_capacity(fields.len());
+        for field in fields {
+            if field == "id" {
+                continue;
+            }
+            out.push((field.clone(), cached.get(field)?.clone()));
+        }
+        Some(out)
+    }
+
+    /// Populate the sidecar from a decoded projected row.
+    pub(crate) fn projected_sidecar_put(&self, id: &str, fields: &[(String, Value)]) {
+        if !fields.iter().all(|(k, _)| matches!(k.as_str(), "key" | "score")) {
+            return;
+        }
+        let mut sidecar = self.projected_sidecar.lock();
+        if sidecar.len() >= PROJECTED_SIDECAR_CAP && !sidecar.contains_key(id) {
+            sidecar.clear();
+        }
+        let entry = sidecar.entry(id.to_string()).or_default();
+        for (key, value) in fields {
+            entry.insert(key.clone(), value.clone());
+        }
+        self.projected_sidecar_ready.store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Bulk replay path: map insert + inlined-bytes accounting only.
     /// Skips `sorted_keys` maintenance AND live-count churn — `recover()`
     /// rebuilds both once afterwards. Routing replay through the regular
@@ -361,6 +413,11 @@ impl StorageEngine {
     /// per op. Old-pointer bytes ARE unaccounted (overwrites during
     /// replay must net out, or the snapshot heuristic misfires).
     fn update_index_entry_nosort(&mut self, key: String, new_pointer: Pointer) {
+        let mut sidecar = self.projected_sidecar.lock();
+        sidecar.remove(&key);
+        if sidecar.is_empty() {
+            self.projected_sidecar_ready.store(false, std::sync::atomic::Ordering::Release);
+        }
         match &new_pointer {
             Pointer::Inlined(d) => { self.inlined_bytes += d.len(); }
             Pointer::BlobPendingData { skeleton, .. } => { self.inlined_bytes += skeleton.len(); }
@@ -379,6 +436,11 @@ impl StorageEngine {
     /// update. The sorted-keys view is maintained by the caller: immediate
     /// in [`Self::update_index_entry`], batched in the deferred path.
     fn apply_pointer(&mut self, key: &str, new_pointer: Option<&Pointer>) {
+        let mut sidecar = self.projected_sidecar.lock();
+        sidecar.remove(key);
+        if sidecar.is_empty() {
+            self.projected_sidecar_ready.store(false, std::sync::atomic::Ordering::Release);
+        }
         let new_is_live = matches!(new_pointer, Some(p) if !matches!(p, Pointer::Deleted { .. }));
         // 1. Perform the map operation once.
         // .insert() returns the previous value if it existed.
@@ -774,6 +836,8 @@ impl StorageEngine {
         }
         self.index.clear();
         self.sorted_keys.clear();
+        self.projected_sidecar.lock().clear();
+        self.projected_sidecar_ready.store(false, std::sync::atomic::Ordering::Release);
         self.inlined_bytes = self.inlined_bytes.saturating_sub(inlined_bytes);
         if let Some(count) = self.collection_counts.get_mut(&self.logical_name) {
             *count = count.saturating_sub(removed);

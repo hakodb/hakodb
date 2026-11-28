@@ -2246,9 +2246,19 @@ impl ParallelQueryExecutor {
 
             for (id, pointer) in docs_to_process {
                 Self::check_cancel(cancel)?;
+                if plan.filters_satisfied_by_index
+                    && plan.or_groups.is_empty()
+                    && plan.elem_match.is_empty()
+                {
+                    if let Some(cached) = storage_guard.projected_sidecar_get(&id, &plan.projection) {
+                        results.push((id, cached));
+                        continue;
+                    }
+                }
                 // ponytail: shared read — projected match borrows, no clone.
                 if let Ok(Some(bytes)) = storage_guard.read_pointer_shared(&pointer) {
                     if let Some(mut fields) = crate::query::executor::worker::unified_match_projected(&id, &bytes, &optimized_plan) {
+                        storage_guard.projected_sidecar_put(&id, &fields);
                         if let Some(ref manager) = blob_manager {
                             for (_, val) in fields.iter_mut() {
                                 if let Value::BlobLink { offset, len } = *val {
