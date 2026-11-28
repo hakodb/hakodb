@@ -123,6 +123,28 @@ fn residual_page_matches_decode_then_filter_then_slice() {
 }
 
 #[test]
+fn unbounded_full_scan_matches_explicit_page() {
+    let db = seed("unbounded");
+
+    let expected = shape(
+        &db,
+        Query::new("records")
+            .where_filter("name", Operator::Eq, Value::String("name-7".into()))
+            .limit(1000),
+        "reference",
+    );
+    assert!(expected.len() > 100, "need enough matches for an unbounded page");
+
+    let got = shape(
+        &db,
+        Query::new("records")
+            .where_filter("name", Operator::Eq, Value::String("name-7".into())),
+        "unbounded",
+    );
+    assert_eq!(got, expected, "unbounded full scan must match explicit page");
+}
+
+#[test]
 fn pages_without_order_match_reference_prefix() {
     let db = seed("nonorder");
 
