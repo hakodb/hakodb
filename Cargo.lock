@@ -622,7 +622,7 @@ dependencies = [
 
 [[package]]
 name = "hakodb"
-version = "0.23.33"
+version = "0.23.34"
 dependencies = [
  "bincode",
  "cbindgen",

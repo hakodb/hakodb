@@ -2187,6 +2187,28 @@ impl ParallelQueryExecutor {
             }
         }
 
+        // Mirror the decoded path: order-satisfied, index-satisfied range
+        // scans can skip the offset while walking the range. Otherwise the
+        // projected lane materialised every skipped prefix entry and then
+        // drained it — pure work for a page the caller never sees.
+        let mut offset_to_apply_later = match plan.scan {
+            ScanType::SortedKeys { .. } => 0,
+            _ => plan.offset.unwrap_or(0),
+        };
+        let can_push_offset = offset_to_apply_later > 0
+            && (plan.order_by.is_empty() || plan.order_by_satisfied)
+            && plan.filters_satisfied_by_index
+            && plan.or_groups.is_empty()
+            && plan.elem_match.is_empty()
+            && !plan.has_cursor_bounds
+            && matches!(
+                plan.scan,
+                ScanType::SecondaryIndexRange { .. } | ScanType::CompositeIndexRange { .. }
+            );
+        if can_push_offset {
+            offset_to_apply_later = 0;
+        }
+
         let docs: Vec<(String, Pointer)> = {
             // Explicitly set the type
             let storage = storage_arc.read().unwrap();
@@ -2197,7 +2219,7 @@ impl ParallelQueryExecutor {
                 &plan.collection,
                 plan.scan_limit,
                 plan.offset,
-                false,
+                can_push_offset,
             )?
         };
 
@@ -2232,8 +2254,7 @@ impl ParallelQueryExecutor {
 
         // Apply Offset/Limit to Index results early if satisfied
         let mut docs_to_process = docs;
-        let mut offset_to_apply_later = plan.offset.unwrap_or(0);
-        if plan.order_by_satisfied && offset_to_apply_later > 0 {
+        if !can_push_offset && plan.order_by_satisfied && offset_to_apply_later > 0 {
             let skip = offset_to_apply_later.min(docs_to_process.len());
             docs_to_process.drain(0..skip);
             offset_to_apply_later = 0;
