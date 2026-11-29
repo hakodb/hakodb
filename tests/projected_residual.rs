@@ -152,6 +152,41 @@ fn projected_offset_pages_match_decoded_with_key_index() {
 }
 
 #[test]
+fn projected_postfilter_range_page_matches_decoded() {
+    let d = dir("postfilter");
+    let db = open(&d);
+    db.create_index("records", "key").expect("key index");
+    assert!(db.await_quiescent(std::time::Duration::from_secs(30)));
+
+    let mut q = Query::new("records")
+        .where_filter("name", Operator::Eq, Value::String("name-7".into()));
+    q.order_by.push(hakodb::query::order::OrderBy {
+        field: "key".into(),
+        ascending: true,
+    });
+    q.limit = Some(100);
+
+    let decoded: Vec<(String, Option<Value>, Option<Value>)> = db
+        .query(q.clone())
+        .expect("decoded")
+        .into_iter()
+        .map(|(id, doc)| (id, doc.get("key").cloned(), doc.get("score").cloned()))
+        .collect();
+    let projected: Vec<(String, Option<Value>, Option<Value>)> = db
+        .query_projected(q, &["key".to_string(), "score".to_string()])
+        .expect("projected")
+        .into_iter()
+        .map(|(id, fields)| {
+            let key = fields.iter().find(|(k, _)| k == "key").map(|(_, v)| v.clone());
+            let score = fields.iter().find(|(k, _)| k == "score").map(|(_, v)| v.clone());
+            (id, key, score)
+        })
+        .collect();
+    assert_eq!(projected, decoded, "post-filter range page must match decoded");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn declined_projected_shape_keeps_its_rows() {
     let d = dir("declined");
     let db = open(&d);
