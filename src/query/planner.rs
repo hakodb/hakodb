@@ -408,7 +408,7 @@ impl QueryPlanner {
         // yielded with a WORSE plan (full prefix materialization, no limit
         // pushdown, per-doc filter re-verify). P6 takes them instead.
         if use_index_heuristic && !yield_to_secondary {
-            if let Some(range_scan) = Self::try_plan_composite_range(query, indexes) {
+            if let Some(range_scan) = Self::try_plan_composite_range(query, indexes, None) {
                 let filters_done =
                     Self::composite_scan_filters_satisfied(query, &range_scan, indexes);
                 return Self::make_plan(
@@ -866,7 +866,14 @@ impl QueryPlanner {
             range_query.filters = query.filters.iter()
                 .filter(|f| fields.iter().any(|idx_f| idx_f.field == f.field))
                 .cloned().collect();
-            if let Some(scan) = Self::try_plan_composite_range(&range_query, indexes) {
+            // Build the range from THIS composite. Re-selecting by iteration
+            // order can pick (score,key) after (tenant,score) was validated,
+            // dropping the tenant prefix and returning a wrong row set.
+            if let Some(scan) = Self::try_plan_composite_range(
+                &range_query,
+                indexes,
+                Some(idx.definition.id),
+            ) {
                 return Some((scan, order_ok));
             }
         }
@@ -912,7 +919,11 @@ impl QueryPlanner {
         })
     }
 
-    fn try_plan_composite_range(query: &Query, indexes: &IndexManager) -> Option<ScanType> {
+    fn try_plan_composite_range(
+        query: &Query,
+        indexes: &IndexManager,
+        preferred_id: Option<u32>,
+    ) -> Option<ScanType> {
 
         let is_point_lookup = |f: &crate::query::filter::Filter| {
             matches!(f.op, Operator::Eq) ||
@@ -937,6 +948,9 @@ impl QueryPlanner {
         let range_field = range_filters.first().map(|f| f.field.as_str());
 
         for idx in indexes.indexes_for_collection(&query.collection) {
+            if preferred_id.is_some_and(|id| idx.definition.id != id) {
+                continue;
+            }
             if !Self::composite_def_usable(&idx.definition, query) {
                 continue;
             }
@@ -1172,6 +1186,12 @@ mod tests {
         m.create_secondary_index("bench", "score");
         m.create_index(CompositeIndexDefinition::new("bench").with_fields(vec![
             ("category".to_string(), SortDirection::Asc),
+            ("key".to_string(), SortDirection::Asc),
+        ]));
+        // The order-field-only composite must not be selected after the
+        // valid prefix composite has already been validated.
+        m.create_index(CompositeIndexDefinition::new("bench").with_fields(vec![
+            ("score".to_string(), SortDirection::Asc),
             ("key".to_string(), SortDirection::Asc),
         ]));
         m.create_index(CompositeIndexDefinition::new("bench").with_fields(vec![
