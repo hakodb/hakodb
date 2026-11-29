@@ -115,6 +115,43 @@ fn projected_sidecar_invalidates_on_patch() {
 }
 
 #[test]
+fn projected_offset_pages_match_decoded_with_key_index() {
+    let d = dir("offset-push");
+    let db = open(&d);
+    db.create_index("records", "key").expect("key index");
+    assert!(db.await_quiescent(std::time::Duration::from_secs(30)));
+
+    for page in 0..5usize {
+        let mut q = Query::new("records");
+        q.order_by.push(hakodb::query::order::OrderBy {
+            field: "key".into(),
+            ascending: true,
+        });
+        q.limit = Some(50);
+        q.offset = Some(page * 50);
+
+        let decoded: Vec<(String, Option<Value>, Option<Value>)> = db
+            .query(q.clone())
+            .expect("decoded")
+            .into_iter()
+            .map(|(id, doc)| (id, doc.get("key").cloned(), doc.get("score").cloned()))
+            .collect();
+        let projected: Vec<(String, Option<Value>, Option<Value>)> = db
+            .query_projected(q, &["key".to_string(), "score".to_string()])
+            .expect("projected")
+            .into_iter()
+            .map(|(id, fields)| {
+                let key = fields.iter().find(|(k, _)| k == "key").map(|(_, v)| v.clone());
+                let score = fields.iter().find(|(k, _)| k == "score").map(|(_, v)| v.clone());
+                (id, key, score)
+            })
+            .collect();
+        assert_eq!(projected, decoded, "page={page}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn declined_projected_shape_keeps_its_rows() {
     let d = dir("declined");
     let db = open(&d);
