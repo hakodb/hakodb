@@ -2777,7 +2777,7 @@ impl Hako {
             // lock (linearization point for the versioned read). No second
             // bump here â€” this comment is the tombstone for the moved code.
             let t_watch = Instant::now();
-            for (c, e) in work.events { self.notify_watchers(&c, e); }
+            self.notify_watchers_batch(work.events);
             WRITE_STATS.watchers_ns.fetch_add(t_watch.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
 
@@ -5158,11 +5158,22 @@ impl Hako {
     }
 
     pub(crate) fn bump_versions_by_keys(&self, keys: Vec<Arc<str>>) {
+        // Group by bucket first: one lock acquisition per touched bucket
+        // instead of one per document. A key's own version stays unique and
+        // monotonic; only the order across unrelated keys changes.
+        let mut grouped: [Vec<Arc<str>>; 32] = std::array::from_fn(|_| Vec::new());
         for key in keys {
-            // Use a simple hash to pick a bucket
             let bucket = (fxhash::hash64(&key) % 32) as usize;
+            grouped[bucket].push(key);
+        }
+        for (bucket, keys) in grouped.into_iter().enumerate() {
+            if keys.is_empty() {
+                continue;
+            }
             let mut shard = self.doc_versions[bucket].write().unwrap();
-            shard.insert(key, self.global_version.fetch_add(1, Ordering::Relaxed));
+            for key in keys {
+                shard.insert(key, self.global_version.fetch_add(1, Ordering::Relaxed));
+            }
         }
     }
 
@@ -5283,6 +5294,16 @@ impl Hako {
     pub(crate) fn notify_watchers(&self, col: &str, event: ChangeEvent) {
         if let Some(list) = self.listeners.lock().unwrap().get_mut(col) {
             list.retain(|s| s.send(event.clone()).is_ok());
+        }
+    }
+
+    /// Same events in the same order, one lock acquisition per batch.
+    pub(crate) fn notify_watchers_batch(&self, events: Vec<(String, ChangeEvent)>) {
+        let mut listeners = self.listeners.lock().unwrap();
+        for (col, event) in events {
+            if let Some(list) = listeners.get_mut(&col) {
+                list.retain(|s| s.send(event.clone()).is_ok());
+            }
         }
     }
 
