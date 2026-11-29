@@ -945,6 +945,7 @@ impl ParallelQueryExecutor {
                     bytes,
                     &optimized_plan,
                     &keys,
+                    false,
                 ) {
                     return Ok(true);
                 }
@@ -1044,6 +1045,7 @@ impl ParallelQueryExecutor {
                         &bytes,
                         &optimized,
                         &keys,
+                        true,
                     ) {
                         return Ok(true);
                     }
@@ -2149,7 +2151,7 @@ impl ParallelQueryExecutor {
                             return Ok(true);
                         };
                         if !crate::query::executor::worker::matches_filters_view_cached(
-                            id, &bytes, &optimized, &keys,
+                            id, &bytes, &optimized, &keys, false,
                         ) {
                             return Ok(true);
                         }

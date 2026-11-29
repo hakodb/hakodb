@@ -670,29 +670,19 @@ fn elem_match_pass(view: &HakoDocView, plan: &crate::query::plan::QueryPlan) -> 
 ///
 /// Metadata filters, dotted paths and `elemMatch` keep the exact code paths of
 /// `matches_filters_view`.
-pub(crate) fn matches_filters_view_cached(
-    doc_id: &str,
-    bytes: &[u8],
+fn match_preverified_fields<'a, I, K>(
     plan: &crate::query::plan::QueryPlan,
     keys: &crate::query::match_key::MatchKeys,
-) -> bool {
-    let doc_time = i64::from_le_bytes(bytes[2..10].try_into().unwrap_or([0;8]));
-    let mut match_bufs = MatchScratch::take(plan.filters.len(), plan.or_groups.len());
-
-    if !check_metadata_filters(
-        doc_id,
-        doc_time,
-        plan,
-        &mut match_bufs.and_matches,
-        &mut match_bufs.or_group_results,
-    ) {
-        return false;
-    }
-
-    let Some(view) = HakoDocView::new(bytes) else { return false; };
-    for (key, tag, data) in view.iter() {
+    match_bufs: &mut MatchScratch,
+    fields: I,
+) where
+    I: Iterator<Item = (K, u8, &'a [u8])>,
+    K: AsRef<[u8]>,
+{
+    for (key, tag, data) in fields {
+        let key = key.as_ref();
         for (i, f) in plan.filters.iter().enumerate() {
-            if match_bufs.and_matches[i] || key != f.field { continue; }
+            if match_bufs.and_matches[i] || key != f.field.as_bytes() { continue; }
             let Some(expected) = keys.filters.get(i) else { continue };
             if expected.is_empty() { continue; }
             if f.op == Operator::Eq && expected.tag() == Some(tag) {
@@ -710,11 +700,42 @@ pub(crate) fn matches_filters_view_cached(
         for (gi, group) in plan.or_groups.iter().enumerate() {
             if match_bufs.or_group_results[gi] { continue; }
             for f in group {
-                if key == f.field && compare_raw_bytes(tag, data, &f.op, &f.value) {
+                if key == f.field.as_bytes() && compare_raw_bytes(tag, data, &f.op, &f.value) {
                     match_bufs.or_group_results[gi] = true;
                 }
             }
         }
+    }
+}
+
+pub(crate) fn matches_filters_view_cached(
+    doc_id: &str,
+    bytes: &[u8],
+    plan: &crate::query::plan::QueryPlan,
+    keys: &crate::query::match_key::MatchKeys,
+    strict_keys: bool,
+) -> bool {
+    let doc_time = i64::from_le_bytes(bytes[2..10].try_into().unwrap_or([0;8]));
+    let mut match_bufs = MatchScratch::take(plan.filters.len(), plan.or_groups.len());
+
+    if !check_metadata_filters(
+        doc_id,
+        doc_time,
+        plan,
+        &mut match_bufs.and_matches,
+        &mut match_bufs.or_group_results,
+    ) {
+        return false;
+    }
+
+    let Some(view) = HakoDocView::new(bytes) else { return false; };
+    // Byte-safe preverification accepts raw keys: winners are decoded strictly
+    // downstream. Raw egress keeps `iter()` so malformed keys can never leak
+    // into JSON without validation.
+    if strict_keys {
+        match_preverified_fields(plan, keys, &mut match_bufs, view.iter());
+    } else {
+        match_preverified_fields(plan, keys, &mut match_bufs, view.iter_raw());
     }
     apply_dotted_filters(&view, plan, &mut match_bufs.and_matches, &mut match_bufs.or_group_results);
     validate_final_match(plan, &match_bufs.and_matches, &match_bufs.or_group_results)
