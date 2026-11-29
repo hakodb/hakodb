@@ -105,7 +105,7 @@ fn hash_query(q: &Query, indexes: &IndexManager) -> u64 {
     let secondary_range_shape = order_field.map(|field| {
         indexes.secondary.get(&q.collection).is_some_and(|m| m.contains_key(field))
             && !indexes.indexes_for_collection(&q.collection)
-                .any(|idx| idx.definition.fields.first().is_some_and(|f| f.field == field))
+                .any(|idx| idx.definition.fields.iter().any(|f| f.field == field))
     }).unwrap_or(false);
 
     for f in &q.filters {
@@ -244,6 +244,7 @@ mod tests {
     use crate::query::filter::Operator;
     use crate::query::order::OrderBy;
     use crate::document::value::Value;
+    use crate::index::composite::definition::{CompositeIndexDefinition, SortDirection};
     use crate::index::manager::IndexManager;
 
     fn q_active_eq() -> Query {
@@ -288,6 +289,34 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         let p2 = cache.get_or_compute(&q_active_eq(), &idx, 1000, 4, true, true);
         assert!(!Arc::ptr_eq(&p1, &p2));
+    }
+
+    #[test]
+    fn composite_range_threshold_changes_plan_key() {
+        let cache = PlanCache::default();
+        let mut idx = IndexManager::default();
+        idx.create_secondary_index("bench", "score");
+        idx.create_index(CompositeIndexDefinition::new("bench").with_fields(vec![
+            ("tenant".to_string(), SortDirection::Asc),
+            ("score".to_string(), SortDirection::Asc),
+        ]));
+
+        let query = |threshold: i64| {
+            let mut q = Query::new("bench")
+                .where_filter("tenant", Operator::Eq, Value::String("t07".into()));
+            q.filters.push(crate::query::filter::Filter {
+                field: "score".into(),
+                op: Operator::Gte,
+                value: Value::Int(threshold),
+            });
+            q.order_by.push(OrderBy { field: "score".into(), ascending: true });
+            q.limit = Some(100);
+            q
+        };
+
+        let p1 = cache.get_or_compute(&query(100), &idx, 10000, 4, true, true);
+        let p2 = cache.get_or_compute(&query(200), &idx, 10000, 4, true, true);
+        assert!(!Arc::ptr_eq(&p1, &p2), "composite range values must not share a cached plan");
     }
 
     #[test]
