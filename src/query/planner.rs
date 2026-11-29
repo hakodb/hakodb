@@ -837,7 +837,12 @@ impl QueryPlanner {
             let fields = &idx.definition.fields;
             if fields.len() < 2 { continue; }
             // Every field before the order field must have an Eq filter.
-            let order_pos = fields.iter().position(|f| f.field == first_order.field)?;
+            let Some(order_pos) = fields.iter().position(|f| f.field == first_order.field) else {
+                // A different composite may start with the order field. The
+                // old `?` aborted the whole helper on the first mismatch,
+                // which made cold plans depend on HashMap registration order.
+                continue;
+            };
             if order_pos == 0 || order_pos + 1 > fields.len() { continue; }
             let mut eq_prefix = Vec::new();
             let mut ok = true;
@@ -1156,6 +1161,45 @@ mod tests {
             ]),
         );
         m
+    }
+
+    #[test]
+    fn composite_without_order_field_does_not_abort_prefix_order() {
+        // Reproduces the cold state: defs restored from a HashMap may put a
+        // composite without the ORDER BY field first. The old early `?`
+        // aborted the helper and fell back to secondary_index_range(score).
+        let mut m = IndexManager::default();
+        m.create_secondary_index("bench", "score");
+        m.create_index(CompositeIndexDefinition::new("bench").with_fields(vec![
+            ("category".to_string(), SortDirection::Asc),
+            ("key".to_string(), SortDirection::Asc),
+        ]));
+        m.create_index(CompositeIndexDefinition::new("bench").with_fields(vec![
+            ("tenant".to_string(), SortDirection::Asc),
+            ("score".to_string(), SortDirection::Asc),
+        ]));
+
+        let mut q = Query::new("bench")
+            .where_filter("tenant", crate::query::filter::Operator::Eq, Value::String("t07".into()));
+        q.filters.push(crate::query::filter::Filter {
+            field: "score".into(),
+            op: crate::query::filter::Operator::Gte,
+            value: Value::Int(2000),
+        });
+        q.order_by.push(crate::query::order::OrderBy {
+            field: "score".into(),
+            ascending: true,
+        });
+        q.limit = Some(100);
+
+        let plan = QueryPlanner::plan(&q, &m, 10000, 4, true, true);
+        assert!(
+            matches!(plan.scan, ScanType::CompositeIndexRange { .. }),
+            "expected composite range, got {:?}",
+            plan.scan
+        );
+        assert!(plan.filters_satisfied_by_index);
+        assert!(plan.order_by_satisfied);
     }
 
     #[test]
