@@ -1484,7 +1484,7 @@ fn collect_delta_ops(
 
                         let finalized_bytes = if has_blobs {
                             if crate::engine::engine::resolve_doc_static(&mut doc, &shard_arc, encryption_key).is_ok() {
-                                doc.encode_buffered()
+                                doc.encode_v5_buffered()
                             } else {
                                 continue; // Skip if inflation fails to prevent sending corrupted docs
                             }
