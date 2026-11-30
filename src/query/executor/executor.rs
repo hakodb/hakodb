@@ -811,6 +811,21 @@ impl ParallelQueryExecutor {
         let orders = &plan.order_by;
         let need_match = !plan.filters.is_empty() || !plan.or_groups.is_empty();
         let trust_scan = plan.filters_satisfied_by_index;
+        // Compile once per page. The cached matcher uses thread-local scratch
+        // instead of allocating two Vecs per candidate; non-byte-safe shapes
+        // keep the generic matcher.
+        let match_keys = crate::query::match_key::MatchKeys::compile_fast_eq(&plan.filters);
+        let filter_match = |id: &str, bytes: &[u8]| -> bool {
+            if !need_match || trust_scan {
+                return true;
+            }
+            match match_keys.as_ref() {
+                Some(keys) => crate::query::executor::worker::matches_filters_view_cached(
+                    id, bytes, plan, keys, false,
+                ),
+                None => matches_filters_view(id, bytes, plan),
+            }
+        };
         let storage = storage_arc.read().unwrap();
         // Max-heap of the K best so far: peek is the worst kept; a better
         // arrival evicts it. (NOT Reverse: that would peak the best and
@@ -822,7 +837,7 @@ impl ParallelQueryExecutor {
                 let Some(shared) = storage.read_pointer_shared(ptr)? else { continue };
                 let bytes: &[u8] = &shared;
                 let Some(view) = HakoDocView::new(bytes) else { continue };
-                if need_match && !trust_scan && !matches_filters_view(id, bytes, plan) {
+                if !filter_match(id, bytes) {
                     continue;
                 }
                 let entry = TopEntry {
@@ -861,7 +876,7 @@ impl ParallelQueryExecutor {
                         seq += 1;
                         return Ok(true);
                     };
-                    if need_match && !trust_scan && !matches_filters_view(id, bytes, plan) {
+                    if !filter_match(id, bytes) {
                         seq += 1;
                         return Ok(true);
                     }
