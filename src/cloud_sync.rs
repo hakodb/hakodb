@@ -1330,7 +1330,7 @@ kind,
                         raw_ops.push(WalOp::PutInlined { key, value: (*bytes).clone() });
                     }
                     crate::storage::engine::Pointer::BlobPending(doc) => {
-                        raw_ops.push(WalOp::PutInlined { key, value: doc.encode_buffered() });
+                        raw_ops.push(WalOp::PutInlined { key, value: doc.encode_v5_buffered() });
                     }
                     crate::storage::engine::Pointer::BlobPendingData { skeleton, .. } => {
                         raw_ops.push(WalOp::PutInlined { key, value: skeleton });
@@ -1585,7 +1585,7 @@ kind,
                                                         if crate::engine::engine::resolve_doc_static(&mut doc, &shard_arc, enc_key).is_err() {
                                                             continue;
                                                         }
-                                                        WalOp::PutInlined { key: key.clone(), value: doc.encode_buffered() }
+                                                        WalOp::PutInlined { key: key.clone(), value: doc.encode_v5_buffered() }
                                                     } else {
                                                         op
                                                     }
@@ -1969,7 +1969,7 @@ kind,
                                                         if crate::engine::engine::resolve_doc_static(&mut doc, &shard_arc, enc_key).is_err() {
                                                             continue;
                                                         }
-                                                        WalOp::PutInlined { key: key.clone(), value: doc.encode_buffered() }
+                                                        WalOp::PutInlined { key: key.clone(), value: doc.encode_v5_buffered() }
                                                     } else {
                                                         op
                                                     }
@@ -2188,7 +2188,7 @@ mod tests {
             .get("seed", "k")
             .unwrap()
             .unwrap()
-            .encode_buffered();
+            .encode_v5_buffered();
         let hostile = |collection: &str| IngestItem {
             collection: collection.to_string(),
             op: WalOp::PutInlined {

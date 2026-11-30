@@ -1036,6 +1036,15 @@ pub struct DropReport {
 }
 
 impl Hako {
+    /// Phase 1 format gate (#369): storage writes v6 only when opted in.
+    fn encode_doc_bytes(&self, doc: &crate::document::hako_doc::HakoDoc) -> Vec<u8> {
+        if self.config.doc_format_v6 {
+            doc.encode_v6_buffered()
+        } else {
+            doc.encode_buffered()
+        }
+    }
+
     /// #217 P1: exclusive open — refuses (loudly) when the data dir is
     /// already held by another HakoDB instance, via an advisory OS lock
     /// on `<dir>/hako.lock` (cross-process AND cross-instance-in-process:
@@ -2480,7 +2489,7 @@ impl Hako {
             if is_soft {
                 if let Some((rec_id, rec_doc)) = self.softdel_record(&col, &doc_id, now_micros) {
                     let rec_key: Arc<str> = Arc::from(rec_id.as_str());
-                    let rec_bytes = rec_doc.encode_buffered();
+                    let rec_bytes = self.encode_doc_bytes(&rec_doc);
                     let rec_doc = Arc::new(rec_doc);
                     let rw = shard_map
                         .entry(crate::engine::softdel::SOFTDEL_COLLECTION.to_string())
@@ -2552,7 +2561,7 @@ impl Hako {
 
             // 4. USE BUFFERED ENCODING
             let t_enc = Instant::now();
-            let skeleton_bytes = doc.encode_buffered();
+            let skeleton_bytes = self.encode_doc_bytes(&doc);
             WRITE_STATS.encdoc_ns.fetch_add(t_enc.elapsed().as_nanos() as u64, Ordering::Relaxed);
             let doc_arc = Arc::new(doc);
 
@@ -2972,7 +2981,7 @@ impl Hako {
                 .clone()
                 .map(|bm| self.process_doc_blobs(dst, id, &mut doc, &bm, threshold))
                 .unwrap_or_default();
-            let skeleton = doc.encode_buffered();
+            let skeleton = self.encode_doc_bytes(&doc);
             let doc_arc = Arc::new(doc);
             // hakodb#71: unique admission at the dest gate. The src
             // delete below routes through write_batch (its release hook
@@ -8911,7 +8920,7 @@ impl Hako {
                     }
 
                     if doc_changed {
-                        updates.push((key.clone(), doc.encode()));
+                        updates.push((key.clone(), self.encode_doc_bytes(&doc)));
                     }
                 }
             }

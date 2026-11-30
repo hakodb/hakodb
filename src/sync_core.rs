@@ -384,7 +384,7 @@ pub fn resolve_send_bytes(
             // INFLATE: file offsets become real bytes on the wire.
             let encryption_key = db.config.encryption_key.as_deref();
             if crate::engine::engine::resolve_doc_static(&mut doc, shard_arc, encryption_key).is_ok() {
-                return Some(doc.encode_buffered());
+                return Some(doc.encode_v5_buffered());
             }
             return None;
         }

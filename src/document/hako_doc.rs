@@ -4,7 +4,20 @@ use std::sync::Arc;
 use std::cell::RefCell;
 
 const MAGIC: u8 = 0xF1;
-const VERSION: u8 = 5; 
+pub(crate) const VERSION_V5: u8 = 5;
+const VERSION: u8 = VERSION_V5;
+const VERSION6: u8 = 6;
+
+/// Stable field id: pure FNV-1a of the field name. No global registry, no
+/// first-use counter and no lock — two peers always derive the same id.
+fn field_id(name: &[u8]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for b in name {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
 
 thread_local! {
     static ENCODE_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(128 * 1024));
@@ -131,6 +144,66 @@ impl HakoDoc {
         }
     }
 
+    /// Encode in the v6 field-id layout (issue #369). Field names are written
+    /// once in a self-describing header; the body carries only their stable
+    /// ids. Sorting by name first makes the id table deterministic.
+    pub(crate) fn encode_v6_into(&self, out: &mut Vec<u8>) {
+        let mut ids: Vec<(u64, &str)> = self.fields.iter()
+            .map(|(k, _)| (field_id(k.as_bytes()), k.as_ref()))
+            .collect();
+        ids.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        for i in 1..ids.len() {
+            if ids[i].0 == ids[i - 1].0 {
+                ids[i].0 = ids[i - 1].0.wrapping_add(1);
+            }
+        }
+        ids.sort_by_key(|(id, _)| *id);
+
+        out.push(MAGIC);
+        out.push(VERSION6);
+        out.extend_from_slice(&self._time.to_le_bytes());
+        out.extend_from_slice(&(self.fields.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(ids.len() as u16).to_le_bytes());
+        for (id, name) in &ids {
+            out.extend_from_slice(&id.to_le_bytes());
+            out.push(name.len() as u8);
+            out.extend_from_slice(name.as_bytes());
+        }
+        // Body stays name-sorted (the HakoDoc contract), so decode needs no
+        // post-sort; ids are embedded per field and resolved via the header.
+        for (key, value) in &self.fields {
+            let id = ids.iter().find(|(_, n)| *n == key.as_ref()).map(|(id, _)| *id)
+                .expect("id came from this doc");
+            out.extend_from_slice(&id.to_le_bytes());
+            Self::encode_value_to(value, out);
+        }
+    }
+
+    /// Wire-compatible v5 encoding for mixed-version sync peers.
+    pub(crate) fn encode_v5_buffered(&self) -> Vec<u8> {
+        ENCODE_BUF.with(|buf| {
+            let mut b = buf.borrow_mut();
+            b.clear();
+            self.encode_into(&mut b);
+            b.to_vec()
+        })
+    }
+
+    pub(crate) fn encode_v6_buffered(&self) -> Vec<u8> {
+        ENCODE_BUF.with(|buf| {
+            let mut b = buf.borrow_mut();
+            b.clear();
+            self.encode_v6_into(&mut b);
+            b.to_vec()
+        })
+    }
+
+    /// Re-encode v5 bytes into v6 without changing the logical document.
+    pub(crate) fn migrate_v5_to_v6(bytes: &[u8]) -> Option<Vec<u8>> {
+        let doc = Self::decode(bytes)?;
+        Some(doc.encode_v6_buffered())
+    }
+
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let view = HakoDocView::new(bytes)?;
         // ponytail: size the vec from the header count — the old push-grown
@@ -157,7 +230,19 @@ impl HakoDoc {
     /// Patch fields directly on the v5 byte layout. Unchanged fields are
     /// copied verbatim; only updated fields are re-encoded.
     pub(crate) fn patch_encoded(bytes: &[u8], updates: &[(String, Value)]) -> Option<Vec<u8>> {
-        if bytes.len() < 12 || bytes[0] != MAGIC || bytes[1] != VERSION {
+        if bytes.len() < 12 || bytes[0] != MAGIC {
+            return None;
+        }
+        if bytes[1] == VERSION6 {
+            // Phase 1: v6 patches re-encode the whole doc. The v5 in-place
+            // path below stays byte-identical; v6 span patching is Phase 2.
+            let mut doc = Self::decode(bytes)?;
+            for (key, value) in updates {
+                doc.insert(key.clone(), value.clone());
+            }
+            return Some(doc.encode_v6_buffered());
+        }
+        if bytes[1] != VERSION {
             return None;
         }
         let count = u16::from_le_bytes(bytes[10..12].try_into().ok()?) as usize;
@@ -780,17 +865,45 @@ pub struct HakoDocView<'a> {
     bytes: &'a [u8],
     fields_count: u16,
     pub _time: i64,
+    version: u8,
+    body_start: usize,
+    names: Arc<Vec<(u64, &'a str)>>,
 }
 
 impl<'a> HakoDocView<'a> {
     pub fn new(bytes: &'a [u8]) -> Option<Self> {
-        if bytes.len() < 12 || bytes[0] != MAGIC || bytes[1] != VERSION { return None; }
+        if bytes.len() < 12 || bytes[0] != MAGIC { return None; }
+        let version = bytes[1];
+        if version != VERSION && version != VERSION6 { return None; }
         let _time = i64::from_le_bytes(bytes[2..10].try_into().ok()?);
         let fields_count = u16::from_le_bytes(bytes[10..12].try_into().ok()?);
-        Some(Self { bytes, fields_count, _time })
+        let (body_start, names) = if version == VERSION6 {
+            let name_count = u16::from_le_bytes(bytes.get(12..14)?.try_into().ok()?) as usize;
+            let mut pos = 14usize;
+            let mut names = Vec::with_capacity(name_count);
+            for _ in 0..name_count {
+                let id = u64::from_le_bytes(bytes.get(pos..pos + 8)?.try_into().ok()?);
+                pos += 8;
+                let len = *bytes.get(pos)? as usize;
+                pos += 1;
+                let name = std::str::from_utf8(bytes.get(pos..pos + len)?).ok()?;
+                pos += len;
+                names.push((id, name));
+            }
+            (pos, Arc::new(names))
+        } else {
+            (12usize, Arc::new(Vec::new()))
+        };
+        Some(Self { bytes, fields_count, _time, version, body_start, names })
     }
     pub fn iter(&self) -> HakoDocIter<'a> {
-        HakoDocIter { bytes: self.bytes, pos: 12, remaining: self.fields_count }
+        HakoDocIter {
+            bytes: self.bytes,
+            pos: self.body_start,
+            remaining: self.fields_count,
+            version: self.version,
+            names: Arc::clone(&self.names),
+        }
     }
     /// Raw framing walk: yields key BYTES without UTF-8 validation, plus
     /// tag and value slice. For filter matching only — byte-compare keys,
@@ -799,7 +912,13 @@ impl<'a> HakoDocView<'a> {
     /// that accepted rows take anyway (so corrupt keys still reject: the
     /// body scan below fails them, same outcome as validating here).
     pub fn iter_raw(&self) -> HakoDocRawIter<'a> {
-        HakoDocRawIter { bytes: self.bytes, pos: 12, remaining: self.fields_count }
+        HakoDocRawIter {
+            bytes: self.bytes,
+            pos: self.body_start,
+            remaining: self.fields_count,
+            version: self.version,
+            names: Arc::clone(&self.names),
+        }
     }
     /// Field count from the header, without walking the framing.
     pub(crate) fn field_count(&self) -> usize {
@@ -816,24 +935,7 @@ impl<'a> HakoDocView<'a> {
         if first.is_empty() {
             return None;
         }
-        let bytes: &[u8] = self.bytes;
-        let mut pos = 12usize;
-        let mut cur: Option<(u8, &[u8])> = None;
-        for _ in 0..self.fields_count {
-            let k_len = *bytes.get(pos)? as usize;
-            pos += 1;
-            let key = std::str::from_utf8(bytes.get(pos..pos + k_len)?).ok()?;
-            pos += k_len;
-            let tag = *bytes.get(pos)?;
-            pos += 1;
-            let start = pos;
-            skip_value(tag, bytes, &mut pos)?;
-            if key == first {
-                cur = Some((tag, &bytes[start..pos]));
-                break;
-            }
-        }
-        let (mut tag, mut span) = cur?;
+        let (_, mut tag, mut span) = self.iter().find(|(k, _, _)| *k == first)?;
         for seg in segs {
             if seg.is_empty() || tag != 8 {
                 return None;
@@ -907,6 +1009,8 @@ pub struct HakoDocIter<'a> {
     bytes: &'a [u8],
     pos: usize,
     remaining: u16,
+    version: u8,
+    names: Arc<Vec<(u64, &'a str)>>,
 }
 
 /// Owned handle to a borrowed document (v0.8.10+): pins the storage bytes
@@ -923,6 +1027,9 @@ pub struct DocView {
     bytes: Arc<Vec<u8>>,
     time: i64,
     fields_count: u16,
+    version: u8,
+    body_start: usize,
+    names: Arc<Vec<(u64, Arc<str>)>>,
 }
 
 impl DocView {
@@ -933,7 +1040,19 @@ impl DocView {
     /// row, ~2x on scans, for corrupt data storage never holds.)
     pub fn new(bytes: Arc<Vec<u8>>) -> Option<Self> {
         let view = HakoDocView::new(&bytes)?;
-        Some(Self { time: view._time, fields_count: view.fields_count, bytes })
+        let names = Arc::new(
+            view.names.iter()
+                .map(|(id, name)| (*id, intern_field(name)))
+                .collect::<Vec<_>>(),
+        );
+        Some(Self {
+            time: view._time,
+            fields_count: view.fields_count,
+            version: view.version,
+            body_start: view.body_start,
+            names,
+            bytes,
+        })
     }
 
     /// Number of top-level fields.
@@ -958,22 +1077,9 @@ impl DocView {
     /// Pull one field by name: linear framing walk, decode on hit only.
     /// Skipped fields cost a `skip_value` pointer bump each, never a decode.
     pub fn get(&self, field: &str) -> Option<Value> {
-        let mut pos = 12usize;
-        let bytes: &[u8] = &self.bytes;
-        for _ in 0..self.fields_count {
-            let k_len = *bytes.get(pos)? as usize;
-            pos += 1;
-            let key = std::str::from_utf8(bytes.get(pos..pos + k_len)?).ok()?;
-            pos += k_len;
-            let tag = *bytes.get(pos)?;
-            pos += 1;
-            let start = pos;
-            skip_value(tag, bytes, &mut pos)?;
-            if key == field {
-                return decode_value(tag, &bytes[start..pos]);
-            }
-        }
-        None
+        let view = HakoDocView::new(&self.bytes)?;
+        let (_, tag, data) = view.iter().find(|(key, _, _)| *key == field)?;
+        decode_value(tag, data)
     }
 
     /// Pull a nested value by dotted path (`profile.sub_03`): descends
@@ -1020,24 +1126,8 @@ impl DocView {
         }
         // Top level uses the same walk as `get`, but keeps the raw value
         // span so descent avoids a decode-then-re-encode round trip.
-        let bytes: &[u8] = &self.bytes;
-        let mut pos = 12usize;
-        let mut cur: Option<(u8, &[u8])> = None;
-        for _ in 0..self.fields_count {
-            let k_len = *bytes.get(pos)? as usize;
-            pos += 1;
-            let key = std::str::from_utf8(bytes.get(pos..pos + k_len)?).ok()?;
-            pos += k_len;
-            let tag = *bytes.get(pos)?;
-            pos += 1;
-            let start = pos;
-            skip_value(tag, bytes, &mut pos)?;
-            if key == first {
-                cur = Some((tag, &bytes[start..pos]));
-                break;
-            }
-        }
-        let (mut tag, mut span) = cur?;
+        let view = HakoDocView::new(&self.bytes)?;
+        let (_, mut tag, mut span) = view.iter().find(|(key, _, _)| *key == first)?;
         // One Map level per remaining segment; the terminal decodes once.
         // Key validation mirrors `get`: every key the traversal touches
         // must be valid UTF-8, corrupt keys reject.
@@ -1127,30 +1217,51 @@ impl DocView {
     }
 
     /// Iterate `(key, borrowed value)` pairs without materializing.
-    pub fn iter(&self) -> impl Iterator<Item = (&str, BorrowedValue<'_>)> + '_ {
-        let bytes: &[u8] = &self.bytes;
-        let mut pos = 12usize;
-        let mut remaining = self.fields_count;
-        std::iter::from_fn(move || {
-            if remaining == 0 {
-                return None;
-            }
-            let k_len = *bytes.get(pos)? as usize;
-            pos += 1;
-            let key = std::str::from_utf8(bytes.get(pos..pos + k_len)?).ok()?;
-            pos += k_len;
-            let tag = *bytes.get(pos)?;
-            pos += 1;
-            let start = pos;
-            skip_value(tag, bytes, &mut pos)?;
-            remaining -= 1;
-            Some((key, BorrowedValue { tag, data: &bytes[start..pos] }))
-        })
+    pub fn iter(&self) -> DocViewIter<'_> {
+        DocViewIter {
+            bytes: &self.bytes,
+            pos: self.body_start,
+            remaining: self.fields_count,
+            version: self.version,
+            names: &self.names,
+        }
     }
 
     /// Escape hatch: full owned decode.
     pub fn to_owned_doc(&self) -> Option<HakoDoc> {
         HakoDoc::decode(&self.bytes)
+    }
+}
+
+pub struct DocViewIter<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    remaining: u16,
+    version: u8,
+    names: &'a [(u64, Arc<str>)],
+}
+
+impl<'a> Iterator for DocViewIter<'a> {
+    type Item = (&'a str, BorrowedValue<'a>);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 { return None; }
+        let key: &'a str = if self.version == VERSION6 {
+            let id = u64::from_le_bytes(self.bytes.get(self.pos..self.pos + 8)?.try_into().ok()?);
+            self.pos += 8;
+            self.names.iter().find(|(n, _)| *n == id)?.1.as_ref()
+        } else {
+            let k_len = *self.bytes.get(self.pos)? as usize;
+            self.pos += 1;
+            let key = std::str::from_utf8(self.bytes.get(self.pos..self.pos + k_len)?).ok()?;
+            self.pos += k_len;
+            key
+        };
+        let tag = *self.bytes.get(self.pos)?;
+        self.pos += 1;
+        let start = self.pos;
+        skip_value(tag, self.bytes, &mut self.pos)?;
+        self.remaining -= 1;
+        Some((key, BorrowedValue { tag, data: &self.bytes[start..self.pos] }))
     }
 }
 
@@ -1171,10 +1282,17 @@ impl<'a> HakoDocIter<'a> {
 impl<'a> Iterator for HakoDocIter<'a> {
     type Item = (&'a str, u8, &'a [u8]);    fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 { return None; }
-        let k_len = *self.bytes.get(self.pos)? as usize;
-        self.pos += 1;
-        let key = std::str::from_utf8(self.bytes.get(self.pos..self.pos + k_len)?).ok()?;
-        self.pos += k_len;
+        let key = if self.version == VERSION6 {
+            let id = u64::from_le_bytes(self.bytes.get(self.pos..self.pos + 8)?.try_into().ok()?);
+            self.pos += 8;
+            self.names.iter().find(|(n, _)| *n == id).map(|(_, k)| *k)?
+        } else {
+            let k_len = *self.bytes.get(self.pos)? as usize;
+            self.pos += 1;
+            let key = std::str::from_utf8(self.bytes.get(self.pos..self.pos + k_len)?).ok()?;
+            self.pos += k_len;
+            key
+        };
         let tag = *self.bytes.get(self.pos)?;
         self.pos += 1;
 
@@ -1195,16 +1313,25 @@ pub struct HakoDocRawIter<'a> {
     bytes: &'a [u8],
     pos: usize,
     remaining: u16,
+    version: u8,
+    names: Arc<Vec<(u64, &'a str)>>,
 }
 
 impl<'a> Iterator for HakoDocRawIter<'a> {
     type Item = (&'a [u8], u8, &'a [u8]);
     fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 { return None; }
-        let k_len = *self.bytes.get(self.pos)? as usize;
-        self.pos += 1;
-        let key = self.bytes.get(self.pos..self.pos + k_len)?;
-        self.pos += k_len;
+        let key = if self.version == VERSION6 {
+            let id = u64::from_le_bytes(self.bytes.get(self.pos..self.pos + 8)?.try_into().ok()?);
+            self.pos += 8;
+            self.names.iter().find(|(n, _)| *n == id).map(|(_, k)| k.as_bytes())?
+        } else {
+            let k_len = *self.bytes.get(self.pos)? as usize;
+            self.pos += 1;
+            let key = self.bytes.get(self.pos..self.pos + k_len)?;
+            self.pos += k_len;
+            key
+        };
         let tag = *self.bytes.get(self.pos)?;
         self.pos += 1;
 
@@ -1323,5 +1450,70 @@ pub(crate) fn decode_value(tag: u8, bytes: &[u8]) -> Option<Value> {
             Some(Value::BlobLink { offset, len })
         }
         _ => Some(Value::Null),
+    }
+}
+
+#[cfg(test)]
+mod v6_tests {
+    use super::*;
+
+    fn sample() -> HakoDoc {
+        let mut d = HakoDoc::default();
+        d._time = 42;
+        d.insert("score", Value::Int(7));
+        d.insert("key", Value::String("abc".into()));
+        d.insert("name", Value::String("name-7".into()));
+        d.insert("active", Value::Bool(true));
+        d
+    }
+
+    #[test]
+    fn v6_roundtrip_and_header() {
+        let d = sample();
+        let bytes = d.encode_v6_buffered();
+        assert_eq!(bytes[0], MAGIC);
+        assert_eq!(bytes[1], VERSION6);
+        assert_eq!(&bytes[2..10], &42i64.to_le_bytes());
+        assert_eq!(HakoDoc::decode(&bytes), Some(d));
+        assert_eq!(HakoDoc::decode_projected(&bytes, &["key".to_string()]).unwrap().get("key"),
+                   Some(&Value::String("abc".into())));
+        let view = HakoDocView::new(&bytes).unwrap();
+        let mut keys = Vec::new();
+        for (k, _, _) in view.iter() { keys.push(k.to_string()); }
+        keys.sort();
+        assert_eq!(keys, vec!["active", "key", "name", "score"]);
+        let mut raw = Vec::new();
+        for (k, _, _) in view.iter_raw() { raw.push(String::from_utf8(k.to_vec()).unwrap()); }
+        raw.sort();
+        assert_eq!(raw, keys);
+    }
+
+    #[test]
+    fn dual_decoder_and_truncation() {
+        let d = sample();
+        let v5 = d.encode_buffered();
+        let v6 = d.encode_v6_buffered();
+        assert_eq!(HakoDoc::decode(&v5), Some(d.clone()));
+        assert_eq!(HakoDoc::decode(&v6), Some(d.clone()));
+        for len in 0..v6.len() {
+            assert!(HakoDoc::decode(&v6[..len]).is_none(), "prefix {len} decoded");
+        }
+        assert_eq!(HakoDoc::migrate_v5_to_v6(&v5), Some(v6));
+    }
+
+    #[test]
+    fn field_ids_are_pure_and_stable() {
+        let a = field_id(b"tenant");
+        let b = field_id(b"tenant");
+        assert_eq!(a, b);
+        assert_ne!(a, field_id(b"score"));
+    }
+
+    #[test]
+    fn v6_patch_roundtrip() {
+        let d = sample();
+        let bytes = d.encode_v6_buffered();
+        let patched = HakoDoc::patch_encoded(&bytes, &[("key".to_string(), Value::String("zz".into()))]).unwrap();
+        assert_eq!(HakoDoc::decode(&patched).unwrap().get("key"), Some(&Value::String("zz".into())));
     }
 }

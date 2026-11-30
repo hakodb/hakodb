@@ -133,6 +133,8 @@ pub struct StorageEngine {
     /// `key`/`score` are stored; every pointer update invalidates the entry.
     projected_sidecar: parking_lot::Mutex<HashMap<String, HashMap<String, Value>>>,
     projected_sidecar_ready: std::sync::atomic::AtomicBool,
+    /// Phase 1 v6 migration gate (#369), captured from HakoConfig at open.
+    pub(crate) doc_format_v6: bool,
 }
 
 /// Upper bound for the lazy sidecar. Coarse clear on overflow keeps the
@@ -255,6 +257,7 @@ impl StorageEngine {
             total_pending_blob_bytes: std::sync::atomic::AtomicUsize::new(0),
             projected_sidecar: parking_lot::Mutex::new(HashMap::new()),
             projected_sidecar_ready: std::sync::atomic::AtomicBool::new(false),
+            doc_format_v6: cfg.doc_format_v6,
         };
 
         let engine_wal_ops_replayed = engine.recover()?;
@@ -1401,7 +1404,15 @@ impl StorageEngine {
             }
             if let Pointer::Segment { segment_id, .. } = pointer {
                 if immutable_ids.contains(segment_id) {
-                    if let Some(value) = self.read_pointer(pointer)? {
+                    if let Some(mut value) = self.read_pointer(pointer)? {
+                        if self.doc_format_v6
+                            && value.len() > 1
+                            && value[1] == crate::document::hako_doc::VERSION_V5
+                        {
+                            if let Some(migrated) = crate::document::hako_doc::HakoDoc::migrate_v5_to_v6(&value) {
+                                value = migrated;
+                            }
+                        }
                         entries.push((key.clone(), value));
                     }
                 }

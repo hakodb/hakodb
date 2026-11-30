@@ -26,6 +26,10 @@ pub enum DurabilityMode {
 /// Engine configuration passed to [`crate::engine::Hako::open`].
 #[derive(Debug, Clone)]
 pub struct HakoConfig {
+    /// Write new documents in the v6 field-id format. Default false keeps
+    /// on-disk bytes identical until explicitly enabled; decoding always
+    /// accepts both v5 and v6. Phase 1 kill switch for #369.
+    pub doc_format_v6: bool,
     pub mmap_size: usize,
     pub page_size: usize,
     pub page_cache_capacity: usize,
@@ -114,6 +118,7 @@ pub soft_delete_max_count: u64,
 impl Default for HakoConfig {
     fn default() -> Self {
         Self {
+            doc_format_v6: false,
             mmap_size: 256 * 1024 * 1024,
             page_size: 4096,
             page_cache_capacity: 8192,
