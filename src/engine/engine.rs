@@ -3975,10 +3975,11 @@ impl Hako {
     fn rebind_cached_plan(plan: &mut crate::query::plan::QueryPlan, query: &Query) {
         use std::ops::Bound;
 
+        // Offset now keys the plan cache, so the planner's own scan_limit is
+        // already correct for this query. Rewriting it here over-fetched for
+        // SortedKeys/FTS plans whose limit is intentionally bare (PR #344
+        // regression: offset=5000 reused an offset=0 plan and scanned 5k rows).
         plan.offset = query.offset;
-        if plan.scan_limit.is_some() {
-            plan.scan_limit = query.limit.map(|limit| limit + query.offset.unwrap_or(0));
-        }
         let has_cursor_bounds = query.start_at.is_some()
             || query.start_after.is_some()
             || query.end_at.is_some()

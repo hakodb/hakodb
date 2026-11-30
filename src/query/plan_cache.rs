@@ -1,4 +1,5 @@
 ﻿use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,6 +21,8 @@ use crate::query::query::Query;
 /// if the workload churns (Ponytail: tiny, no eviction policy, no async).
 pub struct PlanCache {
     map: Mutex<HashMap<u64, (Arc<QueryPlan>, Instant)>>,
+    /// Secondary-only fields per collection, computed once per index version.
+    secondary_only: Mutex<HashMap<String, HashSet<String>>>,
     ttl: Duration,
     /// Bumped on every plan invocation (always, even on hit) so the next caller
     /// can tell we're exercising the cache. Not a correctness mechanism.
@@ -33,6 +36,7 @@ impl PlanCache {
     pub fn new(ttl: Duration) -> Self {
         Self {
             map: Mutex::new(HashMap::with_capacity(64)),
+            secondary_only: Mutex::new(HashMap::with_capacity(8)),
             ttl,
             #[cfg(test)]
             hits: std::sync::atomic::AtomicU64::new(0),
@@ -60,7 +64,8 @@ impl PlanCache {
             ));
         }
 
-        let key = hash_query(query, indexes);
+        let secondary_only = self.secondary_only_fields(indexes, &query.collection);
+        let key = hash_query(query, &secondary_only);
         let now = Instant::now();
 
         // Fast path: read-only peek, no lock if no hit.
@@ -80,10 +85,32 @@ impl PlanCache {
         arc
     }
 
+    fn secondary_only_fields(&self, indexes: &IndexManager, collection: &str) -> HashSet<String> {
+        if let Some(cached) = self.secondary_only.lock().get(collection).cloned() {
+            return cached;
+        }
+        let fields: HashSet<String> = indexes
+            .secondary
+            .get(collection)
+            .map(|m| {
+                m.keys()
+                    .filter(|field| {
+                        !indexes.indexes_for_collection(collection)
+                            .any(|idx| idx.definition.fields.iter().any(|f| f.field == field.as_str()))
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.secondary_only.lock().insert(collection.to_string(), fields.clone());
+        fields
+    }
+
     /// Drop everything. Call after a schema change (index add/remove) so stale
     /// plans don't linger past their logical validity.
     pub fn invalidate(&self) {
         self.map.lock().clear();
+        self.secondary_only.lock().clear();
     }
 }
 
@@ -98,15 +125,13 @@ impl Default for PlanCache {
 /// Hash a query's STRUCTURE â€” collection, filters (field+op+value), order,
 /// limit, offset, projection, cursor bounds. Anything that changes the plan.
 /// `aggregation` and `or_groups` included because both affect `ScanType`.
-fn hash_query(q: &Query, indexes: &IndexManager) -> u64 {
+fn hash_query(q: &Query, secondary_only: &HashSet<String>) -> u64 {
     let mut h = DefaultHasher::new();
     q.collection.hash(&mut h);
     let order_field = q.order_by.first().map(|o| o.field.as_str());
-    let secondary_range_shape = order_field.map(|field| {
-        indexes.secondary.get(&q.collection).is_some_and(|m| m.contains_key(field))
-            && !indexes.indexes_for_collection(&q.collection)
-                .any(|idx| idx.definition.fields.iter().any(|f| f.field == field))
-    }).unwrap_or(false);
+    let secondary_range_shape = order_field
+        .map(|field| secondary_only.contains(field))
+        .unwrap_or(false);
 
     for f in &q.filters {
         f.field.hash(&mut h);
@@ -143,8 +168,10 @@ fn hash_query(q: &Query, indexes: &IndexManager) -> u64 {
         o.ascending.hash(&mut h);
     }
     q.limit.hash(&mut h);
-    // Offset is rebound per execution from the live query; including it here
-    // would compile a new plan for every page.
+    // Offset must key the plan: SortedKeys/FTS plans carry a bare limit and
+    // apply offset inside the slice, so sharing a plan across offsets would
+    // reuse a too-small scan_limit and over-fetch the whole collection.
+    q.offset.hash(&mut h);
     // ponytail: defer_blobs changes executor output (inflated vs BlobLink),
     // so it must key the plan â€” otherwise a deferred query reuses an eager
     // plan's output shape or vice versa.
