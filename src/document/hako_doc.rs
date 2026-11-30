@@ -27,6 +27,52 @@ fn field_id(name: &[u8]) -> u16 {
     (h ^ (h >> 32)) as u16
 }
 
+/// The full 64-bit hash, used only by the v6 escape hatch when a document's
+/// field names exhaust the u16 id space.
+#[inline]
+fn wide_field_id(name: &[u8]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for b in name {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Make `ids` strictly ascending for the u16 layout, in place. `ids` must be
+/// sorted by `(id, name)`; the name tiebreak is what makes the outcome
+/// independent of insertion order. Returns false when a shifted entry would
+/// have to run past the next unchanged hash - a collision run sitting at the
+/// top of the space - so the caller can fall back to the u64 layout instead of
+/// writing bytes with a duplicate id that decode must reject.
+fn probe_u16_ids(ids: &mut [(u16, &str)]) -> bool {
+    // `prev` is the raw id of the entry just before `i`, so the strictness test
+    // never depends on a value that checked_add() rejected at the top of the
+    // space (65535 < prev is the comparison, and it still trips).
+    let mut prev: Option<u16> = None;
+    for i in 0..ids.len() {
+        if let Some(p) = prev {
+            if ids[i].0 <= p {
+                // Move to the first free integer above the run. If that lands
+                // exactly on the next unchanged hash, that entry shifts on its
+                // own turn (the loop cascades) - so the only unrecoverable case
+                // is p already sitting at the last value of the space.
+                let limit = ids[i + 1..]
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .find(|id| *id > p)
+                    .unwrap_or(u16::MAX);
+                if p >= limit {
+                    return false;
+                }
+                ids[i].0 = p + 1;
+            }
+        }
+        prev = Some(ids[i].0);
+    }
+    true
+}
+
 /// Width of a field-id slot in the document body/header.
 /// v6 (v0.24.0) wrote u64; v7 writes u16.
 #[inline]
@@ -170,20 +216,32 @@ impl HakoDoc {
         }
     }
 
-    /// Encode in the v6 field-id layout (issue #369). Field names are written
-    /// once in a self-describing header; the body carries only their stable
-    /// u16 ids (#369 Phase 2 narrowed them from u64; v6 stays decodable for
-    /// stores written by v0.24.0). Sorting by name first makes the id table
-    /// deterministic.
+    /// Encode in the field-id layout (issue #369). Field names are written once
+    /// in a self-describing header; the body carries only their ids. v7 is the
+    /// current layout (u16 ids). v6 is the u64 layout v0.24.0 shipped, still
+    /// decodable but never written here unless a document genuinely cannot be
+    /// expressed in v7 - see the probe below.
     pub(crate) fn encode_v6_into(&self, out: &mut Vec<u8>) {
+        if self.encode_v7_ids(out) {
+            return;
+        }
+        self.encode_v6_wide(out);
+    }
+
+    /// The v7 pass: u16 ids, strictly ascending. Returns `false` and writes
+    /// nothing when the id space cannot express this document (a collision run
+    /// at the very top), so the caller can fall back to v6.
+    fn encode_v7_ids(&self, out: &mut Vec<u8>) -> bool {
         let mut ids: Vec<(u16, &str)> = self.fields.iter()
             .map(|(k, _)| (field_id(k.as_bytes()), k.as_ref()))
             .collect();
         ids.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-        for i in 1..ids.len() {
-            if ids[i].0 == ids[i - 1].0 {
-                ids[i].0 = ids[i - 1].0.wrapping_add(1);
-            }
+        // Probe collisions so `ids` stays strictly ascending: decode binary
+        // searches it, so a duplicate would resolve the wrong field. When the
+        // run reaches the top of the space there is no id left to probe to, so
+        // report "cannot express" - never duplicate 65535.
+        if !probe_u16_ids(&mut ids) {
+            return false;
         }
         ids.sort_by_key(|(id, _)| *id);
 
@@ -199,6 +257,47 @@ impl HakoDoc {
         }
         // Body stays name-sorted (the HakoDoc contract), so decode needs no
         // post-sort; ids are embedded per field and resolved via the header.
+        for (key, value) in &self.fields {
+            let id = ids.iter().find(|(_, n)| *n == key.as_ref()).map(|(id, _)| *id)
+                .expect("id came from this doc");
+            out.extend_from_slice(&id.to_le_bytes());
+            Self::encode_value_to(value, out);
+        }
+        true
+    }
+
+    /// Escape hatch for the ~1-in-2^32 document whose distinct field names run
+    /// the u16 id space up to the top. Same framing as v7, u64 ids (the v6
+    /// layout v0.24.0 shipped, which decode still accepts). Never taken on
+    /// ordinary documents.
+    fn encode_v6_wide(&self, out: &mut Vec<u8>) {
+        let mut ids: Vec<(u64, &str)> = self.fields.iter()
+            .map(|(k, _)| (wide_field_id(k.as_bytes()), k.as_ref()))
+            .collect();
+        ids.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        let mut high = ids.first().map(|(id, _)| *id);
+        for slot in ids.iter_mut() {
+            if let Some(h) = high {
+                if slot.0 <= h {
+                    slot.0 = h;
+                }
+            }
+            // Like the u16 pass, but the run has to exhaust all 2^64 values
+            // before a document becomes unexpressible (i.e. never).
+            high = slot.0.checked_add(1);
+        }
+        ids.sort_by_key(|(id, _)| *id);
+
+        out.push(MAGIC);
+        out.push(VERSION6);
+        out.extend_from_slice(&self._time.to_le_bytes());
+        out.extend_from_slice(&(self.fields.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(ids.len() as u16).to_le_bytes());
+        for (id, name) in &ids {
+            out.extend_from_slice(&id.to_le_bytes());
+            out.push(name.len() as u8);
+            out.extend_from_slice(name.as_bytes());
+        }
         for (key, value) in &self.fields {
             let id = ids.iter().find(|(_, n)| *n == key.as_ref()).map(|(id, _)| *id)
                 .expect("id came from this doc");
@@ -927,6 +1026,13 @@ impl<'a> HakoDocView<'a> {
                 pos += 1;
                 let name = std::str::from_utf8(bytes.get(pos..pos + len)?).ok()?;
                 pos += len;
+                // Decode binary-searches this table, so a header that is not
+                // strictly ascending (corrupt bytes, or a writer that shifted
+                // an id onto its neighbour) must reject the document instead of
+                // resolving the wrong field name.
+                if names.last().is_some_and(|(prev, _)| id <= *prev) {
+                    return None;
+                }
                 names.push((id, name));
             }
             (pos, names)
@@ -1599,6 +1705,59 @@ mod v6_tests {
         // header adds name_count: u16; per field: v6 8B id + 1B len, v7 2B + 1B.
         assert_eq!(v6, v5 + 2 + 16 * fields);
         assert_eq!(v7, v5 + 2 + 4 * fields);
+    }
+
+    #[test]
+    fn colliding_field_ids_stay_decodable() {
+        // Birthday-find three distinct names whose u16 fold collides. Three is
+        // the smallest ruin count for the old `ids[i] = ids[i-1] + 1` probe: it
+        // compared against the already-shifted neighbour, so with a raw run
+        // [5,5,5] it produced [5,6,5] - duplicate and not ascending, which
+        // breaks the decode binary search.
+        let mut seen: std::collections::HashMap<u16, Vec<String>> = Default::default();
+        let mut trio = None;
+        for i in 0..20_000u32 {
+            let name = format!("f{i}");
+            let id = field_id(name.as_bytes());
+            let bucket = seen.entry(id).or_default();
+            bucket.push(name);
+            if bucket.len() == 3 {
+                trio = Some(bucket.clone());
+                break;
+            }
+        }
+        let names = trio.expect("three colliding names exist among 20000");
+
+        let mut d = HakoDoc::default();
+        for (i, name) in names.iter().enumerate() {
+            d.insert(name.clone(), Value::Int(i as i64 + 1));
+        }
+        let bytes = d.encode_v6_buffered();
+        let view = HakoDocView::new(&bytes).unwrap();
+        let ids: Vec<u16> = view.names.iter().map(|(id, _)| *id as u16).collect();
+        assert_eq!(ids.len(), 3, "every name keeps a header entry");
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "ids must stay strictly ascending");
+
+        let decoded = HakoDoc::decode(&bytes).expect("collision trio must decode");
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(decoded.get(name), Some(&Value::Int(i as i64 + 1)));
+        }
+    }
+
+    #[test]
+    fn probe_handles_top_of_space() {
+        // Collisions in the middle shift forward, clearing the run.
+        let mut ids = [(5u16, "a"), (5, "b"), (5, "c"), (9, "d")];
+        assert!(probe_u16_ids(&mut ids));
+        assert_eq!(ids.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![5, 6, 7, 9]);
+
+        // A pair at the very top has nothing to probe to - refuse, so the
+        // caller can write the u64 layout instead of a duplicate id.
+        let mut top = [(u16::MAX, "a"), (u16::MAX, "b")];
+        assert!(!probe_u16_ids(&mut top));
+        // The already-clean case still succeeds.
+        let mut clean = [(u16::MAX - 1, "a"), (u16::MAX, "b")];
+        assert!(probe_u16_ids(&mut clean));
     }
 
     #[test]
