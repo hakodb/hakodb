@@ -320,6 +320,27 @@ impl ParallelQueryExecutor {
             offset_to_apply_later = 0;
         }
 
+        // Stream TopN directly from the scan source for the order-unsatisfied
+        // bounded shape. Materialising every (doc_id, Pointer) before the heap
+        // costs N String allocations even though at most limit+offset survive.
+        {
+            let storage = storage_arc.read().unwrap();
+            let topn_stream = !plan.order_by.is_empty()
+                && !plan.order_by_satisfied
+                && !plan.has_cursor_bounds
+                && plan.scan_limit.is_none()
+                && Self::residual_scan_supported(&plan.scan)
+                && matches!(plan.limit, Some(l) if l < storage.index.len());
+            drop(storage);
+            if topn_stream {
+                return Ok(self
+                    .execute_topn(storage_arc, indexes, &plan, None, cancel)?
+                    .into_iter()
+                    .map(|(id, doc)| (id, RowRef::Owned(doc)))
+                    .collect());
+            }
+        }
+
         // 1. PHASE 1: INDEX SCAN
         // Fetch physical pointers from the RAM Index
         let mut keys_from_index = {
@@ -391,7 +412,7 @@ impl ParallelQueryExecutor {
             && matches!(plan.limit, Some(l) if l < keys_from_index.len());
         if topn {
             return Ok(self
-                .execute_topn(storage_arc, &plan, keys_from_index, cancel)?
+                .execute_topn(storage_arc, indexes, &plan, Some(keys_from_index), cancel)?
                 .into_iter()
                 .map(|(id, doc)| (id, RowRef::Owned(doc)))
                 .collect());
@@ -775,8 +796,9 @@ impl ParallelQueryExecutor {
     fn execute_topn(
         &self,
         storage_arc: Arc<RwLock<StorageEngine>>,
+        indexes: &IndexManager,
         plan: &QueryPlan,
-        keys: Vec<(String, Pointer)>,
+        keys: Option<Vec<(String, Pointer)>>,
         cancel: Option<&CancelToken>,
     ) -> Result<Vec<(String, HakoDoc)>> {
         let limit = plan.limit.unwrap_or(usize::MAX);
@@ -794,33 +816,74 @@ impl ParallelQueryExecutor {
         // arrival evicts it. (NOT Reverse: that would peak the best and
         // freeze the heap on the first K scanned.)
         let mut heap: BinaryHeap<TopItem> = BinaryHeap::new();
-        for (seq, (id, ptr)) in keys.iter().enumerate() {
-            Self::check_cancel(cancel)?;
-            let Some(shared) = storage.read_pointer_shared(ptr)? else {
-                continue;
-            };
-            let bytes: &[u8] = &shared;
-            let Some(view) = HakoDocView::new(bytes) else {
-                continue;
-            };
-            if need_match && !trust_scan && !matches_filters_view(id, bytes, plan) {
-                continue;
-            }
-            let entry = TopEntry {
-                keys: top_keys(&view, orders),
-                seq,
-                id: id.clone(),
-                ptr: ptr.clone(),
-            };
-            let item = TopItem { entry, orders };
-            if heap.len() < k {
-                heap.push(item);
-            } else if let Some(worst) = heap.peek() {
-                if item < *worst {
-                    heap.pop();
+        if let Some(keys) = keys {
+            for (seq, (id, ptr)) in keys.iter().enumerate() {
+                Self::check_cancel(cancel)?;
+                let Some(shared) = storage.read_pointer_shared(ptr)? else { continue };
+                let bytes: &[u8] = &shared;
+                let Some(view) = HakoDocView::new(bytes) else { continue };
+                if need_match && !trust_scan && !matches_filters_view(id, bytes, plan) {
+                    continue;
+                }
+                let entry = TopEntry {
+                    keys: top_keys(&view, orders),
+                    seq,
+                    id: id.clone(),
+                    ptr: ptr.clone(),
+                };
+                let item = TopItem { entry, orders };
+                if heap.len() < k {
                     heap.push(item);
+                } else if let Some(worst) = heap.peek() {
+                    if item < *worst {
+                        heap.pop();
+                        heap.push(item);
+                    }
                 }
             }
+        } else {
+            // Stream the scan source directly: rejected rows are never
+            // materialised as (String, Pointer) pairs.
+            let mut seq = 0usize;
+            self.visit_scan_rows(
+                &storage,
+                indexes,
+                &plan.scan,
+                &plan.collection,
+                &mut |id, ptr| {
+                    Self::check_cancel(cancel)?;
+                    let Some(shared) = storage.read_pointer_shared(ptr)? else {
+                        seq += 1;
+                        return Ok(true);
+                    };
+                    let bytes: &[u8] = &shared;
+                    let Some(view) = HakoDocView::new(bytes) else {
+                        seq += 1;
+                        return Ok(true);
+                    };
+                    if need_match && !trust_scan && !matches_filters_view(id, bytes, plan) {
+                        seq += 1;
+                        return Ok(true);
+                    }
+                    let entry = TopEntry {
+                        keys: top_keys(&view, orders),
+                        seq,
+                        id: id.to_string(),
+                        ptr: ptr.clone(),
+                    };
+                    let item = TopItem { entry, orders };
+                    if heap.len() < k {
+                        heap.push(item);
+                    } else if let Some(worst) = heap.peek() {
+                        if item < *worst {
+                            heap.pop();
+                            heap.push(item);
+                        }
+                    }
+                    seq += 1;
+                    Ok(true)
+                },
+            )?;
         }
         // Best-first, then offset over successes + take limit (mirrors the
         // legacy slice order: offset first, then limit).
@@ -2279,7 +2342,7 @@ impl ParallelQueryExecutor {
             && covering.is_none()
             && matches!(plan.limit, Some(l) if l < doc_count);
         if topn {
-            let rows = self.execute_topn(storage_arc, &plan, docs_to_process, None)?;
+            let rows = self.execute_topn(storage_arc, indexes, &plan, Some(docs_to_process), None)?;
             return Ok(rows.into_iter().map(|(id, doc)| {
                 let time = doc._time;
                 let mut fields: Vec<(String, Value)> = doc.fields.into_iter()
