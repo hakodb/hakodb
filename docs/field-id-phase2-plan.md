@@ -30,16 +30,29 @@ remains the next step, gated on a byte budget rather than a CPU target.
 * `VERSION7 = 7`: same framing as v6, ids are `u16` instead of `u64`.
   Writers emit v7 when `doc_format_v6` is on; `VERSION6` (v0.24.0 bytes) stays
   decodable, so upgrading an existing opt-in store does not corrupt it.
-* `field_id()` folds FNV-1a to 16 bits. The doc header is id-sorted and the
-  body lookup is a binary search, so a 16-bit collision only mis-ranks an
-  entry if two field names in one document hash to the same value.
+* `field_id()` folds FNV-1a to 16 bits, which can collide (birthday: ~50% by
+  ~300 distinct names). The encoder therefore never ships a duplicate id: it
+  sorts by `(id, name)` - the name tiebreak keeps the outcome independent of
+  insertion order - and runs `probe_u16_ids` over that order, moving each
+  collided entry to the first free integer above the run (the walk cascades, so
+  a moved entry can never pass an unchanged hash). Decode is then a plain binary
+  search and resolves every name.
+* If a collision run reaches the top of the u16 space there is no id left to
+  probe to, so that one document is written in the v6 u64 layout instead
+  (`encode_v6_wide`). Decode accepts both, so this is unobservable except as a
+  rare +12 B/field on that single doc.
+* The header parser requires strictly ascending ids and rejects a document
+  otherwise: it fails closed on corrupt or hostile bytes, rather than
+  binary-searching a table it cannot trust.
 * `patch_encoded` re-encodes v6 -> v7 (already the whole-doc path). Compaction
   already migrates v5 -> v7 via the same call.
 * `HakoDocView::names` and `DocView::names` are `SmallVec<[(u64, _); 8]>`:
   inline for normal docs, no `Arc` allocation per decode.
 * Tests: `v7_roundtrip_and_header`, `v7_size_narrows_every_field_by_12_bytes`,
-  and `v0240_v6_bytes_still_decode_and_migrate_to_v7` (hand-built v0.24.0
-  bytes must still decode and patch forward to v7).
+  `colliding_field_ids_stay_decodable` (birthday-found trio that ruins a naive
+  probe), `probe_handles_top_of_space`, and
+  `v0240_v6_bytes_still_decode_and_migrate_to_v7` (hand-built v0.24.0 bytes
+  must still decode and patch forward to v7).
 
 
 ## 1. Where the v6 bytes went (correction to the original plan)
