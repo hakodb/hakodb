@@ -41,7 +41,7 @@ fn v6_roundtrip_through_engine() {
         db.put("docs", "d1", &doc).expect("put");
         let raw = db.get_raw_bytes("docs", "d1").expect("raw").expect("present");
         assert_eq!(raw[0], 0xF1);
-        assert_eq!(raw[1], 6, "storage should write v6 when enabled");
+        assert_eq!(raw[1], 7, "storage should write the u16 layout when enabled");
         let got = db.get("docs", "d1").expect("get").expect("present");
         assert_eq!(got.fields, doc.fields);
         assert_eq!(db.get_view("docs", "d1").expect("view").unwrap().get("score"), Some(Value::Int(7)));
