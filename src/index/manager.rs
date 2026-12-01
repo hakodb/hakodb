@@ -40,6 +40,15 @@ pub struct IndexManager {
 /// (crash after the last snapshot) without trusting timestamps.
 pub type WalTails = HashMap<String, (u64, u64)>;
 
+/// Framed snapshot marker (#354): `b"HSF2"`, then `u16 version`, `u16
+/// section count`, then per section `u8 kind | u64 len | bytes`.
+const SNAP_FRAME_MAGIC: &[u8; 4] = b"HSF2";
+const SNAP_SEC_SECONDARY: u8 = 1;
+const SNAP_SEC_FTS: u8 = 2;
+const SNAP_SEC_COMPOSITE: u8 = 3;
+const SNAP_SEC_TAILS: u8 = 4;
+const SNAP_SEC_HNSW: u8 = 5;
+
 impl IndexManager {
     /// Register an FTS field. Returns true when the index was newly
     /// created — false = already present, no-op. The #217 P2 idempotent
@@ -402,19 +411,138 @@ impl IndexManager {
     /// the live def (dim/metric/params) and drops mismatches — a stale or
     /// foreign graph degrades to the rebuild path, never to wrong results.
     pub fn export_state_with_tails(&self, tails: &WalTails) -> Result<Vec<u8>, HakoError> {
-        bincode::serialize(&(
-            &self.secondary,
-            &self.fts,
-            self.composite.export_snapshot(),
-            tails,
-            &self.hnsw,
-        ))
-        .map_err(|e| HakoError::Corrupt(format!("Index export failed: {}", e)))
+        // Framed snapshot (#354): each index family is its own length-prefixed
+        // bincode section, so recovery can deserialize them in parallel on
+        // rayon workers. Import also accepts the old single-blob layout.
+        let secondary = bincode::serialize(&self.secondary)
+            .map_err(|e| HakoError::Corrupt(format!("Index export failed: {e}")))?;
+        let fts = bincode::serialize(&self.fts)
+            .map_err(|e| HakoError::Corrupt(format!("Index export failed: {e}")))?;
+        let composite = bincode::serialize(&self.composite.export_snapshot())
+            .map_err(|e| HakoError::Corrupt(format!("Index export failed: {e}")))?;
+        let tails_b = bincode::serialize(tails)
+            .map_err(|e| HakoError::Corrupt(format!("Index export failed: {e}")))?;
+        let hnsw = bincode::serialize(&self.hnsw)
+            .map_err(|e| HakoError::Corrupt(format!("Index export failed: {e}")))?;
+
+        let sections: [(u8, &[u8]); 5] = [
+            (SNAP_SEC_SECONDARY, &secondary),
+            (SNAP_SEC_FTS, &fts),
+            (SNAP_SEC_COMPOSITE, &composite),
+            (SNAP_SEC_TAILS, &tails_b),
+            (SNAP_SEC_HNSW, &hnsw),
+        ];
+        let mut out = Vec::with_capacity(
+            secondary.len() + fts.len() + composite.len() + tails_b.len() + hnsw.len() + 32,
+        );
+        out.extend_from_slice(SNAP_FRAME_MAGIC);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&(sections.len() as u16).to_le_bytes());
+        for (kind, body) in sections {
+            out.push(kind);
+            out.extend_from_slice(&(body.len() as u64).to_le_bytes());
+            out.extend_from_slice(body);
+        }
+        Ok(out)
+    }
+
+    /// Framed import (#354): one length-prefixed section per index family.
+    /// Returns `None` if the blob is not in the framed layout so the caller
+    /// can fall through to the legacy single-blob branches.
+    fn try_import_framed(
+        &mut self,
+        bytes: &[u8],
+        skip: &std::collections::HashSet<String>,
+    ) -> Option<(bool, Option<WalTails>)> {
+        if bytes.len() < 8 || &bytes[..4] != SNAP_FRAME_MAGIC {
+            return None;
+        }
+        let count = u16::from_le_bytes(bytes[6..8].try_into().ok()?) as usize;
+        let mut pos = 8usize;
+        let mut secondary_b = None;
+        let mut fts_b = None;
+        let mut composite_b = None;
+        let mut tails_b = None;
+        let mut hnsw_b = None;
+        for _ in 0..count {
+            let kind = *bytes.get(pos)?;
+            pos += 1;
+            let len = u64::from_le_bytes(bytes.get(pos..pos + 8)?.try_into().ok()?) as usize;
+            pos += 8;
+            let body = bytes.get(pos..pos + len)?;
+            pos += len;
+            match kind {
+                SNAP_SEC_SECONDARY => secondary_b = Some(body),
+                SNAP_SEC_FTS => fts_b = Some(body),
+                SNAP_SEC_COMPOSITE => composite_b = Some(body),
+                SNAP_SEC_TAILS => tails_b = Some(body),
+                SNAP_SEC_HNSW => hnsw_b = Some(body),
+                _ => return None,
+            }
+        }
+        let tails: WalTails = match tails_b {
+            Some(b) => bincode::deserialize(b).ok()?,
+            None => Default::default(),
+        };
+
+        type SecMap =
+            HashMap<String, HashMap<String, crate::index::secondary_index::SecondaryIndex>>;
+        type FtsMap =
+            HashMap<String, HashMap<String, crate::index::inverted_index::InvertedIndex>>;
+        type Trees = HashMap<u32, crate::index::composite::composite_index::CompositeIndex>;
+        type Graphs = HashMap<String, HashMap<String, crate::index::vector::HnswIndex>>;
+
+        // Split the manager into disjoint fields so each family decodes and
+        // merges on its own rayon task. Fields never alias, so there is no
+        // lock and no shared mutable state between tasks.
+        let Self { secondary, fts, composite, vector, hnsw, .. } = self;
+        let ok = std::sync::atomic::AtomicBool::new(true);
+        rayon::scope(|s| {
+            s.spawn(|_| {
+                if let Some(body) = secondary_b {
+                    match bincode::deserialize::<SecMap>(body) {
+                        Ok(sec) => Self::merge_maps_skipping(secondary, sec, skip),
+                        Err(_) => ok.store(false, std::sync::atomic::Ordering::Relaxed),
+                    }
+                }
+            });
+            s.spawn(|_| {
+                if let Some(body) = fts_b {
+                    match bincode::deserialize::<FtsMap>(body) {
+                        Ok(map) => Self::merge_maps_skipping(fts, map, skip),
+                        Err(_) => ok.store(false, std::sync::atomic::Ordering::Relaxed),
+                    }
+                }
+            });
+            s.spawn(|_| {
+                if let Some(body) = composite_b {
+                    match bincode::deserialize::<(Trees, u32)>(body) {
+                        Ok((trees, next_id)) => {
+                            composite.import_snapshot_filtered(trees, next_id, skip)
+                        }
+                        Err(_) => ok.store(false, std::sync::atomic::Ordering::Relaxed),
+                    }
+                }
+            });
+            s.spawn(|_| {
+                if let Some(body) = hnsw_b {
+                    match bincode::deserialize::<Graphs>(body) {
+                        Ok(graphs) => Self::import_graphs_into(vector, hnsw, graphs, skip),
+                        Err(_) => ok.store(false, std::sync::atomic::Ordering::Relaxed),
+                    }
+                }
+            });
+        });
+        if ok.load(std::sync::atomic::Ordering::Relaxed) {
+            Some((true, Some(tails)))
+        } else {
+            None
+        }
     }
 
     /// True when the manager holds any RAM entries for `collection`
     /// (secondary, fts, or composite trees). Vector counts as a
-    /// registration (P0 keeps no RAM entries — rescan trivially holds).
+    /// registration (P0 keeps no RAM entries - rescan trivially holds).
     pub fn has_collection(&self, collection: &str) -> bool {
         self.secondary.contains_key(collection)
             || self.fts.contains_key(collection)
@@ -494,14 +622,17 @@ impl IndexManager {
     //     Ok(())
     // }
      pub fn import_state(&mut self, bytes: &[u8], skip: &std::collections::HashSet<String>) -> Result<(bool, Option<WalTails>), HakoError> {
-        // Returns (composite trees came from the snapshot, WAL tails or
-        // None when the file predates them). Four-element files are
-        // current; three-element restore everything but report no tails
-        // (caller rescans — one-time upgrade cost); legacy two-element
-        // files restore secondary/fts and backfill composites from data.
-        // Collections in `skip` were (re)built by a touch/load after
-        // open — newer than any snapshot — so their entries are left
-        // alone (both orders converge identically this way).
+        // Framed snapshot (#354) first: per-family sections deserialize in
+        // parallel on rayon. Fall through to the legacy single-blob layouts
+        // when the marker is absent (old stores) or a section is corrupt.
+        if let Some(done) = self.try_import_framed(bytes, skip) {
+            return Ok(done);
+        }
+        // Legacy single-blob layouts: (sec, fts, (trees, next_id)) is the
+        // 4-element form (no tails, so the caller rescans once), and the
+        // oldest (sec, fts) form restores secondary/fts only and backfills
+        // composites from data. `skip` marks collections rebuilt after open;
+        // their entries are left alone either way.
         type Trees = HashMap<u32, crate::index::composite::composite_index::CompositeIndex>;
         // 5-element (#189): graphs ride along. Each graph is validated
         // against its live def (dim/metric/params) — mismatching or
@@ -520,7 +651,7 @@ impl IndexManager {
             Self::merge_maps_skipping(&mut self.secondary, sec, skip);
             Self::merge_maps_skipping(&mut self.fts, fts, skip);
             self.composite.import_snapshot_filtered(trees, next_id, skip);
-            self.import_graphs(graphs, skip);
+            Self::import_graphs_into(&self.vector, &mut self.hnsw, graphs, skip);
             return Ok((true, Some(tails)));
         }
         if let Ok((sec, fts, (trees, next_id))) = bincode::deserialize::<(
@@ -550,8 +681,9 @@ impl IndexManager {
     /// between snapshots invalidates its graph), skip collections that
     /// were touched after open (fresher than any snapshot), and force
     /// `complete = false` so the repair pass gates ANN until it ran.
-    fn import_graphs(
-        &mut self,
+    fn import_graphs_into(
+        vector: &HashMap<String, HashMap<String, VectorDef>>,
+        hnsw: &mut HashMap<String, HashMap<String, HnswIndex>>,
         graphs: HashMap<String, HashMap<String, crate::index::vector::HnswIndex>>,
         skip: &std::collections::HashSet<String>,
     ) {
@@ -559,7 +691,7 @@ impl IndexManager {
             if skip.contains(&col) {
                 continue;
             }
-            let defs = match self.vector.get(&col) {
+            let defs = match vector.get(&col) {
                 Some(d) => d,
                 None => continue,
             };
@@ -581,8 +713,7 @@ impl IndexManager {
                     continue;
                 }
                 graph.set_complete(false);
-                self.hnsw
-                    .entry(col.clone())
+                hnsw.entry(col.clone())
                     .or_default()
                     .insert(field, graph);
             }
