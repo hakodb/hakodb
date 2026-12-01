@@ -708,6 +708,48 @@ fn match_preverified_fields<'a, I, K>(
     }
 }
 
+/// Field-id variant of [`match_preverified_fields`]: the filter's id is already
+/// compiled into `keys` (per fused page), so a candidate field costs one integer
+/// compare instead of a name lookup. The name is only resolved on an id hit,
+/// which is what makes a u16 fold collision safe: the id alone never proves the
+/// field name.
+fn match_preverified_fields_ids(
+    plan: &crate::query::plan::QueryPlan,
+    keys: &crate::query::match_key::MatchKeys,
+    match_bufs: &mut MatchScratch,
+    view: &HakoDocView,
+) {
+    let Some(iter) = view.iter_ids() else { return };
+    for (id, tag, data) in iter {
+        for (i, f) in plan.filters.iter().enumerate() {
+            if match_bufs.and_matches[i] {
+                continue;
+            }
+            // The document's own header decides which id this name maps to:
+            // a collision probe at encode time may have shifted it, so hashing
+            // the filter name again would miss the shifted entry.
+            let Some(wanted) = view.id_of(f.field.as_str()) else { continue };
+            if wanted != id {
+                continue;
+            }
+            let Some(expected) = keys.filters.get(i) else { continue };
+            if expected.is_empty() {
+                continue;
+            }
+            if f.op == Operator::Eq && expected.tag() == Some(tag) {
+                // Same canonical tag: byte equality IS value equality.
+                if !expected.matches(tag, data) {
+                    // A later duplicate field may still match, keep walking.
+                    continue;
+                }
+                match_bufs.and_matches[i] = true;
+            } else if compare_raw_bytes(tag, data, &f.op, &f.value) {
+                match_bufs.and_matches[i] = true;
+            }
+        }
+    }
+}
+
 pub(crate) fn matches_filters_view_cached(
     doc_id: &str,
     bytes: &[u8],
@@ -729,10 +771,12 @@ pub(crate) fn matches_filters_view_cached(
     }
 
     let Some(view) = HakoDocView::new(bytes) else { return false; };
-    // Byte-safe preverification accepts raw keys: winners are decoded strictly
-    // downstream. Raw egress keeps `iter()` so malformed keys can never leak
-    // into JSON without validation.
-    if strict_keys {
+    // Field-id documents match on the integer id first; v5 keeps the byte-key
+    // walk. OR groups stay on the name-based path (their predicates are not
+    // precompiled into `keys`).
+    if view.is_field_id() && plan.or_groups.is_empty() && !view.has_duplicate_ids() {
+        match_preverified_fields_ids(plan, keys, &mut match_bufs, &view);
+    } else if strict_keys {
         match_preverified_fields(plan, keys, &mut match_bufs, view.iter());
     } else {
         match_preverified_fields(plan, keys, &mut match_bufs, view.iter_raw());
