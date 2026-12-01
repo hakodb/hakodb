@@ -16,7 +16,7 @@ const VERSION7: u8 = 7;
 
 /// Stable field id: pure FNV-1a of the field name. No global registry, no
 /// first-use counter and no lock — two peers always derive the same id.
-fn field_id(name: &[u8]) -> u16 {
+pub(crate) fn field_id(name: &[u8]) -> u16 {
     let mut h = 0xcbf29ce484222325u64;
     for b in name {
         h ^= *b as u64;
@@ -30,7 +30,7 @@ fn field_id(name: &[u8]) -> u16 {
 /// The full 64-bit hash, used only by the v6 escape hatch when a document's
 /// field names exhaust the u16 id space.
 #[inline]
-fn wide_field_id(name: &[u8]) -> u64 {
+pub(crate) fn wide_field_id(name: &[u8]) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
     for b in name {
         h ^= *b as u64;
@@ -1070,6 +1070,43 @@ impl<'a> HakoDocView<'a> {
         self.fields_count as usize
     }
 
+    /// True for the field-id layouts (v6/v7), where the body carries ids
+    /// instead of key bytes.
+    pub(crate) fn is_field_id(&self) -> bool {
+        self.version == VERSION6 || self.version == VERSION7
+    }
+
+    /// True when two header entries share an id. The id alone then cannot
+    /// name a field, so id-based matching must not be used for this document:
+    /// callers fall back to the name-based matcher. Normal documents (unique
+    /// ids) pay one comparison per header entry.
+    pub(crate) fn has_duplicate_ids(&self) -> bool {
+        self.names.windows(2).any(|w| w[0].0 == w[1].0)
+    }
+
+    /// Resolve a field name to the id this document actually stored. The
+    /// header is authoritative: a collision probe at encode time may have
+    /// shifted an id, so hashing the name again would miss the shifted entry.
+    /// Small linear scan (header is a handful of entries, not a map).
+    pub(crate) fn id_of(&self, name: &str) -> Option<u64> {
+        self.names.iter().find(|(_, n)| *n == name).map(|(id, _)| *id)
+    }
+
+    /// Walk the body by field id instead of by name: `(id, tag, value span)`.
+    /// Returns `None` for v5 documents, which have no ids to walk. Unlike
+    /// `iter()`/`iter_raw()`, no name is resolved per field.
+    pub(crate) fn iter_ids(&self) -> Option<HakoDocIdIter<'a>> {
+        if !self.is_field_id() {
+            return None;
+        }
+        Some(HakoDocIdIter {
+            bytes: self.bytes,
+            pos: self.body_start,
+            remaining: self.fields_count,
+            version: self.version,
+        })
+    }
+
     /// Dotted-path fetch hook, borrowed cursor flavor (hakodb#71 F2).
     /// Same contract as [`DocView::get_path`]: Map-only descent, None on
     /// any miss / empty segment / non-Map mid-path, no decode of skipped
@@ -1455,6 +1492,32 @@ pub struct HakoDocRawIter<'a> {
     names: smallvec::SmallVec<[(u64, &'a str); 8]>,
 }
 
+/// Body walk by field id (v6/v7). Yields `(id, tag, value span)` without
+/// resolving the name: filter matching compares the integer id first and only
+/// resolves a name on a hit (collision guard).
+pub struct HakoDocIdIter<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    remaining: u16,
+    version: u8,
+}
+
+impl<'a> Iterator for HakoDocIdIter<'a> {
+    type Item = (u64, u8, &'a [u8]);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let id = read_id(self.bytes, &mut self.pos, self.version)?;
+        let tag = *self.bytes.get(self.pos)?;
+        self.pos += 1;
+        let start = self.pos;
+        skip_value(tag, self.bytes, &mut self.pos)?;
+        self.remaining -= 1;
+        Some((id, tag, &self.bytes[start..self.pos]))
+    }
+}
+
 impl<'a> Iterator for HakoDocRawIter<'a> {
     type Item = (&'a [u8], u8, &'a [u8]);
     fn next(&mut self) -> Option<Self::Item> {
@@ -1623,6 +1686,56 @@ mod v6_tests {
         for (k, _, _) in view.iter_raw() { raw.push(String::from_utf8(k.to_vec()).unwrap()); }
         raw.sort();
         assert_eq!(raw, keys);
+    }
+
+    #[test]
+    fn folded_id_collision_does_not_cross_match() {
+        use crate::config::{DurabilityMode, HakoConfig};
+        use crate::engine::Hako;
+        use crate::query::query::Query;
+
+        // Find two distinct names whose u16 fold collides.
+        let mut seen: std::collections::HashMap<u16, String> = Default::default();
+        let (a, b) = (0..5_000u32)
+            .find_map(|i| {
+                let name = format!("f{i}");
+                let id = field_id(name.as_bytes());
+                match seen.get(&id) {
+                    Some(other) => Some((other.clone(), name)),
+                    None => {
+                        seen.insert(id, name);
+                        None
+                    }
+                }
+            })
+            .expect("a fold collision exists among 5000 names");
+
+        let dir = std::env::temp_dir().join(format!("hako-fold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Hako::open(
+            &dir,
+            HakoConfig {
+                doc_format_v6: true,
+                durability_mode: DurabilityMode::Manual,
+                background_maintenance: false,
+                ..Default::default()
+            },
+        )
+        .expect("open");
+        let mut doc = HakoDoc::default();
+        doc.insert(a.clone(), Value::Int(1));
+        doc.insert(b.clone(), Value::Int(2));
+        db.put("records", "d1", &doc).expect("put");
+
+        // Each field must match only its own value: a=1 and b=2, never the
+        // other's, even though their folded ids are identical.
+        assert_eq!(db.query(Query::new("records").where_eq(&a, Value::Int(1))).unwrap().len(), 1);
+        assert_eq!(db.query(Query::new("records").where_eq(&b, Value::Int(2))).unwrap().len(), 1);
+        assert!(db.query(Query::new("records").where_eq(&a, Value::Int(2))).unwrap().is_empty());
+        assert!(db.query(Query::new("records").where_eq(&b, Value::Int(1))).unwrap().is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
