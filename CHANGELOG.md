@@ -2,6 +2,51 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.24.1 - Plan-cache offset regression fix + narrower field ids (#341, #369)
+
+- **P0 regression fix: `offset` is back in the plan-cache key (#341, PR #371).**
+  PR #344 removed it and had `rebind_cached_plan()` rewrite `scan_limit`
+  afterwards without rebuilding `ScanType`, so a plan compiled for offset 0
+  was reused for a deep page and the executor materialised the whole prefix.
+  hakobench Off QPS 112k -> 102 (~1100x) and `--gate` FAILed; both are restored
+  by keying offset again and letting the planner's `scan_limit` stand.
+  Local probe (10k docs, `ORDER BY id LIMIT 20 OFFSET 5000`, warm cache):
+  **6.514 / 5.379 / 6.868 ms -> 0.015 / 0.015 / 0.016 ms** with identical
+  checksum `20:b_05000`.
+- **Plan-cache hot path** (#341 P0 #2): the secondary-only field set is now
+  memoised per collection instead of re-walking `indexes_for_collection()` on
+  every `hash_query()` call; invalidated together with the rest of the cache.
+- **v7 document layout for the opt-in field-id format (#369 phase 2, step 1).**
+  With `HakoConfig.doc_format_v6 = true` the writer now emits `VERSION 7`
+  (u16 ids) instead of v6 (u64 ids). Same framing, no collection context at
+  decode, no signature change. `VERSION 6` bytes from v0.24.0 still decode and
+  migrate to v7 on patch/compact, so upgrading an opted-in store is safe.
+  **Downgrade is not supported**: v0.24.0 cannot read v7 documents, so do not
+  enable the flag if you may need to roll back.
+- **Collision-safe field ids (#373).** `field_id()` folds FNV-1a to 16 bits and
+  the encoder probes collisions against the previous *raw* id with a monotonic
+  high-water mark; a collision run that exhausts the u16 space falls back to the
+  u64 v6 layout (`encode_v6_wide`) instead of emitting a duplicate id that
+  decode would reject. The header parser requires strictly ascending ids and
+  fails closed on corrupt bytes.
+- **Decode allocation trim:** the per-document id->name table is now
+  `SmallVec<...; 8>` instead of `Arc<Vec<...>>`, so an ordinary decode no longer
+  allocates an `Arc` + `Vec` for the header.
+
+  Measured, 5-field documents on the hako-backend box:
+  **158.4 B/doc (v6) -> 98.4 B/doc (v7, -38%)**, `get` latency flat
+  (2.24 us), point-read upgrade path 5000/5000 docs decoded.
+
+- **A/B against v0.24.0 (rust-harness, 10k docs, `--profile optimal`,
+  5 runs per side per direction, warm and `--cold-start`, 40 logs total):
+  17/17 checksum MATCH in every run; no lane regresses >15% once run order
+  is accounted for.** Reopen median 125.8 ms (base) vs 130.2 ms (candidate)
+  in the forward series and the reverse in the reversed series, i.e. noise.
+  The early `write`/`seed` slowdown was an artifact of always running the
+  candidate second; it flips when the order is reversed.
+- No change to the default format (`doc_format_v6` stays false), no public API
+  change, no wire-format change (sync wire stays v5), no durability change.
+
 ### v0.19.6 — SIMD distance kernels + whole-graph adjacency memo (#172/#173)
 - **Whole-graph adjacency memo (G2 re-scope, #173).** `graph_components`,
   `find_cycle`, `topo_sort` and `degree_centrality` today decode the full
