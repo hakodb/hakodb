@@ -72,10 +72,29 @@ fn login_q() -> Query {
 }
 
 /// The persisted snapshot must hold the full composite tree (id 1).
-/// Shapes mirror export_state's tuple exactly.
+/// Accepts both layouts: the framed per-family sections (#354) and the
+/// legacy single-blob tuple.
 #[allow(clippy::type_complexity)]
 fn persisted_composite_len(dir: &std::path::Path) -> usize {
     let bytes = std::fs::read(dir.join("_indices").join("ram_indexes.bin")).expect("snapshot file");
+    if bytes.starts_with(b"HSF2") {
+        let count = u16::from_le_bytes(bytes[6..8].try_into().unwrap()) as usize;
+        let mut pos = 8usize;
+        for _ in 0..count {
+            let kind = bytes[pos];
+            pos += 1;
+            let len = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()) as usize;
+            pos += 8;
+            let body = &bytes[pos..pos + len];
+            pos += len;
+            if kind == 3 {
+                let (trees, _): (HashMap<u32, CompositeIndex>, u32) =
+                    bincode::deserialize(body).expect("composite section parses");
+                return trees.get(&1).map(|t| t.tree.len()).unwrap_or(0);
+            }
+        }
+        return 0;
+    }
     let (_, _, (trees, _)): (
         HashMap<String, HashMap<String, SecondaryIndex>>,
         HashMap<String, HashMap<String, InvertedIndex>>,

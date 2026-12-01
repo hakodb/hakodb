@@ -5707,7 +5707,9 @@ impl Hako {
                 "soft_delete_retention_secs": self.config.soft_delete_retention_secs,
                 "sweep_interval_secs": self.config.soft_delete_sweep_interval_secs
             },
-            "indexes_ready": self.is_indexes_ready(),
+            // Readiness must come from the same sample as `quiescence`, or a
+            // recovery finishing between the two reads makes them disagree.
+            "indexes_ready": q.indexes_ready,
             "index_defs": index_defs,
             "quiescence": {
                 "is_quiescent": q.is_quiescent(),
