@@ -497,8 +497,8 @@ impl IndexManager {
         // lock and no shared mutable state between tasks.
         let Self { secondary, fts, composite, vector, hnsw, .. } = self;
         let ok = std::sync::atomic::AtomicBool::new(true);
-        rayon::scope(|s| {
-            s.spawn(|_| {
+        std::thread::scope(|s| {
+            s.spawn(|| {
                 if let Some(body) = secondary_b {
                     match bincode::deserialize::<SecMap>(body) {
                         Ok(sec) => Self::merge_maps_skipping(secondary, sec, skip),
@@ -506,7 +506,7 @@ impl IndexManager {
                     }
                 }
             });
-            s.spawn(|_| {
+            s.spawn(|| {
                 if let Some(body) = fts_b {
                     match bincode::deserialize::<FtsMap>(body) {
                         Ok(map) => Self::merge_maps_skipping(fts, map, skip),
@@ -514,7 +514,7 @@ impl IndexManager {
                     }
                 }
             });
-            s.spawn(|_| {
+            s.spawn(|| {
                 if let Some(body) = composite_b {
                     match bincode::deserialize::<(Trees, u32)>(body) {
                         Ok((trees, next_id)) => {
@@ -524,7 +524,7 @@ impl IndexManager {
                     }
                 }
             });
-            s.spawn(|_| {
+            s.spawn(|| {
                 if let Some(body) = hnsw_b {
                     match bincode::deserialize::<Graphs>(body) {
                         Ok(graphs) => Self::import_graphs_into(vector, hnsw, graphs, skip),
