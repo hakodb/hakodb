@@ -497,8 +497,19 @@ impl IndexManager {
         // lock and no shared mutable state between tasks.
         let Self { secondary, fts, composite, vector, hnsw, .. } = self;
         let ok = std::sync::atomic::AtomicBool::new(true);
-        std::thread::scope(|s| {
-            s.spawn(|| {
+        // A dedicated, lazily-created pool: reusing it avoids per-reopen
+        // thread spawn, and keeping it separate from the global rayon pool
+        // avoids starving the query executor that shares that pool.
+        static IMPORT_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+        let pool = IMPORT_POOL.get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .thread_name(|i| format!("hako-import-{i}"))
+                .build()
+                .expect("import pool")
+        });
+        pool.scope(|s| {
+            s.spawn(|_| {
                 if let Some(body) = secondary_b {
                     match bincode::deserialize::<SecMap>(body) {
                         Ok(sec) => Self::merge_maps_skipping(secondary, sec, skip),
@@ -506,7 +517,7 @@ impl IndexManager {
                     }
                 }
             });
-            s.spawn(|| {
+            s.spawn(|_| {
                 if let Some(body) = fts_b {
                     match bincode::deserialize::<FtsMap>(body) {
                         Ok(map) => Self::merge_maps_skipping(fts, map, skip),
@@ -514,7 +525,7 @@ impl IndexManager {
                     }
                 }
             });
-            s.spawn(|| {
+            s.spawn(|_| {
                 if let Some(body) = composite_b {
                     match bincode::deserialize::<(Trees, u32)>(body) {
                         Ok((trees, next_id)) => {
@@ -524,7 +535,7 @@ impl IndexManager {
                     }
                 }
             });
-            s.spawn(|| {
+            s.spawn(|_| {
                 if let Some(body) = hnsw_b {
                     match bincode::deserialize::<Graphs>(body) {
                         Ok(graphs) => Self::import_graphs_into(vector, hnsw, graphs, skip),
