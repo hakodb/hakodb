@@ -26,9 +26,13 @@ pub enum DurabilityMode {
 /// Engine configuration passed to [`crate::engine::Hako::open`].
 #[derive(Debug, Clone)]
 pub struct HakoConfig {
-    /// Write new documents in the v6 field-id format. Default false keeps
-    /// on-disk bytes identical until explicitly enabled; decoding always
-    /// accepts both v5 and v6. Phase 1 kill switch for #369.
+    /// Write new documents in the field-id format. Default false keeps on-disk
+    /// bytes identical until explicitly enabled. Since v0.24.1 the writer emits
+    /// `VERSION 7` (u16 ids); readers accept v5, v6 (v0.24.0) and v7.
+    ///
+    /// **Forward-only compatibility**: documents written with this flag on are
+    /// readable by v0.24.1+, but NOT by v0.24.0 (which only understands v5/v6).
+    /// Do not enable it if you might need to roll back to v0.24.0.
     pub doc_format_v6: bool,
     pub mmap_size: usize,
     pub page_size: usize,
