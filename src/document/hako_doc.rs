@@ -1218,16 +1218,22 @@ impl<'a> HakoDocView<'a> {
         if !self.trusted {
             return false;
         }
+        let n = ids.len().min(names.len());
         let mut pos = self.name_start;
         for _ in 0..self.name_count {
             let Some(id) = read_id(self.bytes, &mut pos, self.version) else { return false };
             let Some(&len) = self.bytes.get(pos) else { return false };
             pos += 1;
             let Some(slice) = self.bytes.get(pos..pos + len as usize) else { return false };
-            let Some(name) = std::str::from_utf8(slice).ok() else { return false };
             pos += len as usize;
-            for i in 0..ids.len().min(names.len()) {
-                if u64::from(ids[i]) == id && names[i] == name {
+            // The stored name is only needed for an id that a query asks
+            // for: validating every header name cost more than the walk.
+            for i in 0..n {
+                if u64::from(ids[i]) != id {
+                    continue;
+                }
+                let Some(stored) = std::str::from_utf8(slice).ok() else { return false };
+                if names[i] == stored {
                     out[i] = true;
                 }
             }
@@ -1245,10 +1251,10 @@ impl<'a> HakoDocView<'a> {
             let len = *self.bytes.get(pos)? as usize;
             pos += 1;
             let slice = self.bytes.get(pos..pos + len)?;
-            let name = std::str::from_utf8(slice).ok()?;
             pos += len;
             if hid == id {
-                return Some(name);
+                // Only the matching name is validated.
+                return std::str::from_utf8(slice).ok();
             }
         }
         None

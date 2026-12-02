@@ -936,6 +936,15 @@ fn match_preverified_fields<'a, I, K>(
 /// compare instead of a name lookup. The name is only resolved on an id hit,
 /// which is what makes a u16 fold collision safe: the id alone never proves the
 /// field name.
+///
+/// ponytail: the fold-collision check is kept out of line. Inlined, it
+/// pushed this function past the inline budget and cost the id iterator
+/// its inlining (-6% on the scan lanes).
+#[inline(never)]
+fn trusted_name_matches(view: &HakoDocView, id: u64, name: &str) -> bool {
+    view.name_for_id(id) == Some(name)
+}
+
 fn match_preverified_fields_ids(
     plan: &crate::query::plan::QueryPlan,
     keys: &crate::query::match_key::MatchKeys,
@@ -990,7 +999,7 @@ fn match_preverified_fields_ids(
             // The document's header decides: only a hit whose stored name is
             // the filter's name counts. Checked on a hit only (the only case
             // that can produce a wrong row), so Eq filters pay nothing.
-            if trusted && view.name_for_id(wanted) != Some(f.field.as_str()) {
+            if trusted && !trusted_name_matches(view, wanted, f.field.as_str()) {
                 continue;
             }
             match_bufs.and_matches[i] = true;
