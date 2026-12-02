@@ -4,6 +4,9 @@ use super::task::QueryTask;
 use crate::query::filter::Operator;
 use std::cell::RefCell;
 
+/// Reusable per-thread match buffers: and flags, OR flags, id lookup.
+type MatchScratchSlot = (Vec<bool>, Vec<bool>, Vec<Option<u64>>);
+
 thread_local! {
     /// Scratch buffer for encoding filter values during byte-compare matching.
     /// Reused across rows so the fast match pass allocates nothing.
@@ -11,8 +14,8 @@ thread_local! {
     /// Scratch per-row match flags. Reused across rows so filtering
     /// allocates nothing after warmup (~2 small Vecs per row otherwise,
     /// i.e. ~20k allocs per 10k-row scan).
-    static MATCH_SCRATCH: RefCell<(Vec<bool>, Vec<bool>)> =
-        const { RefCell::new((Vec::new(), Vec::new())) };
+    static MATCH_SCRATCH: RefCell<MatchScratchSlot> =
+        const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
 }
 
 /// Per-row match buffers borrowed from [`MATCH_SCRATCH`]. Parked back on
@@ -22,6 +25,8 @@ thread_local! {
 struct MatchScratch {
     and_matches: Vec<bool>,
     or_group_results: Vec<bool>,
+    /// Filter name -> this document's id, resolved once per document.
+    wanted_ids: Vec<Option<u64>>,
 }
 
 impl MatchScratch {
@@ -36,13 +41,17 @@ impl MatchScratch {
             and_matches.resize(n_and, false);
             or_group_results.clear();
             or_group_results.resize(n_or, false);
-            Self { and_matches, or_group_results }
+            let mut wanted_ids = std::mem::take(&mut slot.2);
+            wanted_ids.clear();
+            wanted_ids.resize(n_and, None);
+            Self { and_matches, or_group_results, wanted_ids }
         }) {
             return scratch;
         }
         Self {
             and_matches: vec![false; n_and],
             or_group_results: vec![false; n_or],
+            wanted_ids: vec![None; n_and],
         }
     }
 }
@@ -57,6 +66,9 @@ impl Drop for MatchScratch {
             let mut or_group_results = std::mem::take(&mut self.or_group_results);
             or_group_results.clear();
             slot.1 = or_group_results;
+            let mut wanted_ids = std::mem::take(&mut self.wanted_ids);
+            wanted_ids.clear();
+            slot.2 = wanted_ids;
         });
         // On failure the locals simply drop: correctness never depends
         // on the cache hitting.
@@ -720,6 +732,10 @@ fn match_preverified_fields_ids(
     view: &HakoDocView,
 ) {
     let Some(iter) = view.iter_ids() else { return };
+    // Resolve each filter name once per document, not once per field occurrence.
+    for (i, f) in plan.filters.iter().enumerate() {
+        match_bufs.wanted_ids[i] = view.id_of(f.field.as_str());
+    }
     for (id, tag, data) in iter {
         for (i, f) in plan.filters.iter().enumerate() {
             if match_bufs.and_matches[i] {
@@ -728,7 +744,7 @@ fn match_preverified_fields_ids(
             // The document's own header decides which id this name maps to:
             // a collision probe at encode time may have shifted it, so hashing
             // the filter name again would miss the shifted entry.
-            let Some(wanted) = view.id_of(f.field.as_str()) else { continue };
+            let Some(wanted) = match_bufs.wanted_ids[i] else { continue };
             if wanted != id {
                 continue;
             }
@@ -777,9 +793,15 @@ pub(crate) fn matches_filters_view_cached(
     if view.is_field_id() && plan.or_groups.is_empty() && !view.has_duplicate_ids() {
         match_preverified_fields_ids(plan, keys, &mut match_bufs, &view);
     } else if strict_keys {
-        match_preverified_fields(plan, keys, &mut match_bufs, view.iter());
-    } else {
+        if view.is_field_id() {
+            match_preverified_fields(plan, keys, &mut match_bufs, view.iter());
+        } else {
+            match_preverified_fields(plan, keys, &mut match_bufs, view.iter_v5());
+        }
+    } else if view.is_field_id() {
         match_preverified_fields(plan, keys, &mut match_bufs, view.iter_raw());
+    } else {
+        match_preverified_fields(plan, keys, &mut match_bufs, view.iter_raw_v5());
     }
     apply_dotted_filters(&view, plan, &mut match_bufs.and_matches, &mut match_bufs.or_group_results);
     validate_final_match(plan, &match_bufs.and_matches, &match_bufs.or_group_results)
