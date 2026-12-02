@@ -141,6 +141,8 @@ pub struct StorageEngine {
     pub(crate) columnar: parking_lot::Mutex<Option<ColumnarSidecar>>,
     pub(crate) write_version: std::sync::atomic::AtomicU64,
     pub(crate) columnar_enabled: bool,
+    /// Deduplicates background sidecar builds (one in flight per shard).
+    pub(crate) columnar_building: std::sync::atomic::AtomicBool,
 }
 
 /// One dense column per field, aligned with `keys`. Values are cloned once at
@@ -163,16 +165,25 @@ impl StorageEngine {
     /// Build (or reuse) the dense columnar sidecar for a scan order. `scan_field`
     /// is the field the executor ordered by (`id` means the document id).
     /// Values are cloned once per generation; a missing field reads as `Null`.
+    /// A stale or absent sidecar returns `None`: the caller falls back to the
+    /// pointer path and spawns [`Self::spawn_columnar_build`] instead of
+    /// blocking a query on a full shard scan.
     pub(crate) fn columnar_current(
         &self,
         scan_field: &str,
     ) -> parking_lot::MutexGuard<'_, Option<ColumnarSidecar>> {
         let current = self.write_version.load(std::sync::atomic::Ordering::Acquire);
-        let mut guard = self.columnar.lock();
+        let guard = self.columnar.lock();
         if guard.as_ref().is_some_and(|c| c.generation == current) {
             return guard;
         }
+        drop(guard);
+        self.columnar.lock()
+    }
 
+    /// Compute one sidecar synchronously (called by the background builder).
+    fn build_columnar(&self, scan_field: &str) -> ColumnarSidecar {
+        let current = self.write_version.load(std::sync::atomic::Ordering::Acquire);
         let mut entries: Vec<ColumnarEntry> = Vec::new();
         if let Ok(rows) = self.scan_prefix("") {
             for (doc_id, bytes) in rows {
@@ -215,12 +226,34 @@ impl StorageEngine {
                 fields.get_mut(name).unwrap().push(value);
             }
         }
-        *guard = Some(ColumnarSidecar {
+        ColumnarSidecar {
             generation: current,
             keys,
             fields,
+        }
+    }
+
+    /// Spawn one background build for `scan_field`, deduplicated by
+    /// `columnar_building`. The first query after open (or after a write) still
+    /// uses the pointer path; once this finishes, later queries use the sidecar.
+    pub(crate) fn spawn_columnar_build(storage: Arc<RwLock<StorageEngine>>, scan_field: String) {
+        if storage
+            .read()
+            .unwrap()
+            .columnar_building
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        std::thread::spawn(move || {
+            let col = { storage.read().unwrap().build_columnar(&scan_field) };
+            *storage.read().unwrap().columnar.lock() = Some(col);
+            storage
+                .read()
+                .unwrap()
+                .columnar_building
+                .store(false, std::sync::atomic::Ordering::Release);
         });
-        guard
     }
 
     pub fn open(
@@ -342,6 +375,7 @@ impl StorageEngine {
             columnar: parking_lot::Mutex::new(None),
             write_version: std::sync::atomic::AtomicU64::new(0),
             columnar_enabled: cfg.columnar_sidecar,
+            columnar_building: std::sync::atomic::AtomicBool::new(false),
         };
 
         let engine_wal_ops_replayed = engine.recover()?;

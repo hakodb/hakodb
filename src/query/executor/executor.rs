@@ -2215,7 +2215,14 @@ impl ParallelQueryExecutor {
             return Ok(None);
         }
         let col = storage.columnar_current(&scan_field);
-        let Some(col) = col.as_ref() else { return Ok(None) };
+        let Some(col) = col.as_ref() else {
+            // Not ready (or stale after a write): use the pointer path now and
+            // build in the background instead of blocking this query on a full
+            // shard scan. The next query may already use the sidecar.
+            drop(col);
+            crate::storage::engine::StorageEngine::spawn_columnar_build(storage_arc.clone(), scan_field);
+            return Ok(None);
+        };
         let Some(values) = col.fields.get(f.field.as_str()) else {
             return Ok(None);
         };
