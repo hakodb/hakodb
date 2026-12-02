@@ -315,10 +315,31 @@ pub fn prune_value(value: &Value, paths: &[Vec<&str>]) -> Value {
     }
 }
 
-/// Prune the value of top-level key for a full dotted projection.
-/// None means the key is not selected at all.
-pub fn prune_field_value(value: &Value, projection: &[String], key: &str) -> Option<Value> {
-    let mut whole = false;
+/// How a projection selects one top-level field.
+enum Projection<'a> {
+    /// The projection names the field outright: the value is kept as-is.
+    Whole,
+    /// The projection does not select the field.
+    Absent,
+    /// The projection selects nested paths inside the field.
+    Nested(Vec<Vec<&'a str>>),
+}
+
+/// Resolve a top-level field against the projection.
+///
+/// ponytail: a projection without dotted paths is the common case; it is
+/// decided by plain name compares, so the per-field `split('.')` walk (and
+/// its char searcher) is skipped.
+fn projection_shape<'a>(projection: &'a [String], key: &str) -> Projection<'a> {
+    if projection.iter().all(|p| !p.contains('.')) {
+        // Every entry is a plain field name, so a literal match is a
+        // whole-field selection.
+        return if projection.iter().any(|p| p == key) {
+            Projection::Whole
+        } else {
+            Projection::Absent
+        };
+    }
     let mut subs: Vec<Vec<&str>> = Vec::new();
     for p in projection {
         let mut segs = p.split('.');
@@ -327,20 +348,41 @@ pub fn prune_field_value(value: &Value, projection: &[String], key: &str) -> Opt
         }
         let rest: Vec<&str> = segs.collect();
         if rest.is_empty() {
-            whole = true;
-            break;
+            return Projection::Whole;
         }
         if rest.iter().any(|s| s.is_empty()) {
             continue; // malformed path selects nothing
         }
         subs.push(rest);
     }
-    if whole {
-        Some(value.clone())
-    } else if subs.is_empty() {
-        None
+    if subs.is_empty() {
+        Projection::Absent
     } else {
-        Some(prune_value(value, &subs))
+        Projection::Nested(subs)
+    }
+}
+
+/// Prune the value of top-level key for a full dotted projection.
+/// None means the key is not selected at all.
+pub fn prune_field_value(value: &Value, projection: &[String], key: &str) -> Option<Value> {
+    match projection_shape(projection, key) {
+        Projection::Whole => Some(value.clone()),
+        Projection::Absent => None,
+        Projection::Nested(subs) => Some(prune_value(value, &subs)),
+    }
+}
+
+/// Owned sibling of [`prune_field_value`]: a whole-field selection moves the
+/// value instead of cloning it (one copy + one free per field per row).
+pub(crate) fn prune_field_value_owned(
+    value: Value,
+    projection: &[String],
+    key: &str,
+) -> Option<Value> {
+    match projection_shape(projection, key) {
+        Projection::Whole => Some(value),
+        Projection::Absent => None,
+        Projection::Nested(subs) => Some(prune_value(&value, &subs)),
     }
 }
 

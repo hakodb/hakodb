@@ -4090,8 +4090,11 @@ impl Hako {
                 if !projection.is_empty() {
                     let mut kept = Vec::with_capacity(doc.fields.len());
                     for (field, value) in doc.fields {
+                        // ponytail: the owned prune moves a whole-field value
+                        // instead of cloning it (one copy + one free per
+                        // field per row).
                         if let Some(pruned) =
-                            crate::document::value::prune_field_value(&value, &projection, &field)
+                            crate::document::value::prune_field_value_owned(value, &projection, &field)
                         {
                             kept.push((field, pruned));
                         }
