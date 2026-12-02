@@ -245,6 +245,15 @@ impl HakoDoc {
             .map(|(_, name)| 2 + 1 + name.len())
             .sum();
 
+        // ponytail: name -> id lookup by binary search over a name-sorted
+        // view. The old linear scan was O(fields^2) string compares per
+        // encode (121 compares for an 11-field document). The lookup cannot
+        // miss (the ids came from this document), but the fallback to v5
+        // must leave `out` untouched, so a miss truncates the buffer.
+        let mut by_name: Vec<(&str, u16)> = ids.iter().map(|(id, n)| (*n, *id)).collect();
+        by_name.sort_by(|a, b| a.0.cmp(b.0));
+        let start = out.len();
+
         out.push(MAGIC);
         out.push(VERSION8);
         out.extend_from_slice(&self._time.to_le_bytes());
@@ -258,8 +267,13 @@ impl HakoDoc {
             out.extend_from_slice(name.as_bytes());
         }
         for (key, value) in &self.fields {
-            let id = ids.iter().find(|(_, n)| *n == key.as_ref()).map(|(id, _)| *id)
-                .expect("id came from this doc");
+            let id = match by_name.binary_search_by(|(n, _)| (*n).cmp(key.as_ref())) {
+                Ok(pos) => by_name[pos].1,
+                Err(_) => {
+                    out.truncate(start);
+                    return false;
+                }
+            };
             out.extend_from_slice(&id.to_le_bytes());
             Self::encode_value_to(value, out);
         }
@@ -320,6 +334,15 @@ impl HakoDoc {
         if bytes.len() < 12 || bytes[0] != MAGIC {
             return None;
         }
+        if bytes[1] == VERSION8 {
+            // Byte-level patch: the body is copied verbatim except for the
+            // updated fields, so a v8 patch never decodes the document
+            // (the old path decoded + re-encoded every patched doc, which
+            // made the v8 transaction lane ~60% slower than v5).
+            if let Some(patched) = Self::patch_encoded_v8(bytes, updates) {
+                return Some(patched);
+            }
+        }
         if bytes[1] == VERSION6 || bytes[1] == VERSION7 || bytes[1] == VERSION8 {
             // Field-id layouts patch by whole-doc re-encode: the body carries
             // ids, and a new key may not be in the header yet. v6 (u64 ids)
@@ -370,6 +393,78 @@ impl HakoDoc {
         }
         let total = (count + updates.len() - seen.iter().filter(|s| **s).count()) as u16;
         out[10..12].copy_from_slice(&total.to_le_bytes());
+        Some(out)
+    }
+
+    /// Byte-level patch for the v8 layout. Copies the header and the body
+    /// verbatim and splices the new value bytes over the updated fields.
+    ///
+    /// Returns `None` when the document cannot be patched in place — an
+    /// updated field that is not in the document (the header would have to
+    /// grow) or a header that is not strictly ascending (fail closed, the
+    /// caller re-encodes the whole document instead).
+    fn patch_encoded_v8(bytes: &[u8], updates: &[(String, Value)]) -> Option<Vec<u8>> {
+        let view = HakoDocView::new(bytes)?;
+        if updates.is_empty() {
+            return Some(bytes.to_vec());
+        }
+        // Header table: id -> name, in id order (the encoder keeps ids
+        // unique, so the mapping is unambiguous).
+        let mut names: NameTable<'_> = NameTable::new();
+        let mut pos = view.name_start;
+        let mut prev: Option<u64> = None;
+        for _ in 0..view.name_count {
+            let id = read_id(bytes, &mut pos, view.version)?;
+            if prev.is_some_and(|p| id <= p) {
+                return None;
+            }
+            prev = Some(id);
+            let len = *bytes.get(pos)? as usize;
+            pos += 1;
+            let name = std::str::from_utf8(bytes.get(pos..pos + len)?).ok()?;
+            pos += len;
+            names.push((id, name));
+        }
+        let mut applied = vec![false; updates.len()];
+        let mut out = Vec::with_capacity(bytes.len() + 32);
+        out.extend_from_slice(&bytes[..view.body_start]);
+        let mut body = view.body_start;
+        let mut scratch: Vec<u8> = Vec::new();
+        for _ in 0..view.fields_count {
+            let field_start = body;
+            let id = read_id(bytes, &mut body, view.version)?;
+            let tag = *bytes.get(body)?;
+            body += 1;
+            let value_start = body;
+            skip_value(tag, bytes, &mut body)?;
+            let name = names
+                .binary_search_by_key(&id, |(n, _)| *n)
+                .ok()
+                .map(|p| names[p].1)?;
+            // The last matching update wins (same as a decode + insert).
+            let mut hit = None;
+            for (idx, (k, _)) in updates.iter().enumerate() {
+                if k == name {
+                    applied[idx] = true;
+                    hit = Some(idx);
+                }
+            }
+            match hit {
+                Some(idx) => {
+                    scratch.clear();
+                    // The encoded value carries its own tag, so only the id
+                    // bytes are copied from the old body.
+                    Self::encode_value_to(&updates[idx].1, &mut scratch);
+                    out.extend_from_slice(&bytes[field_start..value_start - 1]);
+                    out.extend_from_slice(&scratch);
+                }
+                None => out.extend_from_slice(&bytes[field_start..body]),
+            }
+        }
+        // A field that is not in the document needs a new header entry.
+        if applied.iter().any(|a| !a) || body != bytes.len() {
+            return None;
+        }
         Some(out)
     }
 
@@ -1107,6 +1202,56 @@ impl<'a> HakoDocView<'a> {
     /// so the matcher needs no name-header lookup at all.
     pub(crate) fn trusted_ids(&self) -> bool {
         self.trusted
+    }
+
+    /// Mark which of `wanted` (compile-time field ids) this document stores
+    /// under the SAME name. One header pass: a 16-bit id collision must
+    /// never resolve to another field, so the stored name is compared too.
+    ///
+    /// Returns false for a layout whose ids are not the plain field hash
+    /// (a shifted id) or a header that does not parse — the caller then
+    /// falls back to the name-based path.
+    pub(crate) fn verify_wanted(&self, ids: &[u16], names: &[&str], out: &mut [bool]) -> bool {
+        for slot in out.iter_mut() {
+            *slot = false;
+        }
+        if !self.trusted {
+            return false;
+        }
+        let mut pos = self.name_start;
+        for _ in 0..self.name_count {
+            let Some(id) = read_id(self.bytes, &mut pos, self.version) else { return false };
+            let Some(&len) = self.bytes.get(pos) else { return false };
+            pos += 1;
+            let Some(slice) = self.bytes.get(pos..pos + len as usize) else { return false };
+            let Some(name) = std::str::from_utf8(slice).ok() else { return false };
+            pos += len as usize;
+            for i in 0..ids.len().min(names.len()) {
+                if u64::from(ids[i]) == id && names[i] == name {
+                    out[i] = true;
+                }
+            }
+        }
+        true
+    }
+
+    /// The name the document stores under `id`. The header is scanned until
+    /// the id is found (ids are unique), so a 16-bit fold collision with a
+    /// different field name is visible here.
+    pub(crate) fn name_for_id(&self, id: u64) -> Option<&'a str> {
+        let mut pos = self.name_start;
+        for _ in 0..self.name_count {
+            let hid = read_id(self.bytes, &mut pos, self.version)?;
+            let len = *self.bytes.get(pos)? as usize;
+            pos += 1;
+            let slice = self.bytes.get(pos..pos + len)?;
+            let name = std::str::from_utf8(slice).ok()?;
+            pos += len;
+            if hid == id {
+                return Some(name);
+            }
+        }
+        None
     }
 
     /// True when two header entries share an id. The id alone then cannot
@@ -1910,8 +2055,57 @@ mod v6_tests {
         assert!(db.query(Query::new("records").where_eq(&a, Value::Int(2))).unwrap().is_empty());
         assert!(db.query(Query::new("records").where_eq(&b, Value::Int(1))).unwrap().is_empty());
 
+        // The cross-document case: this document holds only `b`, so its id
+        // is the plain hash and the trusted path applies. A query for `a`
+        // must not match `b` under the colliding id.
+        let mut only_b = HakoDoc::default();
+        only_b.insert(b.clone(), Value::Int(2));
+        db.put("records", "d2", &only_b).expect("put");
+        let hits = db.query(Query::new("records").where_eq(&a, Value::Int(2))).unwrap();
+        assert!(
+            hits.iter().all(|(_, d)| d.get(&a) == Some(&Value::Int(2))),
+            "a filter matched b"
+        );
+        let hits = db.query(Query::new("records").where_eq(&b, Value::Int(2))).unwrap();
+        assert_eq!(hits.len(), 2);
+
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v8_patch_updates_bytes_in_place() {
+        let d = sample();
+        let bytes = d.encode_v8_buffered();
+        // An existing field: patched on the byte level, no full re-encode.
+        let patched = HakoDoc::patch_encoded(
+            &bytes,
+            &[("active".to_string(), Value::Bool(false))],
+        )
+        .unwrap();
+        assert_eq!(patched[1], VERSION8);
+        let mut expected = d.clone();
+        expected.insert("active", Value::Bool(false));
+        assert_eq!(HakoDoc::decode(&patched), Some(expected));
+        // A value that changes size still round-trips.
+        let patched = HakoDoc::patch_encoded(
+            &bytes,
+            &[("name".to_string(), Value::String("a much longer name".into()))],
+        )
+        .unwrap();
+        let mut expected = d.clone();
+        expected.insert("name", Value::String("a much longer name".into()));
+        assert_eq!(HakoDoc::decode(&patched), Some(expected));
+        // A field the document does not have needs a new header entry:
+        // the byte-level patch declines and the caller re-encodes.
+        let patched = HakoDoc::patch_encoded(
+            &bytes,
+            &[("brand_new".to_string(), Value::Int(5))],
+        )
+        .unwrap();
+        let mut expected = d.clone();
+        expected.insert("brand_new", Value::Int(5));
+        assert_eq!(HakoDoc::decode(&patched), Some(expected));
     }
 
     #[test]
