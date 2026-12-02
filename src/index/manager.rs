@@ -48,6 +48,8 @@ const SNAP_SEC_FTS: u8 = 2;
 const SNAP_SEC_COMPOSITE: u8 = 3;
 const SNAP_SEC_TAILS: u8 = 4;
 const SNAP_SEC_HNSW: u8 = 5;
+/// Columnar sidecars per collection (#337): derived dense arrays in scan order.
+pub(crate) const SNAP_SEC_COLUMNS: u8 = 6;
 
 impl IndexManager {
     /// Register an FTS field. Returns true when the index was newly
@@ -446,6 +448,29 @@ impl IndexManager {
         Ok(out)
     }
 
+    /// Return the columnar-sidecar section body, if the framed snapshot has
+    /// one. Recovery publishes it into shards so a reopen does not have to
+    /// rebuild the sidecar from a full shard scan.
+    pub(crate) fn columns_section(bytes: &[u8]) -> Option<Vec<u8>> {
+        if bytes.len() < 8 || &bytes[..4] != SNAP_FRAME_MAGIC {
+            return None;
+        }
+        let count = u16::from_le_bytes(bytes[6..8].try_into().ok()?) as usize;
+        let mut pos = 8usize;
+        for _ in 0..count {
+            let kind = *bytes.get(pos)?;
+            pos += 1;
+            let len = u64::from_le_bytes(bytes.get(pos..pos + 8)?.try_into().ok()?) as usize;
+            pos += 8;
+            let body = bytes.get(pos..pos + len)?;
+            pos += len;
+            if kind == SNAP_SEC_COLUMNS {
+                return Some(body.to_vec());
+            }
+        }
+        None
+    }
+
     /// Framed import (#354): one length-prefixed section per index family.
     /// Returns `None` if the blob is not in the framed layout so the caller
     /// can fall through to the legacy single-blob branches.
@@ -477,7 +502,9 @@ impl IndexManager {
                 SNAP_SEC_COMPOSITE => composite_b = Some(body),
                 SNAP_SEC_TAILS => tails_b = Some(body),
                 SNAP_SEC_HNSW => hnsw_b = Some(body),
-                _ => return None,
+                // Forward-compatible: skip derived sections the index importer
+                // does not understand (e.g. the columnar sidecar section).
+                _ => {}
             }
         }
         let tails: WalTails = match tails_b {
