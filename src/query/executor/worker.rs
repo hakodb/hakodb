@@ -5,7 +5,7 @@ use crate::query::filter::Operator;
 use std::cell::RefCell;
 
 /// Reusable per-thread match buffers: and flags, OR flags, id lookup.
-type MatchScratchSlot = (Vec<bool>, Vec<bool>, Vec<Option<u64>>);
+type MatchScratchSlot = MatchScratch;
 
 thread_local! {
     /// Scratch buffer for encoding filter values during byte-compare matching.
@@ -14,13 +14,16 @@ thread_local! {
     /// Scratch per-row match flags. Reused across rows so filtering
     /// allocates nothing after warmup (~2 small Vecs per row otherwise,
     /// i.e. ~20k allocs per 10k-row scan).
+    ///
+    /// ponytail: the scratch is BORROWED in place instead of taken and
+    /// parked back per row. The ping-pong copied three Vec headers in and
+    /// out on every row (4.5% of the scan profile).
     static MATCH_SCRATCH: RefCell<MatchScratchSlot> =
-        const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+        const { RefCell::new(MatchScratch::new()) };
 }
 
-/// Per-row match buffers borrowed from [`MATCH_SCRATCH`]. Parked back on
-/// drop, so every exit path (including `?` and early returns) recycles.
-/// Falls back to fresh Vecs if the scratch is busy or gone â€” never
+/// Per-row match buffers borrowed from [`MATCH_SCRATCH`]. A nested call
+/// (reentrant matcher) degrades to fresh Vecs instead of panicking — never
 /// panics, never leaks correctness, at worst one throwaway allocation.
 struct MatchScratch {
     and_matches: Vec<bool>,
@@ -30,48 +33,37 @@ struct MatchScratch {
 }
 
 impl MatchScratch {
-    fn take(n_and: usize, n_or: usize) -> Self {
-        // `try_with` (not `with`): a reentrant caller degrades to fresh
-        // Vecs instead of panicking on an outstanding borrow. Same in Drop.
-        if let Ok(scratch) = MATCH_SCRATCH.try_with(|slot| {
-            let mut slot = slot.borrow_mut();
-            let mut and_matches = std::mem::take(&mut slot.0);
-            let mut or_group_results = std::mem::take(&mut slot.1);
-            and_matches.clear();
-            and_matches.resize(n_and, false);
-            or_group_results.clear();
-            or_group_results.resize(n_or, false);
-            let mut wanted_ids = std::mem::take(&mut slot.2);
-            wanted_ids.clear();
-            wanted_ids.resize(n_and, None);
-            Self { and_matches, or_group_results, wanted_ids }
-        }) {
-            return scratch;
-        }
-        Self {
-            and_matches: vec![false; n_and],
-            or_group_results: vec![false; n_or],
-            wanted_ids: vec![None; n_and],
-        }
+    const fn new() -> Self {
+        Self { and_matches: Vec::new(), or_group_results: Vec::new(), wanted_ids: Vec::new() }
     }
-}
 
-impl Drop for MatchScratch {
-    fn drop(&mut self) {
+    /// Run `f` with the per-thread scratch sized for `n_and`/`n_or` filters.
+    /// Reuses the pooled buffers when the slot is free; a busy (reentrant)
+    /// or torn-down slot falls back to fresh Vecs — correct either way.
+    fn with<R>(n_and: usize, n_or: usize, f: impl FnOnce(&mut MatchScratch) -> R) -> R {
+        let mut f = Some(f);
+        let mut pooled = None;
         let _ = MATCH_SCRATCH.try_with(|slot| {
-            let mut slot = slot.borrow_mut();
-            let mut and_matches = std::mem::take(&mut self.and_matches);
-            and_matches.clear();
-            slot.0 = and_matches;
-            let mut or_group_results = std::mem::take(&mut self.or_group_results);
-            or_group_results.clear();
-            slot.1 = or_group_results;
-            let mut wanted_ids = std::mem::take(&mut self.wanted_ids);
-            wanted_ids.clear();
-            slot.2 = wanted_ids;
+            let Ok(mut slot) = slot.try_borrow_mut() else { return };
+            slot.and_matches.clear();
+            slot.and_matches.resize(n_and, false);
+            slot.or_group_results.clear();
+            slot.or_group_results.resize(n_or, false);
+            slot.wanted_ids.clear();
+            slot.wanted_ids.resize(n_and, None);
+            pooled = f.take().map(|f| f(&mut slot));
         });
-        // On failure the locals simply drop: correctness never depends
-        // on the cache hitting.
+        if let Some(r) = pooled {
+            return r;
+        }
+        let mut fresh = MatchScratch::new();
+        fresh.and_matches.resize(n_and, false);
+        fresh.or_group_results.resize(n_or, false);
+        fresh.wanted_ids.resize(n_and, None);
+        match f {
+            Some(f) => f(&mut fresh),
+            None => unreachable!("matcher callback consumed twice"),
+        }
     }
 }
 
@@ -254,9 +246,19 @@ fn finish_match(
 }
 
 pub(crate) fn unified_match_decode(doc_id: &str, bytes: &[u8], plan: &crate::query::plan::QueryPlan) -> Option<HakoDoc> {
+    MatchScratch::with(plan.filters.len(), plan.or_groups.len(), |match_bufs| {
+        unified_match_decode_with(doc_id, bytes, plan, match_bufs)
+    })
+}
+
+fn unified_match_decode_with(
+    doc_id: &str,
+    bytes: &[u8],
+    plan: &crate::query::plan::QueryPlan,
+    match_bufs: &mut MatchScratch,
+) -> Option<HakoDoc> {
     let view = HakoDocView::new(bytes)?;
 
-    let mut match_bufs = MatchScratch::take(plan.filters.len(), plan.or_groups.len());
     // NOTE: fields are addressed as `match_bufs.and/or_...` (not
     // destructured) so call sites keep their `&mut Vec -> &mut [bool]`
     // coercions. (The name avoids the inner `scratch` used below.)
@@ -330,7 +332,7 @@ pub(crate) fn unified_match_decode(doc_id: &str, bytes: &[u8], plan: &crate::que
     // Dotted filters decided post-scan when the top-level pass could not;
     // elemMatch clauses are matcher passes too â€” final verdict includes
     // them (any clause without a matching element rejects the row).
-    if finish_match(&view, plan, &mut match_bufs, verified) {
+    if finish_match(&view, plan, match_bufs, verified) {
         Some(HakoDoc { fields, _time: view._time })
     } else {
         None
@@ -339,8 +341,18 @@ pub(crate) fn unified_match_decode(doc_id: &str, bytes: &[u8], plan: &crate::que
 
 /// Unified decoder for projected queries. Only decodes fields needed for filters or results.
 pub(crate) fn unified_match_projected(doc_id: &str, bytes: &[u8], plan: &crate::query::plan::QueryPlan) -> Option<Vec<(String, Value)>> {
+    MatchScratch::with(plan.filters.len(), plan.or_groups.len(), |match_bufs| {
+        unified_match_projected_with(doc_id, bytes, plan, match_bufs)
+    })
+}
+
+fn unified_match_projected_with(
+    doc_id: &str,
+    bytes: &[u8],
+    plan: &crate::query::plan::QueryPlan,
+    match_bufs: &mut MatchScratch,
+) -> Option<Vec<(String, Value)>> {
     let view = HakoDocView::new(bytes)?;
-    let mut match_bufs = MatchScratch::take(plan.filters.len(), plan.or_groups.len());
 
     if !check_metadata_filters(doc_id, view._time, plan, &mut match_bufs.and_matches, &mut match_bufs.or_group_results) {
         return None;
@@ -372,7 +384,7 @@ pub(crate) fn unified_match_projected(doc_id: &str, bytes: &[u8], plan: &crate::
             }
         }
     }
-    if finish_match(&view, plan, &mut match_bufs, false) {
+    if finish_match(&view, plan, match_bufs, false) {
         Some(extracted)
     } else {
         None
@@ -782,8 +794,20 @@ pub(crate) fn matches_filters_view_cached(
     keys: &crate::query::match_key::MatchKeys,
     strict_keys: bool,
 ) -> bool {
+    MatchScratch::with(plan.filters.len(), plan.or_groups.len(), |match_bufs| {
+        matches_filters_view_cached_with(doc_id, bytes, plan, keys, strict_keys, match_bufs)
+    })
+}
+
+fn matches_filters_view_cached_with(
+    doc_id: &str,
+    bytes: &[u8],
+    plan: &crate::query::plan::QueryPlan,
+    keys: &crate::query::match_key::MatchKeys,
+    strict_keys: bool,
+    match_bufs: &mut MatchScratch,
+) -> bool {
     let doc_time = i64::from_le_bytes(bytes[2..10].try_into().unwrap_or([0;8]));
-    let mut match_bufs = MatchScratch::take(plan.filters.len(), plan.or_groups.len());
 
     if !check_metadata_filters(
         doc_id,
@@ -800,17 +824,17 @@ pub(crate) fn matches_filters_view_cached(
     // walk. OR groups stay on the name-based path (their predicates are not
     // precompiled into `keys`).
     if view.is_field_id() && plan.or_groups.is_empty() && !view.has_duplicate_ids() {
-        match_preverified_fields_ids(plan, keys, &mut match_bufs, &view);
+        match_preverified_fields_ids(plan, keys, match_bufs, &view);
     } else if strict_keys {
         if view.is_field_id() {
-            match_preverified_fields(plan, keys, &mut match_bufs, view.iter());
+            match_preverified_fields(plan, keys, match_bufs, view.iter());
         } else {
-            match_preverified_fields(plan, keys, &mut match_bufs, view.iter_v5());
+            match_preverified_fields(plan, keys, match_bufs, view.iter_v5());
         }
     } else if view.is_field_id() {
-        match_preverified_fields(plan, keys, &mut match_bufs, view.iter_raw());
+        match_preverified_fields(plan, keys, match_bufs, view.iter_raw());
     } else {
-        match_preverified_fields(plan, keys, &mut match_bufs, view.iter_raw_v5());
+        match_preverified_fields(plan, keys, match_bufs, view.iter_raw_v5());
     }
     apply_dotted_filters(&view, plan, &mut match_bufs.and_matches, &mut match_bufs.or_group_results);
     validate_final_match(plan, &match_bufs.and_matches, &match_bufs.or_group_results)

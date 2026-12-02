@@ -1301,6 +1301,10 @@ impl StorageEngine {
     /// Shared-bytes read: `Inlined` / `BlobPendingData` hand back the live
     /// Arc (zero copies); every other variant does one owned read wrapped
     /// in an Arc. Backs raw scans — bytes are opaque storage encoding.
+    ///
+    /// ponytail: inline — this runs once per scanned row and the call
+    /// overhead alone was ~10% of the scan profile.
+    #[inline]
     pub(crate) fn read_pointer_shared(&self, pointer: &Pointer) -> Result<Option<Arc<Vec<u8>>>> {
         match pointer {
             Pointer::Inlined(shared) => Ok(Some(Arc::clone(shared))),

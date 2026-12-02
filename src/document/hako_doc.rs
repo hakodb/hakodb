@@ -75,13 +75,20 @@ fn id_width(version: u8) -> usize {
 
 /// Read one field id at `*pos`, advancing it by the version's id width, and
 /// widen it to u64 so both on-disk layouts share one in-memory type.
+///
+/// ponytail: load the u16 straight from the slice. The old shape copied the
+/// id into a zeroed 8-byte array through `copy_from_slice` with a RUNTIME
+/// length, which is a memcpy call per field — 17% of the scan profile.
 #[inline]
 fn read_id(bytes: &[u8], pos: &mut usize, version: u8) -> Option<u64> {
-    let width = id_width(version);
-    let mut raw = [0u8; 8];
-    raw[..width].copy_from_slice(bytes.get(*pos..*pos + width)?);
-    *pos += width;
-    Some(u64::from_le_bytes(raw))
+    if id_width(version) == 2 {
+        let raw = bytes.get(*pos..*pos + 2)?;
+        *pos += 2;
+        return Some(u16::from_le_bytes(raw.try_into().ok()?) as u64);
+    }
+    let raw = bytes.get(*pos..*pos + 8)?;
+    *pos += 8;
+    Some(u64::from_le_bytes(raw.try_into().ok()?))
 }
 
 thread_local! {
@@ -967,6 +974,9 @@ pub struct HakoDocView<'a> {
 }
 
 impl<'a> HakoDocView<'a> {
+    /// ponytail: inline the header parse — it runs once per scanned row and
+    /// as an out-of-line call it was 10% of the scan profile.
+    #[inline]
     pub fn new(bytes: &'a [u8]) -> Option<Self> {
         if bytes.len() < 12 || bytes[0] != MAGIC { return None; }
         let version = bytes[1];
@@ -1238,6 +1248,7 @@ pub(crate) struct HakoDocV5Iter<'a> {
 
 impl<'a> Iterator for HakoDocV5Iter<'a> {
     type Item = (&'a str, u8, &'a [u8]);
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 { return None; }
         let k_len = *self.bytes.get(self.pos)? as usize;
@@ -1261,6 +1272,7 @@ pub(crate) struct HakoDocV5RawIter<'a> {
 
 impl<'a> Iterator for HakoDocV5RawIter<'a> {
     type Item = (&'a [u8], u8, &'a [u8]);
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 { return None; }
         let k_len = *self.bytes.get(self.pos)? as usize;
@@ -1664,6 +1676,9 @@ pub struct HakoDocIdIter<'a> {
 
 impl<'a> Iterator for HakoDocIdIter<'a> {
     type Item = (u64, u8, &'a [u8]);
+    /// ponytail: inline into the matcher loop — as a separate call this cost
+    /// one call + one bounds-checked slice per field (23% of the scan profile).
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 {
             return None;
