@@ -588,7 +588,7 @@ fn unified_match_projected_with<K>(
     for (key_bytes, tag, data) in view.iter_raw() {
         if !proj_prefixes.iter().any(|p| name_bytes_eq(key_bytes, p.as_bytes())) { continue; }
         let Some(key) = std::str::from_utf8(key_bytes).ok() else { continue; };
-        let Some(val) = crate::document::hako_doc::decode_value(tag, data) else { return None; };
+        let val = crate::document::hako_doc::decode_value(tag, data)?;
         if let Some(pruned) = projected_value(val, plan, key) {
             extracted.push((make_key(key), pruned));
         }
