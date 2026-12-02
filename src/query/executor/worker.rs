@@ -719,11 +719,19 @@ fn decode_projected_fields<'a>(
         IdPath::Corrupt => return None,
         IdPath::Fallback => {}
     }
-    for (key, tag, data) in view.iter() {
-        if prefixes.contains(&key) || plan.order_by.iter().any(|o| o.field == key) {
-            if let Some(value) = crate::document::hako_doc::decode_value(tag, data) {
-                fields.push((crate::document::hako_doc::intern_field(key), value));
-            }
+    // ponytail: the raw walk compares the name bytes, so only a field we
+    // actually decode pays the UTF-8 validation (the old path validated all
+    // 11 names of every row). A name that is not valid UTF-8 is skipped —
+    // the same fail-soft shape a corrupt value has.
+    for (key_bytes, tag, data) in view.iter_raw() {
+        let wanted = prefixes.iter().any(|p| p.as_bytes() == key_bytes)
+            || plan.order_by.iter().any(|o| o.field.as_bytes() == key_bytes);
+        if !wanted {
+            continue;
+        }
+        let Some(key) = std::str::from_utf8(key_bytes).ok() else { continue; };
+        if let Some(value) = crate::document::hako_doc::decode_value(tag, data) {
+            fields.push((crate::document::hako_doc::intern_field(key), value));
         }
     }
     Some(HakoDoc { fields, _time: view._time })
@@ -756,8 +764,8 @@ pub(crate) fn unified_match_projected_doc<'a>(
         }
         // Field-id layouts answer by id (no per-document name table).
         let found = get_field_by_id(&view, name).or_else(|| {
-            view.iter()
-                .find(|(key, _, _)| *key == name)
+            view.iter_raw()
+                .find(|(key, _, _)| *key == name.as_bytes())
                 .and_then(|(_, tag, data)| crate::document::hako_doc::decode_value(tag, data))
         });
         if let Some(value) = found {

@@ -331,7 +331,7 @@ enum Projection<'a> {
 /// decided by plain name compares, so the per-field `split('.')` walk (and
 /// its char searcher) is skipped.
 fn projection_shape<'a>(projection: &'a [String], key: &str) -> Projection<'a> {
-    if projection.iter().all(|p| !p.contains('.')) {
+    if plain_projection(projection) {
         // Every entry is a plain field name, so a literal match is a
         // whole-field selection.
         return if projection.iter().any(|p| p == key) {
@@ -384,6 +384,42 @@ pub(crate) fn prune_field_value_owned(
         Projection::Absent => None,
         Projection::Nested(subs) => Some(prune_value(&value, &subs)),
     }
+}
+
+/// True when the projection names plain fields only (no dotted paths).
+///
+/// ponytail: the shape does not change from row to row, so it is decided
+/// once per query. The byte scan beats `str::contains` (a memchr call per
+/// entry).
+pub(crate) fn plain_projection(projection: &[String]) -> bool {
+    projection
+        .iter()
+        .all(|p| !p.as_bytes().contains(&b'.'))
+}
+
+/// Prune a document's fields to the projection, in place.
+///
+/// ponytail: a plain projection only DROPS fields, so the selected ones stay
+/// where they are — no rebuild, no second vector (one alloc + one free per
+/// row). A dotted projection rebuilds, because the nested value changes.
+pub(crate) fn prune_fields_owned(
+    fields: &mut Vec<(Arc<str>, Value)>,
+    projection: &[String],
+) {
+    if projection.is_empty() {
+        return;
+    }
+    if plain_projection(projection) {
+        fields.retain(|(field, _)| projection.iter().any(|p| p.as_str() == field.as_ref()));
+        return;
+    }
+    let kept: Vec<(Arc<str>, Value)> = fields
+        .drain(..)
+        .filter_map(|(field, value)| {
+            prune_field_value_owned(value, projection, &field).map(|v| (field, v))
+        })
+        .collect();
+    *fields = kept;
 }
 
 /// Top-level field names a projection needs decoded (prefix segments).

@@ -4088,18 +4088,10 @@ impl Hako {
                 // The dedicated projected executor is a separate API used
                 // by FFI/hakocli when index-only reads matter.
                 if !projection.is_empty() {
-                    let mut kept = Vec::with_capacity(doc.fields.len());
-                    for (field, value) in doc.fields {
-                        // ponytail: the owned prune moves a whole-field value
-                        // instead of cloning it (one copy + one free per
-                        // field per row).
-                        if let Some(pruned) =
-                            crate::document::value::prune_field_value_owned(value, &projection, &field)
-                        {
-                            kept.push((field, pruned));
-                        }
-                    }
-                    doc.fields = kept;
+                    // ponytail: a plain projection only drops fields, so the
+                    // selected ones stay in place — no rebuild vector (one
+                    // alloc + one free per row).
+                    crate::document::value::prune_fields_owned(&mut doc.fields, &projection);
                 }
                 (id, doc)
             })

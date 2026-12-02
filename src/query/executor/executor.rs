@@ -2774,7 +2774,8 @@ impl ParallelQueryExecutor {
                 //     }
                 // }
                 // Ok(out)
-                let mut out = Vec::new();
+                // CRITICAL FIX: Direct `get()` on the BTreeMap prevents array allocation
+                let mut out = Vec::with_capacity(max_ids.min(256));
                 if let Some(sec_map) = indexes.secondary.get(collection) {
                     if let Some(index) = sec_map.get(field) {
                         
@@ -2803,7 +2804,7 @@ impl ParallelQueryExecutor {
                 values,
                 reverse,
             } => {
-                let mut out = Vec::new();
+                let mut out = Vec::with_capacity(max_ids.min(256));
                 if let Some(idx) = indexes.composite.get(*index_id) {
                     let range = crate::index::composite::range_builder::build_prefix_range(&idx.definition, values);
                     // ponytail: bounded walk — the old code materialized the
@@ -2828,7 +2829,7 @@ impl ParallelQueryExecutor {
             }
 
             ScanType::CompositeIndexRange { index_id, ranges, reverse } => {
-                let mut out = Vec::new();
+                let mut out = Vec::with_capacity(max_ids.min(256));
                 let mut skipped = 0usize;
                 if let Some(idx) = indexes.composite.get(*index_id) {
                     for (start_bound, end_bound) in ranges {
@@ -2899,7 +2900,7 @@ impl ParallelQueryExecutor {
             // }
 
             ScanType::SecondaryIndexRange { field, start, end, reverse } => {
-                let mut out = Vec::new();
+                let mut out = Vec::with_capacity(max_ids.min(256));
                 let mut skipped = 0usize;
                 if let Some(sec_map) = indexes.secondary.get(collection) {
                     if let Some(index) = sec_map.get(field) {
@@ -2938,7 +2939,7 @@ impl ParallelQueryExecutor {
             }
 
             ScanType::CursorIndex { index_id, start, end, reverse } => {
-                let mut out = Vec::new();
+                let mut out = Vec::with_capacity(max_ids.min(256));
                 if let Some(idx) = indexes.composite.get(*index_id) {
                     let iter = idx.tree.range((start.clone(), end.clone()));
                     
