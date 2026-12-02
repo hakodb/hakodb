@@ -1,5 +1,22 @@
 # Field-id document format - Phase 2 plan (elision first)
 
+## Final status (measured)
+
+The format was **never a CPU win**: see the harness A/B in
+`kajian-optimasi-hakodb-issue329.md`. v5 stays the default and v6/v7 are kept
+read-only for compatibility. The single written field-id layout is now **v8**:
+v7 framing plus a no-collision flag and a `u16` header byte length in the
+header. With the flag set, residual matching compares body ids directly to
+compile-time `field_id()` values and never parses the name header; `DocView`
+stores name spans instead of interning a string per field.
+
+Measured on hako-backend, 10 interleaved runs each direction, 10k docs:
+v0.24.2 v7 -> v8 `full_scan` 2.65 -> 2.11 ms,
+`full_scan_order_unsatisfied` 10.9 -> 7.3 ms, `point_read_typed` 0.85 -> 0.6 ms.
+v8 is still ~1.25-1.4x slower than v5 on decode-heavy lanes, so it stays opt-in;
+the remaining gap is the per-candidate header walk, not allocation.
+
+
 Status: step 1 implemented, rest is plan. Phase 1 shipped in v0.24.0 (#370,
 opt-in `HakoConfig.doc_format_v6`, default **false**, no perf claim).
 

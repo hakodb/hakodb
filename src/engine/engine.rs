@@ -1039,7 +1039,7 @@ impl Hako {
     /// Phase 1 format gate (#369): storage writes v6 only when opted in.
     fn encode_doc_bytes(&self, doc: &crate::document::hako_doc::HakoDoc) -> Vec<u8> {
         if self.config.doc_format_v6 {
-            doc.encode_v6_buffered()
+            doc.encode_v8_buffered()
         } else {
             doc.encode_buffered()
         }

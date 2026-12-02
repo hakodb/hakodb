@@ -133,6 +133,8 @@ pub fn can_preverify(filters: &[Filter]) -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct MatchKeys {
     pub filters: Vec<MatchKey>,
+    /// FNV u16 ids of the filter field names, used by trusted-id layouts.
+    pub ids: Vec<u16>,
 }
 
 impl MatchKeys {
@@ -147,10 +149,12 @@ impl MatchKeys {
             return None;
         }
         let mut keys = Vec::with_capacity(filters.len());
+        let mut ids = Vec::with_capacity(filters.len());
         for f in filters {
             keys.push(encode_for_filter(&f.op, &f.value)?);
+            ids.push(crate::document::hako_doc::field_id(f.field.as_bytes()));
         }
-        Some(Self { filters: keys })
+        Some(Self { filters: keys, ids })
     }
 }
 
