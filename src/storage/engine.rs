@@ -149,6 +149,7 @@ type ColumnarEntry = (String, Vec<u8>, Vec<(Arc<str>, Value)>);
 
 /// One dense column per field, aligned with `keys`. Values are cloned once at
 /// build time; queries compare by position and never touch a document again.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ColumnarSidecar {
     pub generation: u64,
     pub keys: Vec<Arc<str>>,

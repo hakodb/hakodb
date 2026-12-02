@@ -1645,6 +1645,39 @@ impl Hako {
                 }
             }
 
+            // Columnar sidecars (#337): import them from the snapshot so a
+            // reopen does not have to rescan the shard on the first covering
+            // query. Skipped entirely when the feature is off.
+            if config_thread.columnar_sidecar {
+                if let Ok(bytes) = std::fs::read(&snapshot_path) {
+                    if let Some(body) =
+                        crate::index::manager::IndexManager::columns_section(&bytes)
+                    {
+                        // Derived state: a malformed section just means rebuild on demand.
+                        if let Ok(columns) = serde_json::from_slice::<
+                            HashMap<String, crate::storage::engine::ColumnarSidecar>,
+                        >(&body)
+                        {
+                            for (name, col) in columns {
+                                if let Some(shard) = shards_ptr.read().unwrap().get(&name) {
+                                    let shard = shard.read().unwrap();
+                                    if shard.columnar_enabled {
+                                        // The imported sidecar is current as of that
+                                        // generation; keep the counter aligned so the
+                                        // first query does not rebuild it.
+                                        shard.write_version.store(
+                                            col.generation,
+                                            std::sync::atomic::Ordering::Release,
+                                        );
+                                        *shard.columnar.lock() = Some(col);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // --- STEP C: Load Shards (and Rebuild if needed) ---
             for col_name in discovered {
                 let path = root_scan.join(&col_name);
@@ -8729,11 +8762,37 @@ impl Hako {
             .read()
             .map_err(|_| HakoError::LockPoisoned("indexes".into()))?
             .export_state_with_tails(&tails)?;
+
+        // Columnar sidecars (#337): include them in the snapshot so a reopen
+        // imports them instead of rescanning the shard on the first query.
+        let mut out = bytes;
+        let mut columns: HashMap<String, crate::storage::engine::ColumnarSidecar> = HashMap::new();
+        for (name, shard) in shards.read().unwrap().iter() {
+            let s = shard.read().unwrap();
+            let col = s.columnar.lock().clone();
+            // Only persist a sidecar that matches the shard's current state;
+            // a stale one would be served as fresh after the next reopen.
+            if col.as_ref().is_some_and(|c| {
+                c.generation == s.write_version.load(std::sync::atomic::Ordering::Acquire)
+            }) {
+                columns.insert(name.clone(), col.unwrap());
+            }
+        }
+        if !columns.is_empty() {
+            let body = serde_json::to_vec(&columns)
+                .map_err(|e| HakoError::Corrupt(format!("columnar snapshot failed: {e}")))?;
+            out.push(crate::index::manager::SNAP_SEC_COLUMNS);
+            out.extend_from_slice(&(body.len() as u64).to_le_bytes());
+            out.extend_from_slice(&body);
+            let count = u16::from_le_bytes(out[6..8].try_into().unwrap()) + 1;
+            out[6..8].copy_from_slice(&count.to_le_bytes());
+        }
+
         let dir = root_path.join("_indices");
         let _ = std::fs::create_dir_all(&dir);
         let tmp = dir.join("ram_indexes.bin.tmp");
         let dst = dir.join("ram_indexes.bin");
-        std::fs::write(&tmp, &bytes)?;
+        std::fs::write(&tmp, &out)?;
         // ponytail: best-effort durability only â€” a failed sync still
         // leaves the previous good snapshot (rename is atomic).
         if let Ok(f) = std::fs::OpenOptions::new().read(true).open(&tmp) {
@@ -9952,5 +10011,71 @@ mod profile_tests {
         assert!(db.index_query_ready("hot"));
         drop(db);
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+
+#[cfg(test)]
+mod columnar_snapshot_tests {
+    use super::*;
+    use crate::config::DurabilityMode;
+    use crate::query::query::Query;
+    use std::time::Duration;
+
+    fn cfg() -> HakoConfig {
+        HakoConfig {
+            columnar_sidecar: true,
+            durability_mode: DurabilityMode::Manual,
+            background_maintenance: false,
+            ..Default::default()
+        }
+    }
+
+    fn query() -> Query {
+        Query::new("bench")
+            .where_eq("name", Value::String("name-7".into()))
+            .order_by("key", true)
+            .limit(10)
+            .select_fields(vec!["key".into(), "score".into()])
+    }
+
+    #[test]
+    fn sidecar_is_imported_from_snapshot_on_reopen() {
+        let dir = std::env::temp_dir().join(format!("hako-col-snap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let db = Hako::open(&dir, cfg()).expect("open");
+            for i in 0..300 {
+                let mut d = HakoDoc::default();
+                d.insert("name", Value::String(format!("name-{}", i % 25)));
+                d.insert("key", Value::String(format!("k{i:05}")));
+                d.insert("score", Value::Int(i as i64));
+                db.put_owned("bench", &format!("k{i:05}"), d).expect("put");
+            }
+            db.ensure_indexes(&IndexSchema {
+                secondary: vec![("bench".into(), "key".into())],
+                ..Default::default()
+            })
+            .expect("indexes");
+            assert!(db.await_quiescent(Duration::from_secs(30)));
+            let fields = ["key".to_string(), "score".to_string()];
+            let _ = db.query_projected(query(), &fields).expect("query builds sidecar");
+            let shard = db.shards.read().unwrap().get("bench").unwrap().clone();
+            assert!(shard.read().unwrap().columnar.lock().is_some());
+            db.export_index_snapshot().expect("snapshot");
+        }
+        {
+            let db = Hako::open(&dir, cfg()).expect("reopen");
+            assert!(db.await_quiescent(Duration::from_secs(30)));
+            let shard = db.shards.read().unwrap().get("bench").unwrap().clone();
+            assert!(
+                shard.read().unwrap().columnar.lock().is_some(),
+                "sidecar must come from the snapshot, not a post-open rescan"
+            );
+            let fields = ["key".to_string(), "score".to_string()];
+            let rows = db.query_projected(query(), &fields).expect("query");
+            assert_eq!(rows.len(), 10);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
