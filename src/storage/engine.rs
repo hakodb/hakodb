@@ -133,8 +133,6 @@ pub struct StorageEngine {
     /// `key`/`score` are stored; every pointer update invalidates the entry.
     projected_sidecar: parking_lot::Mutex<HashMap<String, HashMap<String, Value>>>,
     projected_sidecar_ready: std::sync::atomic::AtomicBool,
-    /// Phase 1 v6 migration gate (#369), captured from HakoConfig at open.
-    pub(crate) doc_format_v6: bool,
     /// Dense columnar sidecar (#337): derived per-field arrays in scan order.
     /// `write_version` is bumped on every index mutation, so a stale sidecar is
     /// never read; when it is off or stale, the executor uses the pointer path.
@@ -341,7 +339,6 @@ impl StorageEngine {
             total_pending_blob_bytes: std::sync::atomic::AtomicUsize::new(0),
             projected_sidecar: parking_lot::Mutex::new(HashMap::new()),
             projected_sidecar_ready: std::sync::atomic::AtomicBool::new(false),
-            doc_format_v6: cfg.doc_format_v6,
             columnar: parking_lot::Mutex::new(None),
             write_version: std::sync::atomic::AtomicU64::new(0),
             columnar_enabled: cfg.columnar_sidecar,
@@ -1500,12 +1497,16 @@ impl StorageEngine {
             if let Pointer::Segment { segment_id, .. } = pointer {
                 if immutable_ids.contains(segment_id) {
                     if let Some(mut value) = self.read_pointer(pointer)? {
-                        if self.doc_format_v6
-                            && value.len() > 1
-                            && value[1] == crate::document::hako_doc::VERSION_V5
+                        // A legacy field-id document (v6/v7/v8) is rewritten in
+                        // the single current format (v5), so a compacted store
+                        // holds one format.
+                        if value.len() > 1
+                            && value[1] != crate::document::hako_doc::VERSION_V5
                         {
-                            if let Some(migrated) = crate::document::hako_doc::HakoDoc::migrate_v5_to_v6(&value) {
-                                value = migrated;
+                            if let Some(normalized) =
+                                crate::document::hako_doc::HakoDoc::normalize_to_v5(&value)
+                            {
+                                value = normalized;
                             }
                         }
                         entries.push((key.clone(), value));

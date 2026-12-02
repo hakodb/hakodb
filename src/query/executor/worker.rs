@@ -417,27 +417,34 @@ fn wanted_fields<'a>(
 /// Unified decoder for projected queries. Only decodes fields needed for filters or results.
 pub(crate) fn unified_match_projected(doc_id: &str, bytes: &[u8], plan: &crate::query::plan::QueryPlan) -> Option<Vec<(String, Value)>> {
     MatchScratch::with(plan.filters.len(), plan.or_groups.len(), |match_bufs| {
-        unified_match_projected_with(doc_id, bytes, plan, match_bufs)
+        unified_match_projected_with(doc_id, bytes, plan, match_bufs, |k| k.to_string())
     })
 }
 
-fn unified_match_projected_with(
+/// Projected decode that writes the caller's key type directly.
+///
+/// ponytail: the doc path wants an interned `Arc<str>` and the FFI path an
+/// owned `String`; building the caller's key here avoids the `String`
+/// round-trip (one allocation + one free per field per row) that the
+/// intermediate `Vec<(String, Value)>` used to pay.
+fn unified_match_projected_with<K>(
     doc_id: &str,
     bytes: &[u8],
     plan: &crate::query::plan::QueryPlan,
     match_bufs: &mut MatchScratch,
-) -> Option<Vec<(String, Value)>> {
+    make_key: impl Fn(&str) -> K,
+) -> Option<Vec<(K, Value)>> {
     let view = HakoDocView::new(bytes)?;
 
     if !check_metadata_filters(doc_id, view._time, plan, &mut match_bufs.and_matches, &mut match_bufs.or_group_results) {
         return None;
     }
 
-    let mut extracted: Vec<(String, Value)> = Vec::with_capacity(plan.projection.len());
+    let mut extracted: Vec<(K, Value)> = Vec::with_capacity(plan.projection.len());
     // issue #237: _time lives in the document header, not the field body —
     // emit it as a pseudo-field when requested so projected ORDER BY can sort on it.
     if plan.projection.iter().any(|p| p == "_time") {
-        extracted.push(("_time".to_string(), Value::Int(view._time)));
+        extracted.push((make_key("_time"), Value::Int(view._time)));
     }
     let proj_prefixes = crate::document::value::projection_prefixes(&plan.projection);
     match projected_by_id(
@@ -447,7 +454,7 @@ fn unified_match_projected_with(
         &mut extracted,
         Some(match_bufs),
         false,
-        |k| k.to_string(),
+        &make_key,
     ) {
         IdPath::Done => {}
         // A corrupt value rejects the row, exactly like the name-based path.
@@ -466,8 +473,8 @@ fn unified_match_projected_with(
                     let val = crate::document::hako_doc::decode_value(tag, data)?;
                     apply_filter_logic(key, &val, plan, &mut match_bufs.and_matches, &mut match_bufs.or_group_results);
                     if is_needed_for_proj {
-                        if let Some(pruned) = crate::document::value::prune_field_value(&val, &plan.projection, key) {
-                            extracted.push((key.to_string(), pruned));
+                        if let Some(pruned) = projected_value(val, plan, key) {
+                            extracted.push((make_key(key), pruned));
                         }
                     }
                 }
@@ -479,6 +486,18 @@ fn unified_match_projected_with(
     } else {
         None
     }
+}
+
+/// The projected value of `key`: the decoded value itself when the
+/// projection names the field outright (moved, never cloned), pruned only
+/// for a dotted path.
+fn projected_value(
+    val: Value,
+    plan: &crate::query::plan::QueryPlan,
+    key: &str,
+) -> Option<Value> {
+    if plan.projection.iter().any(|p| p == key) { return Some(val); }
+    crate::document::value::prune_field_value(&val, &plan.projection, key)
 }
 
 /// Outcome of an id-based decode attempt.
@@ -542,7 +561,7 @@ fn projected_by_id<'a, K>(
             apply_filter_logic(key, &val, plan, &mut bufs.and_matches, &mut bufs.or_group_results);
         }
         if is_needed_for_proj {
-            if let Some(pruned) = crate::document::value::prune_field_value(&val, &plan.projection, key) {
+            if let Some(pruned) = projected_value(val, plan, key) {
                 extracted.push((make_key(key), pruned));
             }
         } else if is_needed_for_order {
@@ -622,12 +641,19 @@ pub(crate) fn unified_match_projected_doc<'a>(
         return decode_projected_fields(bytes, plan, prefixes);
     }
     let view = HakoDocView::new(bytes)?;
-    let mut fields = unified_match_projected(doc_id, bytes, plan)?;
+    // ponytail: the projected fields are built in their final shape (an
+    // interned `Arc<str>` key), so no `String` per field per row is
+    // allocated and thrown away on the way to the `HakoDoc`.
+    let mut fields = MatchScratch::with(plan.filters.len(), plan.or_groups.len(), |match_bufs| {
+        unified_match_projected_with(doc_id, bytes, plan, match_bufs, |k| {
+            crate::document::hako_doc::intern_field(k)
+        })
+    })?;
     // _time is carried in HakoDoc._time; do not duplicate it as a field.
-    fields.retain(|(key, _)| key != "_time");
+    fields.retain(|(key, _)| key.as_ref() != "_time");
     for order in &plan.order_by {
         let name = order.field.as_str();
-        if name == "id" || name == "_time" || fields.iter().any(|(key, _)| key == name) {
+        if name == "id" || name == "_time" || fields.iter().any(|(key, _)| key.as_ref() == name) {
             continue;
         }
         // Field-id layouts answer by id (no per-document name table).
@@ -637,16 +663,10 @@ pub(crate) fn unified_match_projected_doc<'a>(
                 .and_then(|(_, tag, data)| crate::document::hako_doc::decode_value(tag, data))
         });
         if let Some(value) = found {
-            fields.push((name.to_string(), value));
+            fields.push((crate::document::hako_doc::intern_field(name), value));
         }
     }
-    Some(HakoDoc {
-        fields: fields
-            .into_iter()
-            .map(|(key, value)| (crate::document::hako_doc::intern_field(&key), value))
-            .collect(),
-        _time: view._time,
-    })
+    Some(HakoDoc { fields, _time: view._time })
 }
 
 /// Internal helper to check ID and Timestamp without scanning document body.

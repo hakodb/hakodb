@@ -38,6 +38,9 @@ pub(crate) fn field_id(name: &[u8]) -> u16 {
 /// have to run past the next unchanged hash - a collision run sitting at the
 /// top of the space - so the caller can fall back to the u64 layout instead of
 /// writing bytes with a duplicate id that decode must reject.
+///
+/// Test-only: the legacy field-id layout is no longer written.
+#[cfg(test)]
 fn probe_u16_ids(ids: &mut [(u16, &str)]) -> bool {
     // `prev` is the raw id of the entry just before `i`, so the strictness test
     // never depends on a value that checked_add() rejected at the top of the
@@ -216,9 +219,12 @@ impl HakoDoc {
         }
     }
 
-    /// Encode in the field-id layout (issue #369). v8 is the only layout
-    /// written now; v6/v7 bytes remain readable for existing opt-in stores.
-    /// A document that cannot be expressed in u16 ids falls back to v5.
+    /// Encode in the legacy field-id layout (issue #369).
+    ///
+    /// Test-only: the writer emits ONE format (v5). The encoder survives so
+    /// the tests can build legacy stores and prove the reader still answers
+    /// them — the production path never calls it.
+    #[cfg(test)]
     pub(crate) fn encode_v8_into(&self, out: &mut Vec<u8>) {
         if self.encode_v8_ids(out) {
             return;
@@ -229,6 +235,7 @@ impl HakoDoc {
     /// The v8 pass: u16 ids, strictly ascending. Returns `false` and writes
     /// nothing when the id space cannot express this document, so the caller
     /// can fall back to v5.
+    #[cfg(test)]
     fn encode_v8_ids(&self, out: &mut Vec<u8>) -> bool {
         let mut ids: Vec<(u16, &str)> = self.fields.iter()
             .map(|(k, _)| (field_id(k.as_bytes()), k.as_ref()))
@@ -290,6 +297,8 @@ impl HakoDoc {
         })
     }
 
+    /// Legacy field-id bytes (v8). Test-only — see [`Self::encode_v8_into`].
+    #[cfg(test)]
     pub(crate) fn encode_v8_buffered(&self) -> Vec<u8> {
         ENCODE_BUF.with(|buf| {
             let mut b = buf.borrow_mut();
@@ -299,10 +308,11 @@ impl HakoDoc {
         })
     }
 
-    /// Re-encode v5 bytes into v6 without changing the logical document.
-    pub(crate) fn migrate_v5_to_v6(bytes: &[u8]) -> Option<Vec<u8>> {
+    /// Rewrite a legacy field-id document (v6/v7/v8) in the single current
+    /// format (v5). `None` when the bytes are not a decodable document.
+    pub(crate) fn normalize_to_v5(bytes: &[u8]) -> Option<Vec<u8>> {
         let doc = Self::decode(bytes)?;
-        Some(doc.encode_v8_buffered())
+        Some(doc.encode_buffered())
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -334,26 +344,17 @@ impl HakoDoc {
         if bytes.len() < 12 || bytes[0] != MAGIC {
             return None;
         }
-        if bytes[1] == VERSION8 {
-            // Byte-level patch: the body is copied verbatim except for the
-            // updated fields, so a v8 patch never decodes the document
-            // (the old path decoded + re-encoded every patched doc, which
-            // made the v8 transaction lane ~60% slower than v5).
-            if let Some(patched) = Self::patch_encoded_v8(bytes, updates) {
-                return Some(patched);
-            }
-        }
-        if bytes[1] == VERSION6 || bytes[1] == VERSION7 || bytes[1] == VERSION8 {
-            // Field-id layouts patch by whole-doc re-encode: the body carries
-            // ids, and a new key may not be in the header yet. v6 (u64 ids)
-            // migrates to v7 (u16 ids) here, which is the compact path too.
-            let mut doc = Self::decode(bytes)?;
-            for (key, value) in updates {
-                doc.insert(key.clone(), value.clone());
-            }
-            return Some(doc.encode_v8_buffered());
-        }
         if bytes[1] != VERSION {
+            // A legacy field-id document (v6/v7/v8) is patched by rewriting it
+            // in the current format (v5): the body carries ids, so there is no
+            // byte-level splice to do.
+            if bytes[1] == VERSION6 || bytes[1] == VERSION7 || bytes[1] == VERSION8 {
+                let mut doc = Self::decode(bytes)?;
+                for (key, value) in updates {
+                    doc.insert(key.clone(), value.clone());
+                }
+                return Some(doc.encode_buffered());
+            }
             return None;
         }
         let count = u16::from_le_bytes(bytes[10..12].try_into().ok()?) as usize;
@@ -393,78 +394,6 @@ impl HakoDoc {
         }
         let total = (count + updates.len() - seen.iter().filter(|s| **s).count()) as u16;
         out[10..12].copy_from_slice(&total.to_le_bytes());
-        Some(out)
-    }
-
-    /// Byte-level patch for the v8 layout. Copies the header and the body
-    /// verbatim and splices the new value bytes over the updated fields.
-    ///
-    /// Returns `None` when the document cannot be patched in place — an
-    /// updated field that is not in the document (the header would have to
-    /// grow) or a header that is not strictly ascending (fail closed, the
-    /// caller re-encodes the whole document instead).
-    fn patch_encoded_v8(bytes: &[u8], updates: &[(String, Value)]) -> Option<Vec<u8>> {
-        let view = HakoDocView::new(bytes)?;
-        if updates.is_empty() {
-            return Some(bytes.to_vec());
-        }
-        // Header table: id -> name, in id order (the encoder keeps ids
-        // unique, so the mapping is unambiguous).
-        let mut names: NameTable<'_> = NameTable::new();
-        let mut pos = view.name_start;
-        let mut prev: Option<u64> = None;
-        for _ in 0..view.name_count {
-            let id = read_id(bytes, &mut pos, view.version)?;
-            if prev.is_some_and(|p| id <= p) {
-                return None;
-            }
-            prev = Some(id);
-            let len = *bytes.get(pos)? as usize;
-            pos += 1;
-            let name = std::str::from_utf8(bytes.get(pos..pos + len)?).ok()?;
-            pos += len;
-            names.push((id, name));
-        }
-        let mut applied = vec![false; updates.len()];
-        let mut out = Vec::with_capacity(bytes.len() + 32);
-        out.extend_from_slice(&bytes[..view.body_start]);
-        let mut body = view.body_start;
-        let mut scratch: Vec<u8> = Vec::new();
-        for _ in 0..view.fields_count {
-            let field_start = body;
-            let id = read_id(bytes, &mut body, view.version)?;
-            let tag = *bytes.get(body)?;
-            body += 1;
-            let value_start = body;
-            skip_value(tag, bytes, &mut body)?;
-            let name = names
-                .binary_search_by_key(&id, |(n, _)| *n)
-                .ok()
-                .map(|p| names[p].1)?;
-            // The last matching update wins (same as a decode + insert).
-            let mut hit = None;
-            for (idx, (k, _)) in updates.iter().enumerate() {
-                if k == name {
-                    applied[idx] = true;
-                    hit = Some(idx);
-                }
-            }
-            match hit {
-                Some(idx) => {
-                    scratch.clear();
-                    // The encoded value carries its own tag, so only the id
-                    // bytes are copied from the old body.
-                    Self::encode_value_to(&updates[idx].1, &mut scratch);
-                    out.extend_from_slice(&bytes[field_start..value_start - 1]);
-                    out.extend_from_slice(&scratch);
-                }
-                None => out.extend_from_slice(&bytes[field_start..body]),
-            }
-        }
-        // A field that is not in the document needs a new header entry.
-        if applied.iter().any(|a| !a) || body != bytes.len() {
-            return None;
-        }
         Some(out)
     }
 
@@ -2080,16 +2009,18 @@ mod v6_tests {
     }
 
     #[test]
-    fn v8_patch_updates_bytes_in_place() {
+    fn legacy_v8_patch_normalizes_to_v5() {
         let d = sample();
         let bytes = d.encode_v8_buffered();
-        // An existing field: patched on the byte level, no full re-encode.
+        // A legacy field-id document is patched by rewriting it in the
+        // single current format (v5) — the body carries ids, so there is no
+        // byte-level splice.
         let patched = HakoDoc::patch_encoded(
             &bytes,
             &[("active".to_string(), Value::Bool(false))],
         )
         .unwrap();
-        assert_eq!(patched[1], VERSION8);
+        assert_eq!(patched[1], VERSION, "a patch rewrites the legacy bytes as v5");
         let mut expected = d.clone();
         expected.insert("active", Value::Bool(false));
         assert_eq!(HakoDoc::decode(&patched), Some(expected));
@@ -2102,8 +2033,7 @@ mod v6_tests {
         let mut expected = d.clone();
         expected.insert("name", Value::String("a much longer name".into()));
         assert_eq!(HakoDoc::decode(&patched), Some(expected));
-        // A field the document does not have needs a new header entry:
-        // the byte-level patch declines and the caller re-encodes.
+        // A field the document does not have is added by the rewrite.
         let patched = HakoDoc::patch_encoded(
             &bytes,
             &[("brand_new".to_string(), Value::Int(5))],
@@ -2124,7 +2054,7 @@ mod v6_tests {
         for len in 0..v7.len() {
             assert!(HakoDoc::decode(&v7[..len]).is_none(), "prefix {len} decoded");
         }
-        assert_eq!(HakoDoc::migrate_v5_to_v6(&v604), Some(v7));
+        assert_eq!(HakoDoc::normalize_to_v5(&v7), Some(v604));
     }
 
     /// Bytes exactly as v0.24.0 wrote them: u64 ids in header and body.
@@ -2163,7 +2093,7 @@ mod v6_tests {
     }
 
     #[test]
-    fn v0240_v6_bytes_still_decode_and_migrate_to_v7() {
+    fn v0240_v6_bytes_still_decode_and_normalize_to_v5() {
         let d = sample();
         let legacy = encode_v6_legacy(&d);
         assert_eq!(legacy[1], VERSION6);
@@ -2178,7 +2108,7 @@ mod v6_tests {
         let patched =
             HakoDoc::patch_encoded(&legacy, &[("key".to_string(), Value::String("zz".into()))])
                 .unwrap();
-        assert_eq!(patched[1], VERSION8, "patch migrates legacy bytes to v8");
+        assert_eq!(patched[1], VERSION, "a patch rewrites legacy bytes as v5");
         let back = HakoDoc::decode(&patched).unwrap();
         assert_eq!(back.get("key"), Some(&Value::String("zz".into())));
         assert_eq!(back.get("score"), Some(&Value::Int(7)));
@@ -2267,6 +2197,7 @@ mod v6_tests {
         let d = sample();
         let bytes = d.encode_v8_buffered();
         let patched = HakoDoc::patch_encoded(&bytes, &[("key".to_string(), Value::String("zz".into()))]).unwrap();
+        assert_eq!(patched[1], VERSION, "a patch rewrites legacy bytes as v5");
         assert_eq!(HakoDoc::decode(&patched).unwrap().get("key"), Some(&Value::String("zz".into())));
     }
 }

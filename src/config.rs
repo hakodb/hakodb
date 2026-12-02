@@ -26,12 +26,9 @@ pub enum DurabilityMode {
 /// Engine configuration passed to [`crate::engine::Hako::open`].
 #[derive(Debug, Clone)]
 pub struct HakoConfig {
-    /// Write new documents in the field-id format. Default false keeps on-disk
-    /// bytes identical until explicitly enabled. The writer emits `VERSION 8`
-    /// (u16 ids, no-collision flag); readers still accept v5, v6 and v7 bytes.
-    ///
-    /// **Forward-only compatibility**: v8 documents are not readable by
-    /// v0.24.2 or older. Do not enable this if you might need to roll back.
+    /// Deprecated: ignored. HakoDB writes ONE document format (`VERSION 5`).
+    /// The field-id layouts (v6/v7/v8) stay readable for existing stores, but
+    /// nothing writes them any more — a compaction rewrites them in v5.
     pub doc_format_v6: bool,
     /// Enable the dense columnar sidecar for projected residual scans (#337).
     /// Default false: derived, rebuildable state only - no document format,
