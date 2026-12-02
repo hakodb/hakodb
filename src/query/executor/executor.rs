@@ -2185,6 +2185,95 @@ impl ParallelQueryExecutor {
             && Self::residual_scan_supported(&plan.scan)
     }
 
+    /// Opt-in dense columnar residual path (#337). Returns `Ok(None)` for any
+    /// shape the sidecar cannot serve (no single Eq filter, cursor bounds, OR
+    /// groups, elemMatch, disabled sidecar, or a stale/missing sidecar), so the
+    /// caller keeps the existing pointer path.
+    #[allow(clippy::type_complexity)]
+    fn execute_projected_columnar(
+        &self,
+        storage_arc: Arc<RwLock<StorageEngine>>,
+        plan: &QueryPlan,
+    ) -> Result<Option<Vec<(String, Vec<(String, Value)>)>>> {
+        if plan.filters.len() != 1 || plan.projection.is_empty() {
+            return Ok(None);
+        }
+        let f = &plan.filters[0];
+        if f.op != crate::query::filter::Operator::Eq
+            || f.field == "id"
+            || f.field == "_time"
+            || f.field.contains('.')
+        {
+            return Ok(None);
+        }
+        let scan_field = match &plan.scan {
+            ScanType::SecondaryIndexRange { field, .. } => field.clone(),
+            _ => return Ok(None),
+        };
+        let storage = storage_arc.read().unwrap();
+        if !storage.columnar_enabled {
+            return Ok(None);
+        }
+        let col = storage.columnar_current(&scan_field);
+        let Some(col) = col.as_ref() else { return Ok(None) };
+        let Some(values) = col.fields.get(f.field.as_str()) else {
+            return Ok(None);
+        };
+        let offset = plan.offset.unwrap_or(0);
+        let limit = plan.limit.unwrap_or(usize::MAX);
+        let reverse = matches!(
+            plan.scan,
+            ScanType::SecondaryIndexRange { reverse: true, .. }
+        );
+        let n = values.len();
+        let mut idx = if reverse { n } else { 0 };
+        let mut out = Vec::new();
+        let mut matched = 0usize;
+        loop {
+            let i = if reverse {
+                if idx == 0 {
+                    break;
+                }
+                idx -= 1;
+                idx
+            } else {
+                if idx >= n {
+                    break;
+                }
+                let t = idx;
+                idx += 1;
+                t
+            };
+            let value = &values[i];
+            if !crate::query::filter::compare_values(value, &f.op, &f.value) {
+                continue;
+            }
+            matched += 1;
+            if matched <= offset {
+                continue;
+            }
+            let mut row = Vec::with_capacity(plan.projection.len());
+            for p in &plan.projection {
+                if p == "id" {
+                    row.push(("id".to_string(), Value::String(col.keys[i].to_string())));
+                } else {
+                    let v = col
+                        .fields
+                        .get(p.as_str())
+                        .and_then(|c| c.get(i))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    row.push((p.clone(), v));
+                }
+            }
+            out.push((col.keys[i].to_string(), row));
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(Some(out))
+    }
+
     #[allow(clippy::type_complexity)]
     pub fn execute_projected(
         &self,
@@ -2210,6 +2299,13 @@ impl ParallelQueryExecutor {
         // borrowed bytes, count offset/limit over survivors, and decode only
         // the winners' projection fields. Unsupported shapes fall through.
         if Self::projected_residual_eligible(&plan) {
+            // Opt-in dense columnar sidecar (#337): when it is enabled and the
+            // sidecar is current, projected residual rows come from dense arrays
+            // instead of pointer -> bytes -> framing per candidate. Any miss or
+            // stale generation falls through to the existing pointer path.
+            if let Some(page) = self.execute_projected_columnar(storage_arc.clone(), &plan)? {
+                return Ok(page);
+            }
             if let Some(keys) = crate::query::match_key::MatchKeys::compile_fast_eq(&plan.filters) {
                 let optimized = crate::query::executor::worker::prepare_optimized_plan(&plan);
                 let offset = plan.offset.unwrap_or(0);

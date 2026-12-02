@@ -135,6 +135,24 @@ pub struct StorageEngine {
     projected_sidecar_ready: std::sync::atomic::AtomicBool,
     /// Phase 1 v6 migration gate (#369), captured from HakoConfig at open.
     pub(crate) doc_format_v6: bool,
+    /// Dense columnar sidecar (#337): derived per-field arrays in scan order.
+    /// `write_version` is bumped on every index mutation, so a stale sidecar is
+    /// never read; when it is off or stale, the executor uses the pointer path.
+    pub(crate) columnar: parking_lot::Mutex<Option<ColumnarSidecar>>,
+    pub(crate) write_version: std::sync::atomic::AtomicU64,
+    pub(crate) columnar_enabled: bool,
+}
+
+/// One dense column per field, aligned with `keys`. Values are cloned once at
+/// build time; queries compare by position and never touch a document again.
+type ColumnarEntry = (String, Vec<u8>, Vec<(Arc<str>, Value)>);
+
+/// One dense column per field, aligned with `keys`. Values are cloned once at
+/// build time; queries compare by position and never touch a document again.
+pub(crate) struct ColumnarSidecar {
+    pub generation: u64,
+    pub keys: Vec<Arc<str>>,
+    pub fields: HashMap<Arc<str>, Vec<Value>>,
 }
 
 /// Upper bound for the lazy sidecar. Coarse clear on overflow keeps the
@@ -142,6 +160,69 @@ pub struct StorageEngine {
 const PROJECTED_SIDECAR_CAP: usize = 4096;
 
 impl StorageEngine {
+    /// Build (or reuse) the dense columnar sidecar for a scan order. `scan_field`
+    /// is the field the executor ordered by (`id` means the document id).
+    /// Values are cloned once per generation; a missing field reads as `Null`.
+    pub(crate) fn columnar_current(
+        &self,
+        scan_field: &str,
+    ) -> parking_lot::MutexGuard<'_, Option<ColumnarSidecar>> {
+        let current = self.write_version.load(std::sync::atomic::Ordering::Acquire);
+        let mut guard = self.columnar.lock();
+        if guard.as_ref().is_some_and(|c| c.generation == current) {
+            return guard;
+        }
+
+        let mut entries: Vec<ColumnarEntry> = Vec::new();
+        if let Ok(rows) = self.scan_prefix("") {
+            for (doc_id, bytes) in rows {
+                let Some(doc) = crate::document::hako_doc::HakoDoc::decode(&bytes) else {
+                    continue;
+                };
+                let sort_key = if scan_field == "id" {
+                    Vec::new()
+                } else {
+                    crate::index::index_key::encode_scalar(
+                        &doc.get(scan_field).cloned().unwrap_or(Value::Null),
+                    )
+                };
+                entries.push((doc_id, sort_key, doc.fields));
+            }
+        }
+        entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut keys = Vec::with_capacity(entries.len());
+        let mut field_names: Vec<Arc<str>> = Vec::new();
+        for (_, _, doc_fields) in &entries {
+            for (name, _) in doc_fields {
+                if !field_names.iter().any(|n| n.as_ref() == name.as_ref()) {
+                    field_names.push(name.clone());
+                }
+            }
+        }
+        let mut fields: HashMap<Arc<str>, Vec<Value>> = HashMap::new();
+        for name in &field_names {
+            fields.insert(name.clone(), Vec::with_capacity(entries.len()));
+        }
+        for (doc_id, _, doc_fields) in entries {
+            keys.push(Arc::from(doc_id.as_str()));
+            for name in &field_names {
+                let value = doc_fields
+                    .iter()
+                    .find(|(k, _)| k.as_ref() == name.as_ref())
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or(Value::Null);
+                fields.get_mut(name).unwrap().push(value);
+            }
+        }
+        *guard = Some(ColumnarSidecar {
+            generation: current,
+            keys,
+            fields,
+        });
+        guard
+    }
+
     pub fn open(
         base_dir: impl AsRef<Path>, 
         cfg: &HakoConfig,
@@ -258,6 +339,9 @@ impl StorageEngine {
             projected_sidecar: parking_lot::Mutex::new(HashMap::new()),
             projected_sidecar_ready: std::sync::atomic::AtomicBool::new(false),
             doc_format_v6: cfg.doc_format_v6,
+            columnar: parking_lot::Mutex::new(None),
+            write_version: std::sync::atomic::AtomicU64::new(0),
+            columnar_enabled: cfg.columnar_sidecar,
         };
 
         let engine_wal_ops_replayed = engine.recover()?;
@@ -416,6 +500,7 @@ impl StorageEngine {
     /// per op. Old-pointer bytes ARE unaccounted (overwrites during
     /// replay must net out, or the snapshot heuristic misfires).
     fn update_index_entry_nosort(&mut self, key: String, new_pointer: Pointer) {
+        self.write_version.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let mut sidecar = self.projected_sidecar.lock();
         sidecar.remove(&key);
         if sidecar.is_empty() {
@@ -486,6 +571,7 @@ impl StorageEngine {
     }
 
     pub(crate) fn update_index_entry(&mut self, key: String, new_pointer: Option<Pointer>) {
+        self.write_version.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.apply_pointer(&key, new_pointer.as_ref());
 
         // Maintain the sorted_keys view in lockstep with `index`.
@@ -520,6 +606,7 @@ impl StorageEngine {
         new_pointer: Option<Pointer>,
         pending: &mut Vec<String>,
     ) {
+        self.write_version.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.apply_pointer(&key, new_pointer.as_ref());
         // Only keys whose view membership actually changes go to pending;
         // pure pointer-type swaps (Inlined -> Segment etc.) and ghost deletes
@@ -838,6 +925,7 @@ impl StorageEngine {
             }
         }
         self.index.clear();
+        self.write_version.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.sorted_keys.clear();
         self.projected_sidecar.lock().clear();
         self.projected_sidecar_ready.store(false, std::sync::atomic::Ordering::Release);

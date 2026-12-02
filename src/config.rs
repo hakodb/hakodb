@@ -34,6 +34,12 @@ pub struct HakoConfig {
     /// readable by v0.24.1+, but NOT by v0.24.0 (which only understands v5/v6).
     /// Do not enable it if you might need to roll back to v0.24.0.
     pub doc_format_v6: bool,
+    /// Enable the dense columnar sidecar for projected residual scans (#337).
+    /// Default false: derived, rebuildable state only - no document format,
+    /// planner, or public API change. When it is off, or the sidecar is stale,
+    /// execution uses the existing pointer path, so enabling it can never
+    /// change query results.
+    pub columnar_sidecar: bool,
     pub mmap_size: usize,
     pub page_size: usize,
     pub page_cache_capacity: usize,
@@ -123,6 +129,7 @@ impl Default for HakoConfig {
     fn default() -> Self {
         Self {
             doc_format_v6: false,
+            columnar_sidecar: false,
             mmap_size: 256 * 1024 * 1024,
             page_size: 4096,
             page_cache_capacity: 8192,
