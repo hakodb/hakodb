@@ -2,6 +2,13 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.24.3 - Fix read regressions, single v8 field-id layout, snapshot-backed sidecar (#369, #337)
+
+- **v5 read path restored to baseline.** Harness bisect traced the v0.24.0-v0.24.2 read regressions to the field-id view layer, not to #354/#377/#379. `HakoDocView` now keeps the id->name table behind an `Arc` (`None` for v5), v5 uses dedicated framing cursors with no version branch per field, and `DocView::get` is a direct loop again. 10 interleaved runs each direction, 10k docs: `full_scan` 2.05 -> 1.69 ms, `full_scan_order_unsatisfied` 6.8 -> 5.34 ms, `point_read_typed` 0.65 -> 0.48 ms (v0.23.40 baseline 1.75 / 5.35 / 0.47 ms). The reported 1.16x `batch_write` was not reproducible as a systematic difference across 20 interleaved runs.
+- **Single written field-id layout v8.** v6/v7 bytes stay readable, but new documents use v8: a `u16` header byte length plus a no-collision flag in the high bit of `name_count`. With the flag set, matching compares body ids to compile-time hashes without parsing the name header; `DocView` stores name spans instead of interning a string per field. A document that cannot be expressed in u16 ids falls back to v5. v7 -> v8: `full_scan` 2.65 -> 2.11 ms, `full_scan_order_unsatisfied` 10.9 -> 7.3 ms, `point_read_typed` 0.85 -> 0.6 ms. v8 remains **opt-in** (`doc_format_v6` default false) and is still ~1.25-1.4x slower than v5 on decode-heavy lanes; it is forward-compatibility, not a performance feature. v8 documents are not readable by v0.24.2 or older.
+- **Columnar sidecar in the index snapshot.** The first covering query after reopen no longer pays a full shard scan: the derived sidecar is written as a framed snapshot section and imported during recovery. Cold residual lane 1.7 -> 0.136 ms; warm unchanged at 0.156 ms. `columnar_sidecar` still defaults to false, and a stale/malformed section falls back to the pointer path.
+- No change to the default document format, durability, or public API. Warm + cold full suites: 17/17 checksum parity in v5 and v8. Full suite + clippy clean.
+
 ### v0.24.2 - Parallel snapshot import, id-based residual matching, opt-in columnar sidecar (#354, #369, #337)
 
 - **Cold start: parallel index snapshot import (#354, PR #376).** Recovery
