@@ -732,9 +732,13 @@ fn match_preverified_fields_ids(
     view: &HakoDocView,
 ) {
     let Some(iter) = view.iter_ids() else { return };
-    // Resolve each filter name once per document, not once per field occurrence.
-    for (i, f) in plan.filters.iter().enumerate() {
-        match_bufs.wanted_ids[i] = view.id_of(f.field.as_str());
+    // A trusted header needs no name lookup at all; other layouts resolve
+    // each filter name once per document, not once per field occurrence.
+    let trusted = view.trusted_ids();
+    if !trusted {
+        for (i, f) in plan.filters.iter().enumerate() {
+            match_bufs.wanted_ids[i] = view.id_of(f.field.as_str());
+        }
     }
     for (id, tag, data) in iter {
         for (i, f) in plan.filters.iter().enumerate() {
@@ -744,7 +748,12 @@ fn match_preverified_fields_ids(
             // The document's own header decides which id this name maps to:
             // a collision probe at encode time may have shifted it, so hashing
             // the filter name again would miss the shifted entry.
-            let Some(wanted) = match_bufs.wanted_ids[i] else { continue };
+            let wanted = if trusted {
+                keys.ids[i] as u64
+            } else {
+                let Some(w) = match_bufs.wanted_ids[i] else { continue };
+                w
+            };
             if wanted != id {
                 continue;
             }

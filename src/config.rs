@@ -27,12 +27,11 @@ pub enum DurabilityMode {
 #[derive(Debug, Clone)]
 pub struct HakoConfig {
     /// Write new documents in the field-id format. Default false keeps on-disk
-    /// bytes identical until explicitly enabled. Since v0.24.1 the writer emits
-    /// `VERSION 7` (u16 ids); readers accept v5, v6 (v0.24.0) and v7.
+    /// bytes identical until explicitly enabled. The writer emits `VERSION 8`
+    /// (u16 ids, no-collision flag); readers still accept v5, v6 and v7 bytes.
     ///
-    /// **Forward-only compatibility**: documents written with this flag on are
-    /// readable by v0.24.1+, but NOT by v0.24.0 (which only understands v5/v6).
-    /// Do not enable it if you might need to roll back to v0.24.0.
+    /// **Forward-only compatibility**: v8 documents are not readable by
+    /// v0.24.2 or older. Do not enable this if you might need to roll back.
     pub doc_format_v6: bool,
     /// Enable the dense columnar sidecar for projected residual scans (#337).
     /// Default false: derived, rebuildable state only - no document format,
