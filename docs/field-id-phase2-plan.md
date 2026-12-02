@@ -72,6 +72,70 @@ and index keys by id. It is still the plan below, but it is not a patch.
   only a test build can produce those bytes now, so the test lives where the
   writer can still be switched on.
 
+### What the revert bought: the generic read path (measured)
+
+The format question and the read-path question are separate. With v5 as the only
+written format, the remaining HakoDB-vs-SQLite gap was the read path, and the
+work on this branch is generic - no lane shape, no checksum, no durability
+change, no public API change:
+
+1. **The row is decided before its projection is decoded.** The projected decode
+   used to decode the projection for every candidate row and throw it away when
+   the residual filter missed. It is two passes now: **PASS 1** decides the
+   predicates (an `Eq`-only list over a byte-safe value is decided on the encoded
+   bytes - no value is decoded at all; the semantic path decodes only the fields
+   a predicate looks at), **PASS 2** decodes the projection for the winner only.
+   The full-document decoder got the same reject-early lane: its PASS 1 could
+   only *prove* hits, never reject misses, so a non-matching row still paid a
+   full 11-field decode.
+2. **A projection pays only for what it asks for.** The name walk compares
+   bytes (a field nobody wanted costs no UTF-8 validation), the engine's final
+   prune drops fields in place instead of rebuilding the vector (one allocation
+   + one free per row), the scan results are sized up front, and the aggregation
+   accumulator borrows its key instead of cloning a `String` per folded row.
+
+Measured on hako-backend, 10k docs, 10 interleaved phases (5 each order,
+medians, CV <= 12%):
+
+| lane (ms) | before | after | change |
+|---|---:|---:|---:|
+| indexed_query | 0.206 | 0.141 | -32% |
+| composite_query | 0.183 | 0.126 | -31% |
+| range_query | 0.165 | 0.121 | -27% |
+| cursor | 0.874 | 0.625 | -28% |
+| offset | 0.871 | 0.637 | -27% |
+| aggregation | 0.155 | 0.117 | -25% |
+| full_scan | 1.609 | 1.564 | -3% |
+| point_read_typed | 0.526 | 0.466 | noise (CV 12%) |
+| transaction | 2.376 | 2.412 | noise |
+| write / batch_write | 7.00 / 5.55 | 7.07 / 5.30 | parity (write path untouched) |
+
+Checksums: **17/17** parity against SQLite and against the previous build.
+
+### What is left, and why it is not a patch
+
+The remaining gap is structural, not a missed micro-optimization:
+
+* **The page lanes (cursor/offset) materialize a document per row.** SQLite
+  answers `SELECT key, score ... ORDER BY key` from the covering index
+  `idx_records_key_score` and never touches the table. HakoDB's default profile
+  has no `(key, score)` composite, so it reads the document and decodes the two
+  fields - the row costs ~3 owned allocations (the id `String`, the field
+  vector, the value). With the same index set, a covering read would decode the
+  projected values out of the composite key bytes: the planner already picks a
+  covering composite when one exists (`covering_projection()`), but a *range*
+  scan drops the key bytes before the executor sees them (`execute_single_scan`
+  returns `(id, pointer)`).
+* **The residual full scan walks an index per row.** SQLite scans the table
+  b-tree directly; HakoDB walks a secondary index, looks the id up in the
+  primary hash map and reads the document for every candidate. The secondary
+  index stores ids, not pointers - changing that is an index format change.
+* **The aggregation path is index-only** (the per-row accumulator key
+  allocation is gone); what is left there is the per-row tree walk.
+
+None of these is a v5-vs-v8 question, and none of them is a patch: they are
+index-format and API-level work.
+
 ## Earlier measurements (v0.24.0 - v0.24.3)
 
 The format was **never a CPU win**: see the harness A/B in

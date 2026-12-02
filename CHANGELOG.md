@@ -2,6 +2,42 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.24.4 - One written document format (v5), decide the row before decoding it
+
+- **One written document format.** New documents are always written in v5. The
+  v6/v7/v8 field-id layouts stay **readable** (stores written by v0.24.0 -
+  v0.24.3 still open and query), but they are no longer written: v8 stores a
+  2-byte field id twice per field (header + body), which makes a document ~58%
+  bigger and every lane slower on bytes, not on CPU. A 10-phase interleaved
+  A/B (5 each order, 10k docs) measured v8 at **1.10x - 1.22x slower than v5
+  in every lane** (1.63x on transactions before the read path was fixed), so v8
+  was dropped as a write format and v5 kept. Compaction and `patch_encoded`
+  normalize a legacy document to v5 on the way through. `HakoConfig.doc_format_v6`
+  stays a public field and is now an ignored no-op.
+- **The row is decided before its projection is decoded.** The projected decode
+  used to decode the projection for every candidate row and throw it away when
+  the residual filter missed. It is now two passes: **PASS 1** decides the
+  predicates (an `Eq`-only list over a byte-safe value is decided on the encoded
+  bytes - no value is decoded at all; the semantic path decodes only the fields
+  a predicate looks at), **PASS 2** decodes the projection for the winner only.
+- **A projection pays only for what it asks for.** The field-name walk compares
+  bytes, so a field nobody wanted costs no UTF-8 validation; the engine's final
+  projection prune drops fields in place instead of rebuilding the vector (one
+  allocation + one free per row); the scan results are sized up front; the
+  aggregation accumulator borrows its key instead of cloning a `String` for
+  every row it folds.
+- **Measured** (hako-backend, 10k docs, 10 interleaved phases - 5 each order -
+  medians, CV <= 12%): `indexed_query` 0.206 -> 0.141 ms (-32%),
+  `composite_query` 0.183 -> 0.126 ms (-31%), `range_query` 0.165 -> 0.121 ms
+  (-27%), `cursor` 0.874 -> 0.625 ms (-28%), `offset` 0.871 -> 0.637 ms (-27%),
+  `aggregation` 0.155 -> 0.117 ms (-25%), `full_scan` 1.609 -> 1.564 ms (-3%).
+  `transaction`, `write`, `batch_write` and `point_read_typed` are at parity
+  (write path untouched; the lanes' CVs are 7-15%). Checksums: **17/17** parity
+  against SQLite and against the previous build.
+- No public API or FFI change. The default writer format is unchanged (v5 was
+  already the default), so the default behaviour of a fresh store is the same.
+  Full suite + `cargo clippy --all-targets` clean.
+
 ### v0.24.3 - Fix read regressions, single v8 field-id layout, snapshot-backed sidecar (#369, #337)
 
 - **v5 read path restored to baseline.** Harness bisect traced the v0.24.0-v0.24.2 read regressions to the field-id view layer, not to #354/#377/#379. `HakoDocView` now keeps the id->name table behind an `Arc` (`None` for v5), v5 uses dedicated framing cursors with no version branch per field, and `DocView::get` is a direct loop again. 10 interleaved runs each direction, 10k docs: `full_scan` 2.05 -> 1.69 ms, `full_scan_order_unsatisfied` 6.8 -> 5.34 ms, `point_read_typed` 0.65 -> 0.48 ms (v0.23.40 baseline 1.75 / 5.35 / 0.47 ms). The reported 1.16x `batch_write` was not reproducible as a systematic difference across 20 interleaved runs.
