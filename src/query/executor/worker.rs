@@ -504,6 +504,16 @@ fn row_matches_filters(
     finish_match(view, plan, match_bufs, false)
 }
 
+/// Byte-equal name check with a first-byte shortcut.
+///
+/// ponytail: the field names in a document are short (a few bytes), and the
+/// libc `memcmp` call costs more than the comparison itself — the first byte
+/// decides most names without a call.
+#[inline]
+fn name_bytes_eq(name: &[u8], wanted: &[u8]) -> bool {
+    name.first() == wanted.first() && name == wanted
+}
+
 /// Unified decoder for projected queries. Only decodes fields needed for filters or results.
 pub(crate) fn unified_match_projected(doc_id: &str, bytes: &[u8], plan: &crate::query::plan::QueryPlan) -> Option<Vec<(String, Value)>> {
     MatchScratch::with(plan.filters.len(), plan.or_groups.len(), |match_bufs| {
@@ -576,7 +586,7 @@ fn unified_match_projected_with<K>(
         extracted.push((make_key("_time"), Value::Int(view._time)));
     }
     for (key_bytes, tag, data) in view.iter_raw() {
-        if !proj_prefixes.iter().any(|p| p.as_bytes() == key_bytes) { continue; }
+        if !proj_prefixes.iter().any(|p| name_bytes_eq(key_bytes, p.as_bytes())) { continue; }
         let Some(key) = std::str::from_utf8(key_bytes).ok() else { continue; };
         let Some(val) = crate::document::hako_doc::decode_value(tag, data) else { return None; };
         if let Some(pruned) = projected_value(val, plan, key) {
@@ -724,8 +734,8 @@ fn decode_projected_fields<'a>(
     // 11 names of every row). A name that is not valid UTF-8 is skipped —
     // the same fail-soft shape a corrupt value has.
     for (key_bytes, tag, data) in view.iter_raw() {
-        let wanted = prefixes.iter().any(|p| p.as_bytes() == key_bytes)
-            || plan.order_by.iter().any(|o| o.field.as_bytes() == key_bytes);
+        let wanted = prefixes.iter().any(|p| name_bytes_eq(key_bytes, p.as_bytes()))
+            || plan.order_by.iter().any(|o| name_bytes_eq(key_bytes, o.field.as_bytes()));
         if !wanted {
             continue;
         }
