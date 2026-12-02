@@ -110,6 +110,13 @@ medians, CV <= 12%):
 | transaction | 2.376 | 2.412 | noise |
 | write / batch_write | 7.00 / 5.55 | 7.07 / 5.30 | parity (write path untouched) |
 
+Cold (`--cold-start`, reopen before each measurement): `indexed_query` 0.287 ->
+0.246 ms, `composite_query` 0.285 -> 0.233, `range_query` 0.280 -> 0.233,
+`cursor` 0.915 -> 0.710, `offset` 1.146 -> 0.899, `aggregation` 0.458 -> 0.413,
+`transaction` 2.513 -> 2.410, `full_scan` 1.890 -> 1.859; `point_read_typed`,
+`write`, `batch_write` and `full_scan_order_unsatisfied` at parity or within
+noise (CV 2-4%).
+
 Checksums: **17/17** parity against SQLite and against the previous build.
 
 ### What is left, and why it is not a patch

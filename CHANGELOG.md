@@ -32,8 +32,11 @@ Full per-release history for HakoDB. The README keeps only the latest three.
   (-27%), `cursor` 0.874 -> 0.625 ms (-28%), `offset` 0.871 -> 0.637 ms (-27%),
   `aggregation` 0.155 -> 0.117 ms (-25%), `full_scan` 1.609 -> 1.564 ms (-3%).
   `transaction`, `write`, `batch_write` and `point_read_typed` are at parity
-  (write path untouched; the lanes' CVs are 7-15%). Checksums: **17/17** parity
-  against SQLite and against the previous build.
+  (write path untouched; the lanes' CVs are 7-15%). Cold (`--cold-start`,
+  reopen per measurement): `indexed_query` 0.287 -> 0.246 ms, `cursor` 0.915 ->
+  0.710 ms, `offset` 1.146 -> 0.899 ms, `aggregation` 0.458 -> 0.413 ms, the
+  rest at parity or within noise. Checksums: **17/17** parity against SQLite
+  and against the previous build.
 - No public API or FFI change. The default writer format is unchanged (v5 was
   already the default), so the default behaviour of a fresh store is the same.
   Full suite + `cargo clippy --all-targets` clean.
