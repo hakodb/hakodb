@@ -119,6 +119,13 @@ noise (CV 2-4%).
 
 Checksums: **17/17** parity against SQLite and against the previous build.
 
+The C++ hakobench (the official C ABI harness) is at parity too: the branch
+and `main` built as cdylibs, the generated `hakodb.h` byte-identical (no
+FFI/ABI change), 12 interleaved phases per profile across `Manual`, `Always`,
+`Enc_Comp` and `Gaming`. Every metric - writes, batch writes, sequential and
+parallel reads, indexed/composite queries, offset/cursor pages, aggregation,
+transactions, bulk update/delete - lands within the box's noise.
+
 ### What is left, and why it is not a patch
 
 The remaining gap is structural, not a missed micro-optimization:
