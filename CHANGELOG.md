@@ -2,6 +2,39 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.24.2 - Parallel snapshot import, id-based residual matching, opt-in columnar sidecar (#354, #369, #337)
+
+- **Cold start: parallel index snapshot import (#354, PR #376).** Recovery
+  STEP A deserialized the whole RAM index on one thread (57-58 ms of the ~60 ms
+  quiescence). The snapshot is now written as length-prefixed per-family
+  sections (secondary, fts, composite, tails, hnsw) and each section is
+  deserialized and merged on its own task in a dedicated lazy rayon pool,
+  separate from the query executor's global pool. Backward compatible: import
+  tries the framed layout first and falls through to the old single-blob
+  branches. Measured on hako-backend: **reopen median 131 ms -> 96 ms**, with
+  `indexed_query --cold-start` 0.29 ms vs 0.30 ms baseline (no regression).
+- **Residual matching by field id (#369 phase 2, PR #377).** Field-id
+  documents (v6/v7) now match `Eq` predicates by the body id instead of
+  resolving every field name per candidate. The id comes from the document's
+  own header, so a collision probe at encode time can never shift a lookup
+  onto the wrong field, and a duplicate-id header falls back to the
+  name-based matcher. v5 and OR-group plans keep the old path. Residual
+  `name = name-7 ORDER BY key LIMIT 100`: **1.913 ms -> 1.825 ms**, identical
+  checksum.
+- **Opt-in dense columnar sidecar (#337, PR #379).** With
+  `HakoConfig.columnar_sidecar = true`, a projected residual page with one
+  `Eq` filter and a satisfied `SecondaryIndexRange` order walks dense
+  per-field arrays in scan order instead of pointer -> bytes -> framing per
+  candidate. Derived, rebuildable state only: no document format, planner, or
+  public API change. When it is off, missing, or stale, the pointer path runs
+  unchanged, and a shard write version incremented on every index mutation
+  keeps it from ever serving stale rows. Default **false**.
+  Measured on hako-backend: **warm median 0.156 ms, cold median 0.184 ms**
+  (baseline residual lane ~1.8-2.2 ms), identical checksum `4450`. First
+  covering query after open pays one shard scan to build it; snapshot-backed
+  cold start is the follow-up.
+- No wire-format, durability, or public API change. Full suite + clippy clean.
+
 ### v0.24.1 - Plan-cache offset regression fix + narrower field ids (#341, #369)
 
 - **P0 regression fix: `offset` is back in the plan-cache key (#341, PR #371).**
