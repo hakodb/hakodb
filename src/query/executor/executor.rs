@@ -2230,7 +2230,10 @@ impl ParallelQueryExecutor {
             return Ok(None);
         }
         let col = storage.columnar_current(&scan_field);
-        let Some(col) = col.as_ref() else { return Ok(None) };
+        // The sidecar is per scan field: one built for another ORDER BY field
+        // is in the wrong order (#387). A miss falls through to the pointer
+        // path.
+        let Some(col) = col.get(scan_field.as_str()) else { return Ok(None) };
         let Some(values) = col.fields.get(f.field.as_str()) else {
             return Ok(None);
         };
