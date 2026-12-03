@@ -99,16 +99,16 @@ medians, CV <= 12%):
 
 | lane (ms) | before | after | change |
 |---|---:|---:|---:|
-| indexed_query | 0.206 | 0.141 | -32% |
-| composite_query | 0.183 | 0.126 | -31% |
-| range_query | 0.165 | 0.121 | -27% |
-| cursor | 0.874 | 0.625 | -28% |
-| offset | 0.871 | 0.637 | -27% |
-| aggregation | 0.155 | 0.117 | -25% |
-| full_scan | 1.609 | 1.564 | -3% |
-| point_read_typed | 0.526 | 0.466 | noise (CV 12%) |
-| transaction | 2.376 | 2.412 | noise |
-| write / batch_write | 7.00 / 5.55 | 7.07 / 5.30 | parity (write path untouched) |
+| indexed_query | 0.207 | 0.161 | -22% |
+| composite_query | 0.183 | 0.140 | -23% |
+| range_query | 0.171 | 0.124 | -27% |
+| cursor | 0.865 | 0.649 | -25% |
+| offset | 0.882 | 0.639 | -28% |
+| aggregation | 0.192 | 0.128 | -33% |
+| full_scan | 1.610 | 1.594 | -1% |
+| point_read_typed | 0.571 | 0.567 | noise (CV 11%) |
+| transaction | 2.393 | 2.394 | noise |
+| write / batch_write | 6.82 / 4.81 | 7.11 / 4.72 | parity (write path untouched) |
 
 Cold (`--cold-start`, reopen before each measurement): `indexed_query` 0.287 ->
 0.246 ms, `composite_query` 0.285 -> 0.233, `range_query` 0.280 -> 0.233,

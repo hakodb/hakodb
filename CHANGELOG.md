@@ -27,10 +27,10 @@ Full per-release history for HakoDB. The README keeps only the latest three.
   aggregation accumulator borrows its key instead of cloning a `String` for
   every row it folds.
 - **Measured** (hako-backend, 10k docs, 10 interleaved phases - 5 each order -
-  medians, CV <= 12%): `indexed_query` 0.206 -> 0.141 ms (-32%),
-  `composite_query` 0.183 -> 0.126 ms (-31%), `range_query` 0.165 -> 0.121 ms
-  (-27%), `cursor` 0.874 -> 0.625 ms (-28%), `offset` 0.871 -> 0.637 ms (-27%),
-  `aggregation` 0.155 -> 0.117 ms (-25%), `full_scan` 1.609 -> 1.564 ms (-3%).
+  medians, CV <= 12%): `indexed_query` 0.207 -> 0.161 ms (-22%),
+  `composite_query` 0.183 -> 0.140 ms (-23%), `range_query` 0.171 -> 0.124 ms
+  (-27%), `cursor` 0.865 -> 0.649 ms (-25%), `offset` 0.882 -> 0.639 ms (-28%),
+  `aggregation` 0.192 -> 0.128 ms (-33%), `full_scan` 1.610 -> 1.594 ms (-1%).
   `transaction`, `write`, `batch_write` and `point_read_typed` are at parity
   (write path untouched; the lanes' CVs are 7-15%). Cold (`--cold-start`,
   reopen per measurement): `indexed_query` 0.287 -> 0.246 ms, `cursor` 0.915 ->
