@@ -11,7 +11,9 @@ Full per-release history for HakoDB. The README keeps only the latest three.
   scan choice does not depend on the projection - a projected and a
   non-projected query return the same rows - and anything the index cannot
   answer losslessly (a Map, an Array, a Reference, a BlobLink) falls back to
-  the document, row by row.
+  the document, row by row. A dotted projection (a nested path) and a
+  non-scalar range filter value also keep the document path: the index holds
+  the flat nested value, and the two indexes encode those values differently.
 - **A cursor-shaped query can ride a covering composite.** A range predicate on
   the composite's leading field (`WHERE key > ? ORDER BY key`) now uses the
   composite walk instead of the secondary index, so the projection can be
