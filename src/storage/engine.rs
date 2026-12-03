@@ -134,9 +134,12 @@ pub struct StorageEngine {
     projected_sidecar: parking_lot::Mutex<HashMap<String, HashMap<String, Value>>>,
     projected_sidecar_ready: std::sync::atomic::AtomicBool,
     /// Dense columnar sidecar (#337): derived per-field arrays in scan order.
-    /// `write_version` is bumped on every index mutation, so a stale sidecar is
-    /// never read; when it is off or stale, the executor uses the pointer path.
-    pub(crate) columnar: parking_lot::Mutex<Option<ColumnarSidecar>>,
+    /// One sidecar per **scan field**: the arrays are in that field's sort
+    /// order, so a sidecar built for one field cannot answer a query ordered
+    /// by another (#387). `write_version` is bumped on every index mutation,
+    /// so a stale sidecar is never read; when it is off or stale, the
+    /// executor uses the pointer path.
+    pub(crate) columnar: parking_lot::Mutex<HashMap<String, ColumnarSidecar>>,
     pub(crate) write_version: std::sync::atomic::AtomicU64,
     pub(crate) columnar_enabled: bool,
 }
@@ -147,7 +150,7 @@ type ColumnarEntry = (String, Vec<u8>, Vec<(Arc<str>, Value)>);
 
 /// One dense column per field, aligned with `keys`. Values are cloned once at
 /// build time; queries compare by position and never touch a document again.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone)]
 pub(crate) struct ColumnarSidecar {
     pub generation: u64,
     pub keys: Vec<Arc<str>>,
@@ -164,13 +167,18 @@ impl StorageEngine {
     /// Values are cloned once per generation; a missing field reads as `Null`.
     /// The first covering query after open (or after a write) builds it inline;
     /// after that the generation is current and every query reuses it.
+    ///
+    /// One sidecar per scan field: the arrays are in that field's sort order,
+    /// so a sidecar built for `key` must not answer a query ordered by
+    /// `score` (#387). The map is bounded by the number of secondary indexes
+    /// - only an indexed field can become a `SecondaryIndexRange` scan.
     pub(crate) fn columnar_current(
         &self,
         scan_field: &str,
-    ) -> parking_lot::MutexGuard<'_, Option<ColumnarSidecar>> {
+    ) -> parking_lot::MutexGuard<'_, HashMap<String, ColumnarSidecar>> {
         let current = self.write_version.load(std::sync::atomic::Ordering::Acquire);
         let mut guard = self.columnar.lock();
-        if guard.as_ref().is_some_and(|c| c.generation == current) {
+        if guard.get(scan_field).is_some_and(|c| c.generation == current) {
             return guard;
         }
 
@@ -216,11 +224,14 @@ impl StorageEngine {
                 fields.get_mut(name).unwrap().push(value);
             }
         }
-        *guard = Some(ColumnarSidecar {
-            generation: current,
-            keys,
-            fields,
-        });
+        guard.insert(
+            scan_field.to_string(),
+            ColumnarSidecar {
+                generation: current,
+                keys,
+                fields,
+            },
+        );
         guard
     }
 
@@ -339,7 +350,7 @@ impl StorageEngine {
             total_pending_blob_bytes: std::sync::atomic::AtomicUsize::new(0),
             projected_sidecar: parking_lot::Mutex::new(HashMap::new()),
             projected_sidecar_ready: std::sync::atomic::AtomicBool::new(false),
-            columnar: parking_lot::Mutex::new(None),
+            columnar: parking_lot::Mutex::new(HashMap::new()),
             write_version: std::sync::atomic::AtomicU64::new(0),
             columnar_enabled: cfg.columnar_sidecar,
         };

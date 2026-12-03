@@ -2,6 +2,23 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### Unreleased
+
+- **The dense columnar sidecar can answer with the wrong rows.** The opt-in
+  sidecar (`HakoConfig::columnar_sidecar`, default `false`) kept **one** sidecar
+  per write generation, but the dense arrays are in the **scan field's** sort
+  order: a sidecar built for `ORDER BY key` was served for `ORDER BY score`, so
+  the rows came back in the wrong order and a `LIMIT` returned the wrong rows.
+  The sidecar map is now keyed by scan field - a sidecar built for another field
+  is never served, the executor falls through to the pointer path.
+- **The sidecar is no longer restored from the index snapshot.** It is derived
+  from the RAM documents, which in `Manual`/`Interval` durability are *ahead* of
+  the durable WAL state, and the snapshot carried no proof that the restored
+  sidecar still matched the shard: a durable write that landed after the
+  snapshot was missing from it while the restored generation counter made it
+  look current. The sidecar is rebuilt from the live shard instead (one scan +
+  decode on the first covering query after a reopen).
+
 ### v0.25.0 - One document format (v5 only): the v6/v7/v8 field-id layouts are removed
 
 **Breaking.** A store written by v0.24.0 - v0.24.3 with `HakoConfig.doc_format_v6
