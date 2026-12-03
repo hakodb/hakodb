@@ -7,7 +7,7 @@ use hakodb::config::HakoConfig;
 use hakodb::document::hako_doc::HakoDoc;
 use hakodb::document::value::Value;
 use hakodb::engine::{BatchMutation, Hako, IndexSchema};
-use hakodb::query::executor::covering_read_runs;
+use hakodb::query::executor::executor::covering_read_runs;
 use hakodb::query::query::Query;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -339,7 +339,7 @@ fn dotted_projection_keeps_the_pointer_path() {
 fn cursor_shape_with_a_non_scalar_filter_keeps_the_secondary_index() {
     let _guard = serial();
     let db = Hako::open(
-        &dir("nonscalar"),
+        dir("nonscalar"),
         HakoConfig {
             background_maintenance: false,
             ..Default::default()
