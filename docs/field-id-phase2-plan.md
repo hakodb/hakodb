@@ -1,12 +1,14 @@
 # Field-id document format - Phase 2 plan (elision first)
 
-## Final status: v5 is the only written format
+## Final status: v5 is the only format
 
-The field-id layouts (v6/v7/v8) are **read-only compatibility**. Nothing writes
-them any more: `Hako::open` accepts `doc_format_v6` but the writer always emits
-`VERSION 5`, a compaction rewrites a legacy document in v5, and a patch on a
-legacy document rewrites it in v5. The flag stays in `HakoConfig` so existing
-callers keep compiling - it is documented as ignored.
+The field-id layouts (v6/v7/v8) are **gone** (v0.25.0, issue #386). Nothing
+writes them, nothing reads them: `Hako::open` accepts `doc_format_v6` but the
+field is documented as ignored, and there is one writer (`VERSION 5`) and one
+decoder. A store written by v0.24.0 - v0.24.3 with `doc_format_v6 = true` no
+longer opens - that population was empty (the flag was opt-in in every release
+and no consumer of ours ever enabled it), so the trade was deliberate. The
+flag stays in `HakoConfig` so existing callers keep compiling.
 
 ### Why v8 lost (measured, hako-backend, 10k docs, 5 warm + 5 cold interleaved runs)
 
@@ -64,13 +66,11 @@ and index keys by id. It is still the plan below, but it is not a patch.
 
 ### What stays
 
-* v6/v7/v8 bytes stay decodable (the `HakoDocView` field-id paths and the
-  id-based matcher remain).
-* The fold-collision guard stays: a 16-bit id hit never resolves to another
-  field's name.
-* The legacy parity test moved into the crate (`src/engine/legacy_field_id_parity.rs`):
-  only a test build can produce those bytes now, so the test lives where the
-  writer can still be switched on.
+* Nothing of the field-id machinery: the v6/v7/v8 readers, the id-based
+  matcher, the id/name header table and the fold-collision guard are all
+  deleted with the layouts they served. A field name is now always a name.
+* `HakoConfig.doc_format_v6` stays a public field, documented as ignored, so
+  existing callers keep compiling.
 
 ### What the revert bought: the generic read path (measured)
 
@@ -153,8 +153,9 @@ index-format and API-level work.
 ## Earlier measurements (v0.24.0 - v0.24.3)
 
 The format was **never a CPU win**: see the harness A/B in
-`kajian-optimasi-hakodb-issue329.md`. v5 stays the default and v6/v7 are kept
-read-only for compatibility. The single written field-id layout was **v8**:
+`kajian-optimasi-hakodb-issue329.md`. v5 stays the default and v6/v7 were kept
+read-only for compatibility until v0.25.0 removed them (#386). The single
+written field-id layout was **v8**:
 v7 framing plus a no-collision flag and a `u16` header byte length in the
 header. With the flag set, residual matching compares body ids directly to
 compile-time `field_id()` values and never parses the name header; `DocView`
@@ -165,7 +166,7 @@ v0.24.2 v7 -> v8 `full_scan` 2.65 -> 2.11 ms,
 `full_scan_order_unsatisfied` 10.9 -> 7.3 ms, `point_read_typed` 0.85 -> 0.6 ms.
 v8 was still ~1.25-1.4x slower than v5 on decode-heavy lanes, so it stayed
 opt-in; the remaining gap was the per-candidate header walk, not allocation.
-v8 is no longer written at all (see above).
+v8 is no longer written at all, and no longer readable either (see above).
 
 
 Status: step 1 implemented, rest is plan. Phase 1 shipped in v0.24.0 (#370,

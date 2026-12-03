@@ -1036,16 +1036,8 @@ pub struct DropReport {
 }
 
 impl Hako {
-    /// The document format is single: every write is `VERSION 5`. The
-    /// field-id layouts (v6/v7/v8) stay readable for existing stores, but
-    /// nothing writes them any more.
+    /// The document format is single: every write is `VERSION 5`.
     fn encode_doc_bytes(&self, doc: &crate::document::hako_doc::HakoDoc) -> Vec<u8> {
-        #[cfg(test)]
-        if self.config.doc_format_v6 {
-            // Test-only fixture path: a legacy field-id store for the
-            // compatibility tests. Production always writes v5.
-            return doc.encode_v8_buffered();
-        }
         doc.encode_buffered()
     }
 

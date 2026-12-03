@@ -1496,19 +1496,7 @@ impl StorageEngine {
             }
             if let Pointer::Segment { segment_id, .. } = pointer {
                 if immutable_ids.contains(segment_id) {
-                    if let Some(mut value) = self.read_pointer(pointer)? {
-                        // A legacy field-id document (v6/v7/v8) is rewritten in
-                        // the single current format (v5), so a compacted store
-                        // holds one format.
-                        if value.len() > 1
-                            && value[1] != crate::document::hako_doc::VERSION_V5
-                        {
-                            if let Some(normalized) =
-                                crate::document::hako_doc::HakoDoc::normalize_to_v5(&value)
-                            {
-                                value = normalized;
-                            }
-                        }
+                    if let Some(value) = self.read_pointer(pointer)? {
                         entries.push((key.clone(), value));
                     }
                 }

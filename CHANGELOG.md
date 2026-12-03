@@ -2,6 +2,36 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.25.0 - One document format (v5 only): the v6/v7/v8 field-id layouts are removed
+
+**Breaking.** A store written by v0.24.0 - v0.24.3 with `HakoConfig.doc_format_v6
+= true` (the only way to produce those bytes) no longer opens.
+
+- **The field-id document layouts (v6/v7/v8) are gone.** v0.24.4 already stopped
+  writing them; this release removes the **reader** as well, so there is one
+  encoder, one decoder and one header parse. The flag was **opt-in**
+  (`default: false`) in every release that had it and no consumer of ours ever
+  enabled it, so the affected population is empty - but it is a real break for
+  anyone who did, and this release says so.
+- **What was deleted** (the machinery, not just the bytes): the v6/v7/v8 header
+  parse and the two header layouts, the id->name table (`NameTable`, `LazyNames`,
+  `SharedNames`), the id walker (`HakoDocIdIter`, `read_id`, `id_width`), the
+  id-based matcher (`projected_by_id`, `IdPath`, `Wanted`, `verify_wanted`,
+  `trusted_ids`, `name_for_id`, `id_of`, `has_duplicate_ids`), the v8 encoder
+  that existed only to build test fixtures, the `normalize_to_v5` compaction
+  rewrite (with one format there is nothing to normalize), and the FNV field-id
+  hash itself.
+- **The hot path got smaller.** `HakoDocView` no longer carries four fields that
+  v5 always left at zero (`field_id`, `name_count`, `name_start`, `trusted`),
+  and the per-row `view.is_field_id()` branch is gone from the matcher.
+- `HakoConfig.doc_format_v6` **stays a public field** and is documented as
+  ignored, so existing callers keep compiling. No FFI/ABI change: the generated
+  `hakodb.h` is unchanged (the FFI never exposed a document-format knob).
+- The legacy parity test (`src/engine/legacy_field_id_parity.rs`) is removed
+  with the layouts it covered; `tests/issue369_v6_codec.rs` now asserts the
+  single format directly - every write is v5, and a v6/v7/v8 header byte does
+  not decode.
+
 ### v0.24.4 - One written document format (v5), decide the row before decoding it
 
 - **One written document format.** New documents are always written in v5. The
