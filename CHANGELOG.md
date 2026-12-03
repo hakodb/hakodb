@@ -4,6 +4,33 @@ Full per-release history for HakoDB. The README keeps only the latest three.
 
 ### Unreleased
 
+- **A projected scan can now be answered from a composite index's bytes.** When
+  a composite index covers the fields a query projects, the executor decodes the
+  projected values out of the composite key instead of walking a document per
+  row: the document is read only for its write timestamp and its liveness. The
+  scan choice does not depend on the projection - a projected and a
+  non-projected query return the same rows - and anything the index cannot
+  answer losslessly (a Map, an Array, a Reference, a BlobLink) falls back to
+  the document, row by row. A dotted projection (a nested path) and a
+  non-scalar range filter value also keep the document path: the index holds
+  the flat nested value, and the two indexes encode those values differently.
+  A Null in the key is ambiguous too - the index encodes `ServerTimestamp` as
+  Null - so such a row comes from the document. An empty result that could
+  hide a cross-type match falls back to the verified sweep the pointer path
+  uses, and a plan without a row budget keeps the document path instead of
+  decoding a whole range to throw it away.
+- **A cursor-shaped query can ride a covering composite.** A range predicate on
+  the composite's leading field (`WHERE key > ? ORDER BY key`) now uses the
+  composite walk instead of the secondary index, so the projection can be
+  answered from the index bytes. A composite holds only the documents that
+  carry *every* indexed field, so the planner takes this path only when the
+  composite covers the whole collection (one index entry per live document) -
+  otherwise the secondary index answers, and no row is lost. The coverage is
+  re-checked when a cached plan is reused, so a write that adds a document
+  without the indexed field cannot outlive the plan that ignored it. The shape
+  needs a single `ORDER BY` field: the composite's byte order is the encoded
+  order (a string is length-first), which is not the value order of a
+  multi-field sort.
 - **The dense columnar sidecar can answer with the wrong rows.** The opt-in
   sidecar (`HakoConfig::columnar_sidecar`, default `false`) kept **one** sidecar
   per write generation, but the dense arrays are in the **scan field's** sort
