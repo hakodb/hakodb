@@ -71,12 +71,19 @@ then merge. Expected 57 ms -> ~15-20 ms on 4 cores.
 
 ### B. #369 phase 2 - id-based matching in the residual read path
 
-v7 documents already carry `u16` ids in the body. The residual matcher
-(`worker.rs::match_preverified_fields`, used by `matches_filters_view_cached`)
-still resolves every field name per candidate. Change the *filter side* instead:
-compute `field_id(filter.field)` **once per query**, compare the body id as an
-integer, and only on an id hit confirm the name from the doc header (guards the
-u16 collision case). Non-matching fields cost no name resolution at all.
+**Superseded (v0.25.0, #386):** the v6/v7/v8 field-id layouts are removed, so
+there is no id in the body to match on and the id-based matcher is gone with
+them. The idea - compare an integer instead of a name - needs a persisted
+schema (dense field ranks), not a hash folded into the document; that is a
+larger design question, tracked in #386.
+
+The original proposal (for the record): v7 documents already carry `u16` ids in
+the body. The residual matcher (`worker.rs::match_preverified_fields`, used by
+`matches_filters_view_cached`) still resolves every field name per candidate.
+Change the *filter side* instead: compute `field_id(filter.field)` **once per
+query**, compare the body id as an integer, and only on an id hit confirm the
+name from the doc header (guards the u16 collision case). Non-matching fields
+cost no name resolution at all.
 
 - No registry, no persistence, no format change: the header is self-describing,
   so the id hit is verified against the inline name before matching.
@@ -96,7 +103,7 @@ slower:
   **scan order** (the `SecondaryIndexRange(key)` order), not a per-pointer map.
   A projected scan then walks two arrays instead of doing pointer -> bytes ->
   framing per candidate.
-- Derived, rebuildable state: on-disk documents stay v5/v6/v7, no new index on
+- Derived, rebuildable state: on-disk documents stay v5, no new index on
   the filtered field, no `QueryPlan`/public API change. Invalidation rides the
   existing shard write version (`global_version`), never a per-candidate lock.
 - Persist it inside the index snapshot with a bulk-decodable layout (arrays of

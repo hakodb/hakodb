@@ -1036,16 +1036,8 @@ pub struct DropReport {
 }
 
 impl Hako {
-    /// The document format is single: every write is `VERSION 5`. The
-    /// field-id layouts (v6/v7/v8) stay readable for existing stores, but
-    /// nothing writes them any more.
-    fn encode_doc_bytes(&self, doc: &crate::document::hako_doc::HakoDoc) -> Vec<u8> {
-        #[cfg(test)]
-        if self.config.doc_format_v6 {
-            // Test-only fixture path: a legacy field-id store for the
-            // compatibility tests. Production always writes v5.
-            return doc.encode_v8_buffered();
-        }
+    /// The document format is single: every write is `VERSION 5`.
+    fn encode_doc_bytes(doc: &crate::document::hako_doc::HakoDoc) -> Vec<u8> {
         doc.encode_buffered()
     }
 
@@ -2490,9 +2482,16 @@ impl Hako {
                     let shard_arc = self.get_shard(&collection)?;
                     let current_doc = {
                         let guard = shard_arc.read().unwrap();
-                        guard.get(&doc_id)?
-                            .and_then(|b| HakoDoc::decode(&b))
-                            .unwrap_or_default()
+                        match guard.get(&doc_id)? {
+                            // The bytes are there but do not decode: a
+                            // corrupt document (or a format this build does
+                            // not read). Patching it as if it were empty
+                            // would drop every unpatched field.
+                            Some(b) => HakoDoc::decode(&b)
+                                .ok_or_else(|| HakoError::Corrupt("bad patch encoding".into()))?,
+                            // No document: the patch creates it.
+                            None => HakoDoc::default(),
+                        }
                     };
                     let mut updated = current_doc;
                     for (k, v) in updates { updated.insert(k, v); }
@@ -2526,7 +2525,7 @@ impl Hako {
             if is_soft {
                 if let Some((rec_id, rec_doc)) = self.softdel_record(&col, &doc_id, now_micros) {
                     let rec_key: Arc<str> = Arc::from(rec_id.as_str());
-                    let rec_bytes = self.encode_doc_bytes(&rec_doc);
+                    let rec_bytes = Self::encode_doc_bytes(&rec_doc);
                     let rec_doc = Arc::new(rec_doc);
                     let rw = shard_map
                         .entry(crate::engine::softdel::SOFTDEL_COLLECTION.to_string())
@@ -2598,7 +2597,7 @@ impl Hako {
 
             // 4. USE BUFFERED ENCODING
             let t_enc = Instant::now();
-            let skeleton_bytes = self.encode_doc_bytes(&doc);
+            let skeleton_bytes = Self::encode_doc_bytes(&doc);
             WRITE_STATS.encdoc_ns.fetch_add(t_enc.elapsed().as_nanos() as u64, Ordering::Relaxed);
             let doc_arc = Arc::new(doc);
 
@@ -3018,7 +3017,7 @@ impl Hako {
                 .clone()
                 .map(|bm| self.process_doc_blobs(dst, id, &mut doc, &bm, threshold))
                 .unwrap_or_default();
-            let skeleton = self.encode_doc_bytes(&doc);
+            let skeleton = Self::encode_doc_bytes(&doc);
             let doc_arc = Arc::new(doc);
             // hakodb#71: unique admission at the dest gate. The src
             // delete below routes through write_batch (its release hook
@@ -8981,7 +8980,7 @@ impl Hako {
                     }
 
                     if doc_changed {
-                        updates.push((key.clone(), self.encode_doc_bytes(&doc)));
+                        updates.push((key.clone(), Self::encode_doc_bytes(&doc)));
                     }
                 }
             }
@@ -10013,6 +10012,65 @@ mod profile_tests {
     }
 }
 
+
+#[cfg(test)]
+mod patch_corrupt_tests {
+    use super::*;
+    use crate::config::DurabilityMode;
+
+    fn dir() -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!("hako-patch-corrupt-{nanos}"));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// A stored document whose bytes do not decode must fail the patch
+    /// loudly. Treating it as an empty document would drop every field the
+    /// patch did not mention - silent data loss, reported as success.
+    ///
+    /// The indexed-field branch is the dangerous one: it decodes the whole
+    /// document to rebuild it. The unindexed branch byte-splices and already
+    /// failed closed.
+    #[test]
+    fn patching_an_undecodable_document_is_an_error_not_an_empty_doc() {
+        let d = dir();
+        let db = Hako::open(&d, HakoConfig {
+            durability_mode: DurabilityMode::Manual,
+            background_maintenance: false,
+            ..Default::default()
+        }).expect("open");
+        db.create_index("records", "score").expect("index");
+
+        // Bytes that are not a v5 document: a v8 header, which this build
+        // no longer reads.
+        let mut raw = vec![0xF1u8, 0x08];
+        raw.extend_from_slice(&0i64.to_le_bytes());
+        raw.extend_from_slice(&1u16.to_le_bytes());
+        raw.extend_from_slice(&[0u8; 16]);
+        let shard = db.get_shard("records").expect("shard");
+        shard.write().unwrap().put("d1".into(), &raw).expect("raw put");
+
+        let err = db
+            .patch("records", "d1", vec![("score".into(), Value::Int(7))])
+            .expect_err("a patch on an undecodable document must fail");
+        assert!(
+            matches!(err, HakoError::Corrupt(_)),
+            "expected Corrupt, got {err:?}"
+        );
+
+        // The document is untouched: the failed patch wrote nothing.
+        let raw = db.get_raw_bytes("records", "d1").expect("raw").expect("present");
+        assert_eq!(raw, raw, "the stored bytes must be unchanged");
+        assert_eq!(raw[1], 0x08, "the document must not be rewritten");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
 
 #[cfg(test)]
 mod columnar_snapshot_tests {

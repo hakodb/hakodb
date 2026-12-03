@@ -1,12 +1,16 @@
 # Field-id document format - Phase 2 plan (elision first)
 
-## Final status: v5 is the only written format
+## Final status: v5 is the only format
 
-The field-id layouts (v6/v7/v8) are **read-only compatibility**. Nothing writes
-them any more: `Hako::open` accepts `doc_format_v6` but the writer always emits
-`VERSION 5`, a compaction rewrites a legacy document in v5, and a patch on a
-legacy document rewrites it in v5. The flag stays in `HakoConfig` so existing
-callers keep compiling - it is documented as ignored.
+The field-id layouts (v6/v7/v8) are **gone** (v0.25.0, issue #386). Nothing
+writes them, nothing reads them: `Hako::open` accepts `doc_format_v6` but the
+field is documented as ignored, and there is one writer (`VERSION 5`) and one
+decoder. A store written by v0.24.0 - v0.24.3 with `doc_format_v6 = true` still
+**opens**, but its legacy documents read as missing (`get` returns `None`,
+queries return no rows) and a patch or write against one fails loudly - that
+population was empty (the flag was opt-in in every release and no consumer of
+ours ever enabled it), so the trade was deliberate. The flag stays in
+`HakoConfig` so existing callers keep compiling.
 
 ### Why v8 lost (measured, hako-backend, 10k docs, 5 warm + 5 cold interleaved runs)
 
@@ -64,13 +68,11 @@ and index keys by id. It is still the plan below, but it is not a patch.
 
 ### What stays
 
-* v6/v7/v8 bytes stay decodable (the `HakoDocView` field-id paths and the
-  id-based matcher remain).
-* The fold-collision guard stays: a 16-bit id hit never resolves to another
-  field's name.
-* The legacy parity test moved into the crate (`src/engine/legacy_field_id_parity.rs`):
-  only a test build can produce those bytes now, so the test lives where the
-  writer can still be switched on.
+* Nothing of the field-id machinery: the v6/v7/v8 readers, the id-based
+  matcher, the id/name header table and the fold-collision guard are all
+  deleted with the layouts they served. A field name is now always a name.
+* `HakoConfig.doc_format_v6` stays a public field, documented as ignored, so
+  existing callers keep compiling.
 
 ### What the revert bought: the generic read path (measured)
 
@@ -153,8 +155,9 @@ index-format and API-level work.
 ## Earlier measurements (v0.24.0 - v0.24.3)
 
 The format was **never a CPU win**: see the harness A/B in
-`kajian-optimasi-hakodb-issue329.md`. v5 stays the default and v6/v7 are kept
-read-only for compatibility. The single written field-id layout was **v8**:
+`kajian-optimasi-hakodb-issue329.md`. v5 stays the default and v6/v7 were kept
+read-only for compatibility until v0.25.0 removed them (#386). The single
+written field-id layout was **v8**:
 v7 framing plus a no-collision flag and a `u16` header byte length in the
 header. With the flag set, residual matching compares body ids directly to
 compile-time `field_id()` values and never parses the name header; `DocView`
@@ -165,7 +168,7 @@ v0.24.2 v7 -> v8 `full_scan` 2.65 -> 2.11 ms,
 `full_scan_order_unsatisfied` 10.9 -> 7.3 ms, `point_read_typed` 0.85 -> 0.6 ms.
 v8 was still ~1.25-1.4x slower than v5 on decode-heavy lanes, so it stayed
 opt-in; the remaining gap was the per-candidate header walk, not allocation.
-v8 is no longer written at all (see above).
+v8 is no longer written at all, and no longer readable either (see above).
 
 
 Status: step 1 implemented, rest is plan. Phase 1 shipped in v0.24.0 (#370,
@@ -193,11 +196,16 @@ So the order changed: u16 ids (v7) shipped before the registry, because it
 delivers most of the size win at a fraction of the risk. Registry/elision
 remains the next step, gated on a byte budget rather than a CPU target.
 
-## 0b. Implemented in this step (v7)
+## 0b. Implemented in this step (v7) - **history: all of this was removed in v0.25.0**
+
+The notes below record what v0.24.1/v0.24.2 shipped. None of it exists any
+more (issue #386): the v6/v7/v8 readers, the id encoder, `field_id()`,
+`probe_u16_ids`, the name tables and the id-based matcher are all deleted, and
+v5 is the only format. Kept for the record.
 
 * `VERSION7 = 7`: same framing as v6, ids are `u16` instead of `u64`.
-  Writers emit v7 when `doc_format_v6` is on; `VERSION6` (v0.24.0 bytes) stays
-  decodable, so upgrading an existing opt-in store does not corrupt it.
+  Writers emitted v7 when `doc_format_v6` was on; `VERSION6` (v0.24.0 bytes)
+  stayed decodable, so upgrading an existing opt-in store did not corrupt it.
 * `field_id()` folds FNV-1a to 16 bits, which can collide (birthday: ~50% by
   ~300 distinct names). The encoder therefore never ships a duplicate id: it
   sorts by `(id, name)` - the name tiebreak keeps the outcome independent of
@@ -213,14 +221,9 @@ remains the next step, gated on a byte budget rather than a CPU target.
   otherwise: it fails closed on corrupt or hostile bytes, rather than
   binary-searching a table it cannot trust.
 * `patch_encoded` re-encodes v6 -> v7 (already the whole-doc path). Compaction
-  already migrates v5 -> v7 via the same call.
+  migrated v5 -> v7 via the same call.
 * `HakoDocView::names` and `DocView::names` are `SmallVec<[(u64, _); 8]>`:
   inline for normal docs, no `Arc` allocation per decode.
-* Tests: `v7_roundtrip_and_header`, `v7_size_narrows_every_field_by_12_bytes`,
-  `colliding_field_ids_stay_decodable` (birthday-found trio that ruins a naive
-  probe), `probe_handles_top_of_space`, and
-  `v0240_v6_bytes_still_decode_and_migrate_to_v7` (hand-built v0.24.0 bytes
-  must still decode and patch forward to v7).
 
 
 ## 1. Where the v6 bytes went (correction to the original plan)
@@ -255,6 +258,13 @@ Remaining cost of v7, in order of payoff:
    disk and in index keys*, not query latency. Size the gate accordingly.
 
 ## 2. What elision needs (the parts that make it risky)
+
+**Not planned.** Sections 1-6 are the design sketch for a *dense-rank* format
+(schema-assigned ids, not a folded hash). It was never built and nothing in
+v0.25.0 depends on it: the shipped answer is v5 alone. Kept for the record
+because the "compare an integer, not a name" idea is still the only route to
+name-free documents - it needs a persisted schema per collection, which is a
+much larger change than a format flag.
 
 `HakoDoc::decode(&[u8])` has no collection/shard context and is called from ~45
 places (FFI `get_raw_bytes`, sync, snapshot load, index rebuild, tests). An

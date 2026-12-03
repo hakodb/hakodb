@@ -26,9 +26,8 @@ pub enum DurabilityMode {
 /// Engine configuration passed to [`crate::engine::Hako::open`].
 #[derive(Debug, Clone)]
 pub struct HakoConfig {
-    /// Deprecated: ignored. HakoDB writes ONE document format (`VERSION 5`).
-    /// The field-id layouts (v6/v7/v8) stay readable for existing stores, but
-    /// nothing writes them any more — a compaction rewrites them in v5.
+    /// Deprecated: ignored. HakoDB writes and reads ONE document format
+    /// (`VERSION 5`). The field-id layouts (v6/v7/v8) were removed in 0.25.0.
     pub doc_format_v6: bool,
     /// Enable the dense columnar sidecar for projected residual scans (#337).
     /// Default false: derived, rebuildable state only - no document format,

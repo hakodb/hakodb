@@ -1,7 +1,5 @@
-//! The document format is single: every write is `VERSION 5`.
-//!
-//! The field-id layouts (v6/v7/v8) stay readable for existing stores, but
-//! nothing writes them any more — `doc_format_v6` is ignored.
+//! The document format is single: every write is `VERSION 5` and the field-id
+//! layouts (v6/v7/v8) are gone — `doc_format_v6` is ignored.
 
 use hakodb::config::{DurabilityMode, HakoConfig};
 use hakodb::document::hako_doc::HakoDoc;

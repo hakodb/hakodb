@@ -1,98 +1,11 @@
 use crate::document::value::Value;
 use crate::util::varint::*;
 use std::sync::Arc;
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 
 const MAGIC: u8 = 0xF1;
-pub(crate) const VERSION_V5: u8 = 5;
-const VERSION: u8 = VERSION_V5;
-/// Field-id layout shipped in v0.24.0: u64 ids in header and body.
-/// Read-only - v0.24.x wrote it, so an upgrade must still decode it.
-const VERSION6: u8 = 6;
-/// Field-id layout shipped in v0.24.1/v0.24.2: u16 ids, framing otherwise
-/// v6's. 12 fewer bytes per field. Read-only - nothing writes it any more.
-const VERSION7: u8 = 7;
-/// Field-id layout shipped in v0.24.3: v7 framing plus a no-collision flag
-/// and a header byte length. With the flag set, a matcher can compare body
-/// ids to compile-time hashes without reading the name header at all.
-/// Read-only - nothing writes it any more.
-const VERSION8: u8 = 8;
-const V8_NO_COLLISION: u16 = 0x8000;
-
-/// Stable field id: pure FNV-1a of the field name. No global registry, no
-/// first-use counter and no lock — two peers always derive the same id.
-pub(crate) fn field_id(name: &[u8]) -> u16 {
-    let mut h = 0xcbf29ce484222325u64;
-    for b in name {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    // Fold to 16 bits: the id is stored twice per field (header + body), so
-    // 4 bytes instead of 16 is a 12-byte win on every doc in the format.
-    (h ^ (h >> 32)) as u16
-}
-
-/// Make `ids` strictly ascending for the u16 layout, in place. `ids` must be
-/// sorted by `(id, name)`; the name tiebreak is what makes the outcome
-/// independent of insertion order. Returns false when a shifted entry would
-/// have to run past the next unchanged hash - a collision run sitting at the
-/// top of the space - so the caller can fall back to the u64 layout instead of
-/// writing bytes with a duplicate id that decode must reject.
-///
-/// Test-only: the legacy field-id layout is no longer written.
-#[cfg(test)]
-fn probe_u16_ids(ids: &mut [(u16, &str)]) -> bool {
-    // `prev` is the raw id of the entry just before `i`, so the strictness test
-    // never depends on a value that checked_add() rejected at the top of the
-    // space (65535 < prev is the comparison, and it still trips).
-    let mut prev: Option<u16> = None;
-    for i in 0..ids.len() {
-        if let Some(p) = prev {
-            if ids[i].0 <= p {
-                // Move to the first free integer above the run. If that lands
-                // exactly on the next unchanged hash, that entry shifts on its
-                // own turn (the loop cascades) - so the only unrecoverable case
-                // is p already sitting at the last value of the space.
-                let limit = ids[i + 1..]
-                    .iter()
-                    .map(|(id, _)| *id)
-                    .find(|id| *id > p)
-                    .unwrap_or(u16::MAX);
-                if p >= limit {
-                    return false;
-                }
-                ids[i].0 = p + 1;
-            }
-        }
-        prev = Some(ids[i].0);
-    }
-    true
-}
-
-/// Width of a field-id slot in the document body/header.
-/// v6 (v0.24.0) wrote u64; v7 writes u16.
-#[inline]
-fn id_width(version: u8) -> usize {
-    if version == VERSION7 || version == VERSION8 { 2 } else { 8 }
-}
-
-/// Read one field id at `*pos`, advancing it by the version's id width, and
-/// widen it to u64 so both on-disk layouts share one in-memory type.
-///
-/// ponytail: load the u16 straight from the slice. The old shape copied the
-/// id into a zeroed 8-byte array through `copy_from_slice` with a RUNTIME
-/// length, which is a memcpy call per field — 17% of the scan profile.
-#[inline]
-fn read_id(bytes: &[u8], pos: &mut usize, version: u8) -> Option<u64> {
-    if id_width(version) == 2 {
-        let raw = bytes.get(*pos..*pos + 2)?;
-        *pos += 2;
-        return Some(u16::from_le_bytes(raw.try_into().ok()?) as u64);
-    }
-    let raw = bytes.get(*pos..*pos + 8)?;
-    *pos += 8;
-    Some(u64::from_le_bytes(raw.try_into().ok()?))
-}
+/// The one and only document format. v5 = inline field names.
+const VERSION: u8 = 5;
 
 thread_local! {
     static ENCODE_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(128 * 1024));
@@ -219,74 +132,6 @@ impl HakoDoc {
         }
     }
 
-    /// Encode in the legacy field-id layout (issue #369).
-    ///
-    /// Test-only: the writer emits ONE format (v5). The encoder survives so
-    /// the tests can build legacy stores and prove the reader still answers
-    /// them — the production path never calls it.
-    #[cfg(test)]
-    pub(crate) fn encode_v8_into(&self, out: &mut Vec<u8>) {
-        if self.encode_v8_ids(out) {
-            return;
-        }
-        self.encode_into(out);
-    }
-
-    /// The v8 pass: u16 ids, strictly ascending. Returns `false` and writes
-    /// nothing when the id space cannot express this document, so the caller
-    /// can fall back to v5.
-    #[cfg(test)]
-    fn encode_v8_ids(&self, out: &mut Vec<u8>) -> bool {
-        let mut ids: Vec<(u16, &str)> = self.fields.iter()
-            .map(|(k, _)| (field_id(k.as_bytes()), k.as_ref()))
-            .collect();
-        ids.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-        if !probe_u16_ids(&mut ids) {
-            return false;
-        }
-        let no_collision = ids.iter().all(|(id, name)| *id == field_id(name.as_bytes()));
-        ids.sort_by_key(|(id, _)| *id);
-
-        let name_bytes: usize = ids
-            .iter()
-            .map(|(_, name)| 2 + 1 + name.len())
-            .sum();
-
-        // ponytail: name -> id lookup by binary search over a name-sorted
-        // view. The old linear scan was O(fields^2) string compares per
-        // encode (121 compares for an 11-field document). The lookup cannot
-        // miss (the ids came from this document), but the fallback to v5
-        // must leave `out` untouched, so a miss truncates the buffer.
-        let mut by_name: Vec<(&str, u16)> = ids.iter().map(|(id, n)| (*n, *id)).collect();
-        by_name.sort_by(|a, b| a.0.cmp(b.0));
-        let start = out.len();
-
-        out.push(MAGIC);
-        out.push(VERSION8);
-        out.extend_from_slice(&self._time.to_le_bytes());
-        out.extend_from_slice(&(self.fields.len() as u16).to_le_bytes());
-        let count = ids.len() as u16 | if no_collision { V8_NO_COLLISION } else { 0 };
-        out.extend_from_slice(&count.to_le_bytes());
-        out.extend_from_slice(&(name_bytes as u16).to_le_bytes());
-        for (id, name) in &ids {
-            out.extend_from_slice(&id.to_le_bytes());
-            out.push(name.len() as u8);
-            out.extend_from_slice(name.as_bytes());
-        }
-        for (key, value) in &self.fields {
-            let id = match by_name.binary_search_by(|(n, _)| (*n).cmp(key.as_ref())) {
-                Ok(pos) => by_name[pos].1,
-                Err(_) => {
-                    out.truncate(start);
-                    return false;
-                }
-            };
-            out.extend_from_slice(&id.to_le_bytes());
-            Self::encode_value_to(value, out);
-        }
-        true
-    }
-
     /// Wire-compatible v5 encoding for mixed-version sync peers.
     pub(crate) fn encode_v5_buffered(&self) -> Vec<u8> {
         ENCODE_BUF.with(|buf| {
@@ -297,23 +142,6 @@ impl HakoDoc {
         })
     }
 
-    /// Legacy field-id bytes (v8). Test-only — see [`Self::encode_v8_into`].
-    #[cfg(test)]
-    pub(crate) fn encode_v8_buffered(&self) -> Vec<u8> {
-        ENCODE_BUF.with(|buf| {
-            let mut b = buf.borrow_mut();
-            b.clear();
-            self.encode_v8_into(&mut b);
-            b.to_vec()
-        })
-    }
-
-    /// Rewrite a legacy field-id document (v6/v7/v8) in the single current
-    /// format (v5). `None` when the bytes are not a decodable document.
-    pub(crate) fn normalize_to_v5(bytes: &[u8]) -> Option<Vec<u8>> {
-        let doc = Self::decode(bytes)?;
-        Some(doc.encode_buffered())
-    }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let view = HakoDocView::new(bytes)?;
@@ -345,16 +173,6 @@ impl HakoDoc {
             return None;
         }
         if bytes[1] != VERSION {
-            // A legacy field-id document (v6/v7/v8) is patched by rewriting it
-            // in the current format (v5): the body carries ids, so there is no
-            // byte-level splice to do.
-            if bytes[1] == VERSION6 || bytes[1] == VERSION7 || bytes[1] == VERSION8 {
-                let mut doc = Self::decode(bytes)?;
-                for (key, value) in updates {
-                    doc.insert(key.clone(), value.clone());
-                }
-                return Some(doc.encode_buffered());
-            }
             return None;
         }
         let count = u16::from_le_bytes(bytes[10..12].try_into().ok()?) as usize;
@@ -973,28 +791,11 @@ fn write_json_value(out: &mut Vec<u8>, v: &Value) {
     }
 }
 
-/// Borrowed id -> name header for field-id documents (v6/v7).
-type NameTable<'a> = smallvec::SmallVec<[(u64, &'a str); 16]>;
-
-/// Parsed only when a caller needs names; the hot id matcher reads raw bytes.
-type LazyNames<'a> = OnceCell<std::sync::Arc<NameTable<'a>>>;
-
-/// Iterator-side copy: one pointer for id layouts, `None` for v5.
-type SharedNames<'a> = Option<std::sync::Arc<NameTable<'a>>>;
-
 pub struct HakoDocView<'a> {
     bytes: &'a [u8],
     fields_count: u16,
     pub _time: i64,
-    version: u8,
-    field_id: bool,
     body_start: usize,
-    name_count: u16,
-    name_start: usize,
-    trusted: bool,
-    /// Parsed on demand: id-based matching reads ids/names straight from the
-    /// bytes, so a candidate never builds a table it will not use.
-    names: LazyNames<'a>,
 }
 
 impl<'a> HakoDocView<'a> {
@@ -1003,101 +804,21 @@ impl<'a> HakoDocView<'a> {
     #[inline]
     pub fn new(bytes: &'a [u8]) -> Option<Self> {
         if bytes.len() < 12 || bytes[0] != MAGIC { return None; }
-        let version = bytes[1];
-        // v5 = inline names, v6 = u64 field ids (v0.24.0, read-only),
-        // v7 = u16 field ids (current writer).
-        if version != VERSION && version != VERSION6 && version != VERSION7
-            && version != VERSION8
-        {
-            return None;
-        }
+        if bytes[1] != VERSION { return None; }
         let _time = i64::from_le_bytes(bytes[2..10].try_into().ok()?);
         let fields_count = u16::from_le_bytes(bytes[10..12].try_into().ok()?);
-        let (body_start, name_count, name_start, trusted) = if version == VERSION8 {
-            let raw = u16::from_le_bytes(bytes.get(12..14)?.try_into().ok()?);
-            let name_count = raw & !V8_NO_COLLISION;
-            let header_len = u16::from_le_bytes(bytes.get(14..16)?.try_into().ok()?) as usize;
-            let start = 16usize;
-            let end = start + header_len;
-            let _ = bytes.get(start..end)?;
-            (end, name_count, start, raw & V8_NO_COLLISION != 0)
-        } else if version == VERSION6 || version == VERSION7 {
-            let name_count = u16::from_le_bytes(bytes.get(12..14)?.try_into().ok()?);
-            let mut pos = 14usize;
-            let mut prev = None;
-            for _ in 0..name_count {
-                let id = read_id(bytes, &mut pos, version)?;
-                // Fail closed on a header that is not strictly ascending:
-                // binary search must never resolve a name from corrupt bytes.
-                if prev.is_some_and(|p| id <= p) {
-                    return None;
-                }
-                prev = Some(id);
-                let len = *bytes.get(pos)? as usize;
-                pos += 1;
-                let _ = bytes.get(pos..pos + len)?;
-                pos += len;
-            }
-            (pos, name_count, 14usize, false)
-        } else {
-            (12usize, 0u16, 12usize, false)
-        };
         Some(Self {
             bytes,
             fields_count,
             _time,
-            version,
-            field_id: version == VERSION6 || version == VERSION7 || version == VERSION8,
-            body_start,
-            name_count,
-            name_start,
-            trusted,
-            names: OnceCell::new(),
+            body_start: 12,
         })
     }
-    /// v5-only framing walk: no version branch and no name table per field.
-    /// Used by the hot matcher paths where the document version is known.
-    pub(crate) fn iter_v5(&self) -> HakoDocV5Iter<'a> {
-        HakoDocV5Iter { bytes: self.bytes, pos: 12, remaining: self.fields_count }
-    }
-
-    pub(crate) fn iter_raw_v5(&self) -> HakoDocV5RawIter<'a> {
-        HakoDocV5RawIter { bytes: self.bytes, pos: 12, remaining: self.fields_count }
-    }
-
-    fn names_table(&self) -> Option<&std::sync::Arc<NameTable<'a>>> {
-        if !self.field_id {
-            return None;
-        }
-        Some(self.names.get_or_init(|| {
-            let mut out = NameTable::new();
-            let mut pos = self.name_start;
-            for _ in 0..self.name_count {
-                let id = read_id(self.bytes, &mut pos, self.version)
-                    .expect("header validated by HakoDocView::new");
-                let len = self.bytes[pos] as usize;
-                pos += 1;
-                let name = std::str::from_utf8(&self.bytes[pos..pos + len])
-                    .expect("header validated by HakoDocView::new");
-                pos += len;
-                // Fail closed on a corrupt/shifted header before binary search.
-                if out.last().is_some_and(|(prev, _)| id <= *prev) {
-                    return std::sync::Arc::new(NameTable::new());
-                }
-                out.push((id, name));
-            }
-            std::sync::Arc::new(out)
-        }))
-    }
-
     pub fn iter(&self) -> HakoDocIter<'a> {
         HakoDocIter {
             bytes: self.bytes,
             pos: self.body_start,
             remaining: self.fields_count,
-            version: self.version,
-            field_id: self.field_id,
-            names: self.names_table().cloned(),
         }
     }
     /// Raw framing walk: yields key BYTES without UTF-8 validation, plus
@@ -1117,133 +838,11 @@ impl<'a> HakoDocView<'a> {
             bytes: self.bytes,
             pos: self.body_start,
             remaining: self.fields_count,
-            version: self.version,
-            field_id: self.field_id,
-            names: self.names_table().cloned(),
         }
     }
     /// Field count from the header, without walking the framing.
     pub(crate) fn field_count(&self) -> usize {
         self.fields_count as usize
-    }
-
-    /// True for the field-id layouts (v6/v7), where the body carries ids
-    /// instead of key bytes.
-    pub(crate) fn is_field_id(&self) -> bool {
-        self.version == VERSION6 || self.version == VERSION7 || self.version == VERSION8 || self.version == VERSION8
-    }
-
-    /// v8 with the no-collision flag: body ids equal `field_id(name)` exactly,
-    /// so the matcher needs no name-header lookup at all.
-    pub(crate) fn trusted_ids(&self) -> bool {
-        self.trusted
-    }
-
-    /// Mark which of `wanted` (compile-time field ids) this document stores
-    /// under the SAME name. One header pass: a 16-bit id collision must
-    /// never resolve to another field, so the stored name is compared too.
-    ///
-    /// Returns false for a layout whose ids are not the plain field hash
-    /// (a shifted id) or a header that does not parse — the caller then
-    /// falls back to the name-based path.
-    pub(crate) fn verify_wanted(&self, ids: &[u16], names: &[&str], out: &mut [bool]) -> bool {
-        for slot in out.iter_mut() {
-            *slot = false;
-        }
-        if !self.trusted {
-            return false;
-        }
-        let n = ids.len().min(names.len());
-        let mut pos = self.name_start;
-        for _ in 0..self.name_count {
-            let Some(id) = read_id(self.bytes, &mut pos, self.version) else { return false };
-            let Some(&len) = self.bytes.get(pos) else { return false };
-            pos += 1;
-            let Some(slice) = self.bytes.get(pos..pos + len as usize) else { return false };
-            pos += len as usize;
-            // The stored name is only needed for an id that a query asks
-            // for: validating every header name cost more than the walk.
-            for i in 0..n {
-                if u64::from(ids[i]) != id {
-                    continue;
-                }
-                let Some(stored) = std::str::from_utf8(slice).ok() else { return false };
-                if names[i] == stored {
-                    out[i] = true;
-                }
-            }
-        }
-        true
-    }
-
-    /// The name the document stores under `id`. The header is scanned until
-    /// the id is found (ids are unique), so a 16-bit fold collision with a
-    /// different field name is visible here.
-    pub(crate) fn name_for_id(&self, id: u64) -> Option<&'a str> {
-        let mut pos = self.name_start;
-        for _ in 0..self.name_count {
-            let hid = read_id(self.bytes, &mut pos, self.version)?;
-            let len = *self.bytes.get(pos)? as usize;
-            pos += 1;
-            let slice = self.bytes.get(pos..pos + len)?;
-            pos += len;
-            if hid == id {
-                // Only the matching name is validated.
-                return std::str::from_utf8(slice).ok();
-            }
-        }
-        None
-    }
-
-    /// True when two header entries share an id. The id alone then cannot
-    /// name a field, so id-based matching must not be used for this document:
-    /// callers fall back to the name-based matcher. Normal documents (unique
-    /// ids) pay one comparison per header entry.
-    pub(crate) fn has_duplicate_ids(&self) -> bool {
-        // HakoDocView::new already rejects a non-ascending id header, so a
-        // live view can never carry duplicates.
-        false
-    }
-
-    /// Resolve a field name to the id this document actually stored. The
-    /// header is authoritative: a collision probe at encode time may have
-    /// shifted an id, so hashing the name again would miss the shifted entry.
-    /// Small linear scan (header is a handful of entries, not a map).
-    pub(crate) fn id_of(&self, name: &str) -> Option<u64> {
-        if !self.field_id {
-            return None;
-        }
-        if self.trusted {
-            return Some(field_id(name.as_bytes()) as u64);
-        }
-        let want = name.as_bytes();
-        let mut pos = self.name_start;
-        for _ in 0..self.name_count {
-            let id = read_id(self.bytes, &mut pos, self.version)?;
-            let len = *self.bytes.get(pos)? as usize;
-            pos += 1;
-            let stored = self.bytes.get(pos..pos + len)?;
-            pos += len;
-            if stored == want {
-                return Some(id);
-            }
-        }
-        None
-    }
-
-    /// Walk the body by field id instead of by name: `(id, tag, value span)`.
-    /// Returns `None` for v5 documents, which have no ids to walk. Unlike
-    /// `iter()`/`iter_raw()`, no name is resolved per field.
-    pub(crate) fn iter_ids(&self) -> Option<HakoDocIdIter<'a>> {
-        if !self.is_field_id() {
-            return None;
-        }
-        Some(HakoDocIdIter {
-            bytes: self.bytes,
-            pos: self.body_start,
-            remaining: self.fields_count,
-            version: self.version,
-        })
     }
 
     /// Dotted-path fetch hook, borrowed cursor flavor (hakodb#71 F2).
@@ -1326,61 +925,10 @@ impl<'a> BorrowedValue<'a> {
     }
 }
 
-pub(crate) struct HakoDocV5Iter<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    remaining: u16,
-}
-
-impl<'a> Iterator for HakoDocV5Iter<'a> {
-    type Item = (&'a str, u8, &'a [u8]);
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 { return None; }
-        let k_len = *self.bytes.get(self.pos)? as usize;
-        self.pos += 1;
-        let key = std::str::from_utf8(self.bytes.get(self.pos..self.pos + k_len)?).ok()?;
-        self.pos += k_len;
-        let tag = *self.bytes.get(self.pos)?;
-        self.pos += 1;
-        let start = self.pos;
-        skip_value(tag, self.bytes, &mut self.pos)?;
-        self.remaining -= 1;
-        Some((key, tag, &self.bytes[start..self.pos]))
-    }
-}
-
-pub(crate) struct HakoDocV5RawIter<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    remaining: u16,
-}
-
-impl<'a> Iterator for HakoDocV5RawIter<'a> {
-    type Item = (&'a [u8], u8, &'a [u8]);
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 { return None; }
-        let k_len = *self.bytes.get(self.pos)? as usize;
-        self.pos += 1;
-        let key = self.bytes.get(self.pos..self.pos + k_len)?;
-        self.pos += k_len;
-        let tag = *self.bytes.get(self.pos)?;
-        self.pos += 1;
-        let start = self.pos;
-        skip_value(tag, self.bytes, &mut self.pos)?;
-        self.remaining -= 1;
-        Some((key, tag, &self.bytes[start..self.pos]))
-    }
-}
-
 pub struct HakoDocIter<'a> {
     bytes: &'a [u8],
     pos: usize,
     remaining: u16,
-    version: u8,
-    field_id: bool,
-    names: SharedNames<'a>,
 }
 
 /// Owned handle to a borrowed document (v0.8.10+): pins the storage bytes
@@ -1397,11 +945,7 @@ pub struct DocView {
     bytes: Arc<Vec<u8>>,
     time: i64,
     fields_count: u16,
-    version: u8,
     body_start: usize,
-    trusted: bool,
-    /// (id, byte offset, name length) into `bytes`; resolved on access.
-    names: smallvec::SmallVec<[(u64, u32, u8); 16]>,
 }
 
 impl DocView {
@@ -1411,27 +955,11 @@ impl DocView {
     /// (A full up-front validation pass cost a second framing walk per
     /// row, ~2x on scans, for corrupt data storage never holds.)
     pub fn new(bytes: Arc<Vec<u8>>) -> Option<Self> {
-        let (time, fields_count, version, body_start, trusted, names) = {
-            let view = HakoDocView::new(&bytes)?;
-            let mut names: smallvec::SmallVec<[(u64, u32, u8); 16]> =
-                smallvec::SmallVec::with_capacity(view.name_count as usize);
-            let mut pos = view.name_start;
-            for _ in 0..view.name_count {
-                let id = read_id(&bytes, &mut pos, view.version)?;
-                let len = *bytes.get(pos)?;
-                pos += 1;
-                names.push((id, pos as u32, len));
-                pos += len as usize;
-            }
-            (view._time, view.fields_count, view.version, view.body_start, view.trusted, names)
-        };
+        let view = HakoDocView::new(&bytes)?;
         Some(Self {
-            time,
-            fields_count,
-            version,
-            body_start,
-            trusted,
-            names,
+            time: view._time,
+            fields_count: view.fields_count,
+            body_start: view.body_start,
             bytes,
         })
     }
@@ -1458,47 +986,22 @@ impl DocView {
     /// Pull one field by name: linear framing walk, decode on hit only.
     /// Skipped fields cost a `skip_value` pointer bump each, never a decode.
     pub fn get(&self, field: &str) -> Option<Value> {
-        if self.trusted {
-            // No-collision header: the body id IS the hash of the field name.
-            let wanted = field_id(field.as_bytes()) as u64;
-            let bytes: &[u8] = &self.bytes;
-            let mut pos = self.body_start;
-            for _ in 0..self.fields_count {
-                let id = read_id(bytes, &mut pos, self.version)?;
-                let tag = *bytes.get(pos)?;
-                pos += 1;
-                let start = pos;
-                skip_value(tag, bytes, &mut pos)?;
-                if id == wanted {
-                    return decode_value(tag, &bytes[start..pos]);
-                }
-            }
-            return None;
-        }
-        if self.version == VERSION6 || self.version == VERSION7 || self.version == VERSION8 {
-            let (_, value) = self.iter().find(|(key, _)| *key == field)?;
-            return value.to_owned_value();
-        }
         let view = HakoDocView::new(&self.bytes)?;
-        if !view.is_field_id() {
-            let mut pos = 12usize;
-            for _ in 0..view.field_count() {
-                let k_len = *self.bytes.get(pos)? as usize;
-                pos += 1;
-                let key = std::str::from_utf8(self.bytes.get(pos..pos + k_len)?).ok()?;
-                pos += k_len;
-                let tag = *self.bytes.get(pos)?;
-                pos += 1;
-                let start = pos;
-                skip_value(tag, &self.bytes, &mut pos)?;
-                if key == field {
-                    return decode_value(tag, &self.bytes[start..pos]);
-                }
+        let mut pos = 12usize;
+        for _ in 0..view.field_count() {
+            let k_len = *self.bytes.get(pos)? as usize;
+            pos += 1;
+            let key = std::str::from_utf8(self.bytes.get(pos..pos + k_len)?).ok()?;
+            pos += k_len;
+            let tag = *self.bytes.get(pos)?;
+            pos += 1;
+            let start = pos;
+            skip_value(tag, &self.bytes, &mut pos)?;
+            if key == field {
+                return decode_value(tag, &self.bytes[start..pos]);
             }
-            return None;
         }
-        let (_, tag, data) = view.iter().find(|(key, _, _)| *key == field)?;
-        decode_value(tag, data)
+        None
     }
 
     /// Pull a nested value by dotted path (`profile.sub_03`): descends
@@ -1546,12 +1049,7 @@ impl DocView {
         // Top level uses the same walk as `get`, but keeps the raw value
         // span so descent avoids a decode-then-re-encode round trip.
         let view = HakoDocView::new(&self.bytes)?;
-        let found = if view.is_field_id() {
-            view.iter().find(|(key, _, _)| *key == first)
-        } else {
-            view.iter_v5().find(|(key, _, _)| *key == first)
-        };
-        let (_, mut tag, mut span) = found?;
+        let (_, mut tag, mut span) = view.iter().find(|(key, _, _)| *key == first)?;
         // One Map level per remaining segment; the terminal decodes once.
         // Key validation mirrors `get`: every key the traversal touches
         // must be valid UTF-8, corrupt keys reject.
@@ -1646,8 +1144,6 @@ impl DocView {
             bytes: &self.bytes,
             pos: self.body_start,
             remaining: self.fields_count,
-            version: self.version,
-            names: &self.names,
         }
     }
 
@@ -1661,32 +1157,16 @@ pub struct DocViewIter<'a> {
     bytes: &'a [u8],
     pos: usize,
     remaining: u16,
-    version: u8,
-    names: &'a smallvec::SmallVec<[(u64, u32, u8); 16]>,
 }
 
 impl<'a> Iterator for DocViewIter<'a> {
     type Item = (&'a str, BorrowedValue<'a>);
     fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 { return None; }
-        let bytes: &'a [u8] = self.bytes;
-        let names: &'a smallvec::SmallVec<[(u64, u32, u8); 16]> = self.names;
-        let key: &'a str = if self.version == VERSION6 || self.version == VERSION7 || self.version == VERSION8 {
-            let id = read_id(bytes, &mut self.pos, self.version)?;
-            let (_, offset, len) = *names
-                .binary_search_by_key(&id, |(n, _, _)| *n)
-                .ok()
-                .map(|pos| &names[pos])?;
-            std::str::from_utf8(
-                bytes.get(offset as usize..offset as usize + len as usize)?,
-            ).ok()?
-        } else {
-            let k_len = *self.bytes.get(self.pos)? as usize;
-            self.pos += 1;
-            let key = std::str::from_utf8(self.bytes.get(self.pos..self.pos + k_len)?).ok()?;
-            self.pos += k_len;
-            key
-        };
+        let k_len = *self.bytes.get(self.pos)? as usize;
+        self.pos += 1;
+        let key = std::str::from_utf8(self.bytes.get(self.pos..self.pos + k_len)?).ok()?;
+        self.pos += k_len;
         let tag = *self.bytes.get(self.pos)?;
         self.pos += 1;
         let start = self.pos;
@@ -1711,20 +1191,16 @@ impl<'a> HakoDocIter<'a> {
 }
 
 impl<'a> Iterator for HakoDocIter<'a> {
-    type Item = (&'a str, u8, &'a [u8]);    fn next(&mut self) -> Option<Self::Item> {
+    type Item = (&'a str, u8, &'a [u8]);
+    /// ponytail: inline into the matcher loop - as a separate call this cost
+    /// one call + one bounds-checked slice per field (23% of the scan profile).
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 { return None; }
-        let key = if self.field_id {
-            let id = read_id(self.bytes, &mut self.pos, self.version)?;
-            let names = self.names.as_ref()?;
-            names.binary_search_by_key(&id, |(n, _)| *n).ok()
-                .map(|pos| names[pos].1)?
-        } else {
-            let k_len = *self.bytes.get(self.pos)? as usize;
-            self.pos += 1;
-            let key = std::str::from_utf8(self.bytes.get(self.pos..self.pos + k_len)?).ok()?;
-            self.pos += k_len;
-            key
-        };
+        let k_len = *self.bytes.get(self.pos)? as usize;
+        self.pos += 1;
+        let key = std::str::from_utf8(self.bytes.get(self.pos..self.pos + k_len)?).ok()?;
+        self.pos += k_len;
         let tag = *self.bytes.get(self.pos)?;
         self.pos += 1;
 
@@ -1745,55 +1221,19 @@ pub struct HakoDocRawIter<'a> {
     bytes: &'a [u8],
     pos: usize,
     remaining: u16,
-    version: u8,
-    field_id: bool,
-    names: SharedNames<'a>,
-}
-
-/// Body walk by field id (v6/v7). Yields `(id, tag, value span)` without
-/// resolving the name: filter matching compares the integer id first and only
-/// resolves a name on a hit (collision guard).
-pub struct HakoDocIdIter<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    remaining: u16,
-    version: u8,
-}
-
-impl<'a> Iterator for HakoDocIdIter<'a> {
-    type Item = (u64, u8, &'a [u8]);
-    /// ponytail: inline into the matcher loop — as a separate call this cost
-    /// one call + one bounds-checked slice per field (23% of the scan profile).
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 {
-            return None;
-        }
-        let id = read_id(self.bytes, &mut self.pos, self.version)?;
-        let tag = *self.bytes.get(self.pos)?;
-        self.pos += 1;
-        let start = self.pos;
-        skip_value(tag, self.bytes, &mut self.pos)?;
-        self.remaining -= 1;
-        Some((id, tag, &self.bytes[start..self.pos]))
-    }
 }
 
 impl<'a> Iterator for HakoDocRawIter<'a> {
     type Item = (&'a [u8], u8, &'a [u8]);
+    /// ponytail: inline into the matcher loop - as a separate call this cost
+    /// one call + one bounds-checked slice per field (23% of the scan profile).
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 { return None; }
-        let key = if self.field_id {
-            let id = read_id(self.bytes, &mut self.pos, self.version)?;
-            let names = self.names.as_ref()?;
-            names.iter().find(|(n, _)| *n == id).map(|(_, k)| k.as_bytes())?
-        } else {
-            let k_len = *self.bytes.get(self.pos)? as usize;
-            self.pos += 1;
-            let key = self.bytes.get(self.pos..self.pos + k_len)?;
-            self.pos += k_len;
-            key
-        };
+        let k_len = *self.bytes.get(self.pos)? as usize;
+        self.pos += 1;
+        let key = self.bytes.get(self.pos..self.pos + k_len)?;
+        self.pos += k_len;
         let tag = *self.bytes.get(self.pos)?;
         self.pos += 1;
 
@@ -1916,7 +1356,7 @@ pub(crate) fn decode_value(tag: u8, bytes: &[u8]) -> Option<Value> {
 }
 
 #[cfg(test)]
-mod v6_tests {
+mod v5_tests {
     use super::*;
 
     fn sample() -> HakoDoc {
@@ -1930,11 +1370,11 @@ mod v6_tests {
     }
 
     #[test]
-    fn v7_roundtrip_and_header() {
+    fn roundtrip_and_header() {
         let d = sample();
-        let bytes = d.encode_v8_buffered();
+        let bytes = d.encode_buffered();
         assert_eq!(bytes[0], MAGIC);
-        assert_eq!(bytes[1], VERSION8);
+        assert_eq!(bytes[1], VERSION);
         assert_eq!(&bytes[2..10], &42i64.to_le_bytes());
         assert_eq!(HakoDoc::decode(&bytes), Some(d));
         assert_eq!(HakoDoc::decode_projected(&bytes, &["key".to_string()]).unwrap().get("key"),
@@ -1950,260 +1390,42 @@ mod v6_tests {
         assert_eq!(raw, keys);
     }
 
+    /// The writer emits ONE format: every config, every path, v5.
     #[test]
-    fn folded_id_collision_does_not_cross_match() {
-        use crate::config::{DurabilityMode, HakoConfig};
-        use crate::engine::Hako;
-        use crate::query::query::Query;
-
-        // Find two distinct names whose u16 fold collides.
-        let mut seen: std::collections::HashMap<u16, String> = Default::default();
-        let (a, b) = (0..5_000u32)
-            .find_map(|i| {
-                let name = format!("f{i}");
-                let id = field_id(name.as_bytes());
-                match seen.get(&id) {
-                    Some(other) => Some((other.clone(), name)),
-                    None => {
-                        seen.insert(id, name);
-                        None
-                    }
-                }
-            })
-            .expect("a fold collision exists among 5000 names");
-
-        let dir = std::env::temp_dir().join(format!("hako-fold-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let db = Hako::open(
-            &dir,
-            HakoConfig {
-                doc_format_v6: true,
-                durability_mode: DurabilityMode::Manual,
-                background_maintenance: false,
-                ..Default::default()
-            },
-        )
-        .expect("open");
-        let mut doc = HakoDoc::default();
-        doc.insert(a.clone(), Value::Int(1));
-        doc.insert(b.clone(), Value::Int(2));
-        db.put("records", "d1", &doc).expect("put");
-
-        // Each field must match only its own value: a=1 and b=2, never the
-        // other's, even though their folded ids are identical.
-        assert_eq!(db.query(Query::new("records").where_eq(&a, Value::Int(1))).unwrap().len(), 1);
-        assert_eq!(db.query(Query::new("records").where_eq(&b, Value::Int(2))).unwrap().len(), 1);
-        assert!(db.query(Query::new("records").where_eq(&a, Value::Int(2))).unwrap().is_empty());
-        assert!(db.query(Query::new("records").where_eq(&b, Value::Int(1))).unwrap().is_empty());
-
-        // The cross-document case: this document holds only `b`, so its id
-        // is the plain hash and the trusted path applies. A query for `a`
-        // must not match `b` under the colliding id.
-        let mut only_b = HakoDoc::default();
-        only_b.insert(b.clone(), Value::Int(2));
-        db.put("records", "d2", &only_b).expect("put");
-        let hits = db.query(Query::new("records").where_eq(&a, Value::Int(2))).unwrap();
-        assert!(
-            hits.iter().all(|(_, d)| d.get(&a) == Some(&Value::Int(2))),
-            "a filter matched b"
-        );
-        let hits = db.query(Query::new("records").where_eq(&b, Value::Int(2))).unwrap();
-        assert_eq!(hits.len(), 2);
-
-        drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
+    fn the_writer_emits_v5_and_only_v5() {
+        let d = sample();
+        assert_eq!(d.encode_buffered()[1], VERSION);
+        assert_eq!(d.encode()[1], VERSION);
+        // A legacy-looking version byte must not decode: there is one format.
+        let mut legacy = d.encode_buffered();
+        legacy[1] = 8;
+        assert!(HakoDoc::decode(&legacy).is_none());
+        assert!(HakoDocView::new(&legacy).is_none());
+        assert!(HakoDoc::patch_encoded(&legacy, &[]).is_none());
     }
 
     #[test]
-    fn legacy_v8_patch_normalizes_to_v5() {
+    fn v5_decode_and_truncation() {
         let d = sample();
-        let bytes = d.encode_v8_buffered();
-        // A legacy field-id document is patched by rewriting it in the
-        // single current format (v5) — the body carries ids, so there is no
-        // byte-level splice.
+        let bytes = d.encode_buffered();
+        assert_eq!(HakoDoc::decode(&bytes), Some(d.clone()));
+        for len in 0..bytes.len() {
+            assert!(HakoDoc::decode(&bytes[..len]).is_none(), "prefix {len} decoded");
+        }
+    }
+
+    #[test]
+    fn patch_roundtrip() {
+        let d = sample();
+        let bytes = d.encode_buffered();
         let patched = HakoDoc::patch_encoded(
             &bytes,
-            &[("active".to_string(), Value::Bool(false))],
+            &[("key".to_string(), Value::String("zz".into()))],
         )
         .unwrap();
-        assert_eq!(patched[1], VERSION, "a patch rewrites the legacy bytes as v5");
+        assert_eq!(patched[1], VERSION);
         let mut expected = d.clone();
-        expected.insert("active", Value::Bool(false));
+        expected.insert("key", Value::String("zz".into()));
         assert_eq!(HakoDoc::decode(&patched), Some(expected));
-        // A value that changes size still round-trips.
-        let patched = HakoDoc::patch_encoded(
-            &bytes,
-            &[("name".to_string(), Value::String("a much longer name".into()))],
-        )
-        .unwrap();
-        let mut expected = d.clone();
-        expected.insert("name", Value::String("a much longer name".into()));
-        assert_eq!(HakoDoc::decode(&patched), Some(expected));
-        // A field the document does not have is added by the rewrite.
-        let patched = HakoDoc::patch_encoded(
-            &bytes,
-            &[("brand_new".to_string(), Value::Int(5))],
-        )
-        .unwrap();
-        let mut expected = d.clone();
-        expected.insert("brand_new", Value::Int(5));
-        assert_eq!(HakoDoc::decode(&patched), Some(expected));
-    }
-
-    #[test]
-    fn dual_decoder_and_truncation() {
-        let d = sample();
-        let v604 = d.encode_buffered();
-        let v7 = d.encode_v8_buffered();
-        assert_eq!(HakoDoc::decode(&v604), Some(d.clone()));
-        assert_eq!(HakoDoc::decode(&v7), Some(d.clone()));
-        for len in 0..v7.len() {
-            assert!(HakoDoc::decode(&v7[..len]).is_none(), "prefix {len} decoded");
-        }
-        assert_eq!(HakoDoc::normalize_to_v5(&v7), Some(v604));
-    }
-
-    /// Bytes exactly as v0.24.0 wrote them: u64 ids in header and body.
-    /// Upgrading must keep those stores readable, and patch/compact migrate
-    /// them to the current u16 layout.
-    fn encode_v6_legacy(d: &HakoDoc) -> Vec<u8> {
-        let mut ids: Vec<(u64, &str)> = d
-            .fields
-            .iter()
-            .map(|(k, _)| (field_id(k.as_bytes()) as u64, k.as_ref()))
-            .collect();
-        ids.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-        for i in 1..ids.len() {
-            if ids[i].0 == ids[i - 1].0 {
-                ids[i].0 = ids[i - 1].0.wrapping_add(1);
-            }
-        }
-        ids.sort_by_key(|(id, _)| *id);
-        let mut out = Vec::new();
-        out.push(MAGIC);
-        out.push(VERSION6);
-        out.extend_from_slice(&d._time.to_le_bytes());
-        out.extend_from_slice(&(d.fields.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(ids.len() as u16).to_le_bytes());
-        for (id, name) in &ids {
-            out.extend_from_slice(&id.to_le_bytes());
-            out.push(name.len() as u8);
-            out.extend_from_slice(name.as_bytes());
-        }
-        for (key, value) in &d.fields {
-            let id = ids.iter().find(|(_, n)| *n == key.as_ref()).map(|(id, _)| *id).unwrap();
-            out.extend_from_slice(&id.to_le_bytes());
-            HakoDoc::encode_value_to(value, &mut out);
-        }
-        out
-    }
-
-    #[test]
-    fn v0240_v6_bytes_still_decode_and_normalize_to_v5() {
-        let d = sample();
-        let legacy = encode_v6_legacy(&d);
-        assert_eq!(legacy[1], VERSION6);
-        assert_eq!(HakoDoc::decode(&legacy), Some(d.clone()));
-        assert_eq!(
-            HakoDocView::new(&legacy).unwrap().get_path("key"),
-            Some(Value::String("abc".into()))
-        );
-        for len in 0..legacy.len() {
-            assert!(HakoDoc::decode(&legacy[..len]).is_none(), "v6 prefix {len} decoded");
-        }
-        let patched =
-            HakoDoc::patch_encoded(&legacy, &[("key".to_string(), Value::String("zz".into()))])
-                .unwrap();
-        assert_eq!(patched[1], VERSION, "a patch rewrites legacy bytes as v5");
-        let back = HakoDoc::decode(&patched).unwrap();
-        assert_eq!(back.get("key"), Some(&Value::String("zz".into())));
-        assert_eq!(back.get("score"), Some(&Value::Int(7)));
-    }
-
-    #[test]
-    fn v7_narrows_every_field_by_12_bytes() {
-        let d = sample();
-        let v5 = d.encode_buffered().len();
-        let v6 = encode_v6_legacy(&d).len();
-        let v7 = d.encode_v8_buffered().len();
-        let fields = d.fields.len();
-        // header adds name_count: u16; per field: v6 8B id + 1B len, v7 2B + 1B.
-        assert_eq!(v6, v5 + 2 + 16 * fields);
-        assert_eq!(v7, v5 + 4 + 4 * fields);
-    }
-
-    #[test]
-    fn colliding_field_ids_stay_decodable() {
-        // Birthday-find three distinct names whose u16 fold collides. Three is
-        // the smallest ruin count for the old `ids[i] = ids[i-1] + 1` probe: it
-        // compared against the already-shifted neighbour, so with a raw run
-        // [5,5,5] it produced [5,6,5] - duplicate and not ascending, which
-        // breaks the decode binary search.
-        let mut seen: std::collections::HashMap<u16, Vec<String>> = Default::default();
-        let mut trio = None;
-        for i in 0..20_000u32 {
-            let name = format!("f{i}");
-            let id = field_id(name.as_bytes());
-            let bucket = seen.entry(id).or_default();
-            bucket.push(name);
-            if bucket.len() == 3 {
-                trio = Some(bucket.clone());
-                break;
-            }
-        }
-        let names = trio.expect("three colliding names exist among 20000");
-
-        let mut d = HakoDoc::default();
-        for (i, name) in names.iter().enumerate() {
-            d.insert(name.clone(), Value::Int(i as i64 + 1));
-        }
-        let bytes = d.encode_v8_buffered();
-        let view = HakoDocView::new(&bytes).unwrap();
-        let ids: Vec<u16> = view
-            .names_table()
-            .unwrap()
-            .iter()
-            .map(|(id, _)| *id as u16)
-            .collect();
-        assert_eq!(ids.len(), 3, "every name keeps a header entry");
-        assert!(ids.windows(2).all(|w| w[0] < w[1]), "ids must stay strictly ascending");
-
-        let decoded = HakoDoc::decode(&bytes).expect("collision trio must decode");
-        for (i, name) in names.iter().enumerate() {
-            assert_eq!(decoded.get(name), Some(&Value::Int(i as i64 + 1)));
-        }
-    }
-
-    #[test]
-    fn probe_handles_top_of_space() {
-        // Collisions in the middle shift forward, clearing the run.
-        let mut ids = [(5u16, "a"), (5, "b"), (5, "c"), (9, "d")];
-        assert!(probe_u16_ids(&mut ids));
-        assert_eq!(ids.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![5, 6, 7, 9]);
-
-        // A pair at the very top has nothing to probe to - refuse, so the
-        // caller can write the u64 layout instead of a duplicate id.
-        let mut top = [(u16::MAX, "a"), (u16::MAX, "b")];
-        assert!(!probe_u16_ids(&mut top));
-        // The already-clean case still succeeds.
-        let mut clean = [(u16::MAX - 1, "a"), (u16::MAX, "b")];
-        assert!(probe_u16_ids(&mut clean));
-    }
-
-    #[test]
-    fn field_ids_are_pure_and_stable() {
-        let a = field_id(b"tenant");
-        let b = field_id(b"tenant");
-        assert_eq!(a, b);
-        assert_ne!(a, field_id(b"score"));
-    }
-
-    #[test]
-    fn v6_patch_roundtrip() {
-        let d = sample();
-        let bytes = d.encode_v8_buffered();
-        let patched = HakoDoc::patch_encoded(&bytes, &[("key".to_string(), Value::String("zz".into()))]).unwrap();
-        assert_eq!(patched[1], VERSION, "a patch rewrites legacy bytes as v5");
-        assert_eq!(HakoDoc::decode(&patched).unwrap().get("key"), Some(&Value::String("zz".into())));
     }
 }
