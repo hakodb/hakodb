@@ -2,7 +2,11 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
-### Unreleased
+### v0.25.1 - Covering-index read, sidecar correctness fixes (#388, #393)
+
+Two rounds, no public API change, no FFI/ABI change (the generated `hakodb.h`
+is byte-identical), no change to the document format (v5 only), no change to
+the query results.
 
 - **A projected scan can now be answered from a composite index's bytes.** When
   a composite index covers the fields a query projects, the executor decodes the
@@ -45,6 +49,12 @@ Full per-release history for HakoDB. The README keeps only the latest three.
   snapshot was missing from it while the restored generation counter made it
   look current. The sidecar is rebuilt from the live shard instead (one scan +
   decode on the first covering query after a reopen).
+- Evidence: the `cursor`/`offset` lanes are **0.77x-0.80x** of the previous
+  release (10 phases, both orders interleaved, warm and cold); the gap vs
+  SQLite with SQLite's own index set is **1.81x** (`cursor`) and **1.63x**
+  (`offset`) - all 7 daily query/indexing lanes at or under 2x. Checksum
+  parity 17/17, the C++ `hakobench` gate PASS, `cargo clippy --all-targets`
+  clean, the full test suite green.
 
 ### v0.25.0 - One document format (v5 only): the v6/v7/v8 field-id layouts are removed
 
