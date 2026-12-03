@@ -1405,7 +1405,7 @@ mod v5_tests {
     }
 
     #[test]
-    fn dual_decoder_and_truncation() {
+    fn v5_decode_and_truncation() {
         let d = sample();
         let bytes = d.encode_buffered();
         assert_eq!(HakoDoc::decode(&bytes), Some(d.clone()));

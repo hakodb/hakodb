@@ -194,11 +194,16 @@ So the order changed: u16 ids (v7) shipped before the registry, because it
 delivers most of the size win at a fraction of the risk. Registry/elision
 remains the next step, gated on a byte budget rather than a CPU target.
 
-## 0b. Implemented in this step (v7)
+## 0b. Implemented in this step (v7) - **history: all of this was removed in v0.25.0**
+
+The notes below record what v0.24.1/v0.24.2 shipped. None of it exists any
+more (issue #386): the v6/v7/v8 readers, the id encoder, `field_id()`,
+`probe_u16_ids`, the name tables and the id-based matcher are all deleted, and
+v5 is the only format. Kept for the record.
 
 * `VERSION7 = 7`: same framing as v6, ids are `u16` instead of `u64`.
-  Writers emit v7 when `doc_format_v6` is on; `VERSION6` (v0.24.0 bytes) stays
-  decodable, so upgrading an existing opt-in store does not corrupt it.
+  Writers emitted v7 when `doc_format_v6` was on; `VERSION6` (v0.24.0 bytes)
+  stayed decodable, so upgrading an existing opt-in store did not corrupt it.
 * `field_id()` folds FNV-1a to 16 bits, which can collide (birthday: ~50% by
   ~300 distinct names). The encoder therefore never ships a duplicate id: it
   sorts by `(id, name)` - the name tiebreak keeps the outcome independent of
@@ -214,14 +219,9 @@ remains the next step, gated on a byte budget rather than a CPU target.
   otherwise: it fails closed on corrupt or hostile bytes, rather than
   binary-searching a table it cannot trust.
 * `patch_encoded` re-encodes v6 -> v7 (already the whole-doc path). Compaction
-  already migrates v5 -> v7 via the same call.
+  migrated v5 -> v7 via the same call.
 * `HakoDocView::names` and `DocView::names` are `SmallVec<[(u64, _); 8]>`:
   inline for normal docs, no `Arc` allocation per decode.
-* Tests: `v7_roundtrip_and_header`, `v7_size_narrows_every_field_by_12_bytes`,
-  `colliding_field_ids_stay_decodable` (birthday-found trio that ruins a naive
-  probe), `probe_handles_top_of_space`, and
-  `v0240_v6_bytes_still_decode_and_migrate_to_v7` (hand-built v0.24.0 bytes
-  must still decode and patch forward to v7).
 
 
 ## 1. Where the v6 bytes went (correction to the original plan)

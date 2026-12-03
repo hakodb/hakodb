@@ -5,7 +5,12 @@ Full per-release history for HakoDB. The README keeps only the latest three.
 ### v0.25.0 - One document format (v5 only): the v6/v7/v8 field-id layouts are removed
 
 **Breaking.** A store written by v0.24.0 - v0.24.3 with `HakoConfig.doc_format_v6
-= true` (the only way to produce those bytes) no longer opens.
+= true` (the only way to produce those bytes) still **opens**, but its legacy
+documents are no longer readable: they read as missing (`get` returns `None`,
+queries return no rows, the secondary index skips them) and a patch or write
+against one fails loudly rather than rewriting it. **Do not write to such a
+store** - a compaction now copies the legacy bytes verbatim instead of
+rewriting them in v5, so the store stays unreadable.
 
 - **The field-id document layouts (v6/v7/v8) are gone.** v0.24.4 already stopped
   writing them; this release removes the **reader** as well, so there is one
@@ -27,10 +32,16 @@ Full per-release history for HakoDB. The README keeps only the latest three.
 - `HakoConfig.doc_format_v6` **stays a public field** and is documented as
   ignored, so existing callers keep compiling. No FFI/ABI change: the generated
   `hakodb.h` is unchanged (the FFI never exposed a document-format knob).
+- **Two Rust public items are gone** (legal in a minor bump, listed for
+  completeness): `hakodb::document::hako_doc::HakoDocIdIter` and the public
+  `hakodb::query::match_key::MatchKeys::ids` field.
+- A patch against a document whose bytes do not decode now returns
+  `HakoError::Corrupt` instead of silently treating it as an empty document
+  and dropping every unpatched field.
 - The legacy parity test (`src/engine/legacy_field_id_parity.rs`) is removed
-  with the layouts it covered; `tests/issue369_v6_codec.rs` now asserts the
-  single format directly - every write is v5, and a v6/v7/v8 header byte does
-  not decode.
+  with the layouts it covered. `tests/issue386_single_format.rs` now asserts
+  the single format directly - every write is v5, and a v6/v7/v8 header byte
+  does not decode.
 
 ### v0.24.4 - One written document format (v5), decide the row before decoding it
 

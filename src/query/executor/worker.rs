@@ -4,7 +4,7 @@ use super::task::QueryTask;
 use crate::query::filter::Operator;
 use std::cell::RefCell;
 
-/// Reusable per-thread match buffers: and flags, OR flags, id lookup.
+/// Reusable per-thread match buffers: and flags, OR flags.
 type MatchScratchSlot = MatchScratch;
 
 thread_local! {
