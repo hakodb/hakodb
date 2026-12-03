@@ -1191,7 +1191,11 @@ impl<'a> HakoDocIter<'a> {
 }
 
 impl<'a> Iterator for HakoDocIter<'a> {
-    type Item = (&'a str, u8, &'a [u8]);    fn next(&mut self) -> Option<Self::Item> {
+    type Item = (&'a str, u8, &'a [u8]);
+    /// ponytail: inline into the matcher loop - as a separate call this cost
+    /// one call + one bounds-checked slice per field (23% of the scan profile).
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 { return None; }
         let k_len = *self.bytes.get(self.pos)? as usize;
         self.pos += 1;
@@ -1221,6 +1225,9 @@ pub struct HakoDocRawIter<'a> {
 
 impl<'a> Iterator for HakoDocRawIter<'a> {
     type Item = (&'a [u8], u8, &'a [u8]);
+    /// ponytail: inline into the matcher loop - as a separate call this cost
+    /// one call + one bounds-checked slice per field (23% of the scan profile).
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 { return None; }
         let k_len = *self.bytes.get(self.pos)? as usize;
