@@ -12,6 +12,12 @@
 - Trim redundancy, not evidence: drop repeated reads, success logs, and dead ends; keep exact identifiers, error text, decisions, and their reasons.
 - Leave a trail: when context is summarized or dropped, record the command, file path, or `file:line` that restores it; re-read a file before editing it when the exact text is not in context.
 
+## Tracking
+- Start every session by reading the open issues (`gh issue list --state open`) and the tracking issue for the work in hand. Create the issue **before** the first code change, so the chronology of a codebase change is explicit and survives the chat.
+- One tracking issue per effort. Follow-up work gets its own issue, linked from the tracker.
+- Post a comment on the issue for every material finding, twist, extra measurement, or change of direction: the issue is the timeline, the chat is not.
+- When a conclusion changes, comment both the old and the new conclusion with the reason. Never silently overwrite a conclusion.
+
 ## Versioning
 - Patch bump by default. Minor bump only for breaking changes (or on explicit user request).
 - Ask the user before cutting a minor release tag — core and satellites alike.
