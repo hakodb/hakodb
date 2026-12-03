@@ -1,10 +1,160 @@
 # Field-id document format - Phase 2 plan (elision first)
 
-## Final status (measured)
+## Final status: v5 is the only written format
+
+The field-id layouts (v6/v7/v8) are **read-only compatibility**. Nothing writes
+them any more: `Hako::open` accepts `doc_format_v6` but the writer always emits
+`VERSION 5`, a compaction rewrites a legacy document in v5, and a patch on a
+legacy document rewrites it in v5. The flag stays in `HakoConfig` so existing
+callers keep compiling - it is documented as ignored.
+
+### Why v8 lost (measured, hako-backend, 10k docs, 5 warm + 5 cold interleaved runs)
+
+Medians of 5 runs per direction, both orders interleaved (build `0f49f8a`,
+the last v8-optimized build; CV <= 8% except the write lanes):
+
+| lane (ms) | v5 | v8 | v8/v5 |
+|---|---:|---:|---:|
+| indexed_query | 0.195 | 0.230 | 1.18x |
+| composite_query | 0.178 | 0.209 | 1.17x |
+| range_query | 0.168 | 0.199 | 1.18x |
+| point_read_typed | 0.470 | 0.522 | 1.11x |
+| full_scan | 1.562 | 1.716 | 1.10x |
+| cursor | 0.849 | 0.996 | 1.17x |
+| offset | 0.869 | 0.982 | 1.13x |
+| transaction | 2.357 | 2.724 | 1.16x |
+| write | 6.729 | 8.189 | 1.22x |
+| batch_write | 5.027 | 6.131 | 1.22x |
+| full_scan_order_unsatisfied | 5.053 | 5.647 | 1.12x |
+
+v8 is slower in **every** lane, including the two lanes that never decode a
+document (`write`, `batch_write`). That is the tell: the remaining gap is not
+CPU.
+
+1. **Bytes.** v8 carries a 2-byte id twice per field (header + body): +4 B per
+   field on top of v5. The harness document has 11 fields, so a ~76 B document
+   grows by ~44 B (~58%). Every candidate row reads more bytes, and every
+   write pushes more bytes. The write lanes (+22%) are exactly that tax.
+2. **The header walk.** v8's body is name-ordered while its ids are
+   id-ordered, so a field can only be resolved through the header
+   (`id -> name`). The projected path walks the header per candidate to prove
+   which names the ids stand for. v5 carries the name inline with the value:
+   one pass yields both.
+3. **An id is not a name.** `field_id` folds to 16 bits, so two field names can
+   share an id. The trusted path must confirm the stored name on a hit, which
+   is one more header scan per matching row.
+
+### Can decode still be optimized so v8 is kept?
+
+Yes - and it was, on this branch: the id-based projection (no per-document
+name table, no per-field name comparison), the byte-level v8 patch (a patch no
+longer decodes and re-encodes the whole document) and the out-of-line
+fold-collision check. They moved the v8 transaction lane 3.90 -> 2.72 ms
+(-30%) and the v8 full scan 1.61 -> 1.72 ms (noise). They cannot move the
+size tax, and the size tax is what the format was supposed to pay for. A
+layout that stores the same names *plus* 4 B/field of ids is worse on disk
+and slower to read, so the only format that can win is one whose ids are
+dense ranks assigned by a persisted schema (the elision step below) - not a
+second copy of a hash.
+
+The remaining option (a schema registry that elides the header names) is a
+larger, riskier change than the gap it closes: it needs a persisted schema
+per collection, a registry, unknown-schema handling, backup/restore changes
+and index keys by id. It is still the plan below, but it is not a patch.
+
+### What stays
+
+* v6/v7/v8 bytes stay decodable (the `HakoDocView` field-id paths and the
+  id-based matcher remain).
+* The fold-collision guard stays: a 16-bit id hit never resolves to another
+  field's name.
+* The legacy parity test moved into the crate (`src/engine/legacy_field_id_parity.rs`):
+  only a test build can produce those bytes now, so the test lives where the
+  writer can still be switched on.
+
+### What the revert bought: the generic read path (measured)
+
+The format question and the read-path question are separate. With v5 as the only
+written format, the remaining HakoDB-vs-SQLite gap was the read path, and the
+work on this branch is generic - no lane shape, no checksum, no durability
+change, no public API change:
+
+1. **The row is decided before its projection is decoded.** The projected decode
+   used to decode the projection for every candidate row and throw it away when
+   the residual filter missed. It is two passes now: **PASS 1** decides the
+   predicates (an `Eq`-only list over a byte-safe value is decided on the encoded
+   bytes - no value is decoded at all; the semantic path decodes only the fields
+   a predicate looks at), **PASS 2** decodes the projection for the winner only.
+   The full-document decoder got the same reject-early lane: its PASS 1 could
+   only *prove* hits, never reject misses, so a non-matching row still paid a
+   full 11-field decode.
+2. **A projection pays only for what it asks for.** The name walk compares
+   bytes (a field nobody wanted costs no UTF-8 validation), the engine's final
+   prune drops fields in place instead of rebuilding the vector (one allocation
+   + one free per row), the scan results are sized up front, and the aggregation
+   accumulator borrows its key instead of cloning a `String` per folded row.
+
+Measured on hako-backend, 10k docs, 10 interleaved phases (5 each order,
+medians, CV <= 12%):
+
+| lane (ms) | before | after | change |
+|---|---:|---:|---:|
+| indexed_query | 0.207 | 0.161 | -22% |
+| composite_query | 0.183 | 0.140 | -23% |
+| range_query | 0.171 | 0.124 | -27% |
+| cursor | 0.865 | 0.649 | -25% |
+| offset | 0.882 | 0.639 | -28% |
+| aggregation | 0.192 | 0.128 | -33% |
+| full_scan | 1.610 | 1.594 | -1% |
+| point_read_typed | 0.571 | 0.567 | noise (CV 11%) |
+| transaction | 2.393 | 2.394 | noise |
+| write / batch_write | 6.82 / 4.81 | 7.11 / 4.72 | parity (write path untouched) |
+
+Cold (`--cold-start`, reopen before each measurement): `indexed_query` 0.287 ->
+0.246 ms, `composite_query` 0.285 -> 0.233, `range_query` 0.280 -> 0.233,
+`cursor` 0.915 -> 0.710, `offset` 1.146 -> 0.899, `aggregation` 0.458 -> 0.413,
+`transaction` 2.513 -> 2.410, `full_scan` 1.890 -> 1.859; `point_read_typed`,
+`write`, `batch_write` and `full_scan_order_unsatisfied` at parity or within
+noise (CV 2-4%).
+
+Checksums: **17/17** parity against SQLite and against the previous build.
+
+The C++ hakobench (the official C ABI harness) is at parity too: the branch
+and `main` built as cdylibs, the generated `hakodb.h` byte-identical (no
+FFI/ABI change), 12 interleaved phases per profile across `Manual`, `Always`,
+`Enc_Comp` and `Gaming`. Every metric - writes, batch writes, sequential and
+parallel reads, indexed/composite queries, offset/cursor pages, aggregation,
+transactions, bulk update/delete - lands within the box's noise.
+
+### What is left, and why it is not a patch
+
+The remaining gap is structural, not a missed micro-optimization:
+
+* **The page lanes (cursor/offset) materialize a document per row.** SQLite
+  answers `SELECT key, score ... ORDER BY key` from the covering index
+  `idx_records_key_score` and never touches the table. HakoDB's default profile
+  has no `(key, score)` composite, so it reads the document and decodes the two
+  fields - the row costs ~3 owned allocations (the id `String`, the field
+  vector, the value). With the same index set, a covering read would decode the
+  projected values out of the composite key bytes: the planner already picks a
+  covering composite when one exists (`covering_projection()`), but a *range*
+  scan drops the key bytes before the executor sees them (`execute_single_scan`
+  returns `(id, pointer)`).
+* **The residual full scan walks an index per row.** SQLite scans the table
+  b-tree directly; HakoDB walks a secondary index, looks the id up in the
+  primary hash map and reads the document for every candidate. The secondary
+  index stores ids, not pointers - changing that is an index format change.
+* **The aggregation path is index-only** (the per-row accumulator key
+  allocation is gone); what is left there is the per-row tree walk.
+
+None of these is a v5-vs-v8 question, and none of them is a patch: they are
+index-format and API-level work.
+
+## Earlier measurements (v0.24.0 - v0.24.3)
 
 The format was **never a CPU win**: see the harness A/B in
 `kajian-optimasi-hakodb-issue329.md`. v5 stays the default and v6/v7 are kept
-read-only for compatibility. The single written field-id layout is now **v8**:
+read-only for compatibility. The single written field-id layout was **v8**:
 v7 framing plus a no-collision flag and a `u16` header byte length in the
 header. With the flag set, residual matching compares body ids directly to
 compile-time `field_id()` values and never parses the name header; `DocView`
@@ -13,8 +163,9 @@ stores name spans instead of interning a string per field.
 Measured on hako-backend, 10 interleaved runs each direction, 10k docs:
 v0.24.2 v7 -> v8 `full_scan` 2.65 -> 2.11 ms,
 `full_scan_order_unsatisfied` 10.9 -> 7.3 ms, `point_read_typed` 0.85 -> 0.6 ms.
-v8 is still ~1.25-1.4x slower than v5 on decode-heavy lanes, so it stays opt-in;
-the remaining gap is the per-candidate header walk, not allocation.
+v8 was still ~1.25-1.4x slower than v5 on decode-heavy lanes, so it stayed
+opt-in; the remaining gap was the per-candidate header walk, not allocation.
+v8 is no longer written at all (see above).
 
 
 Status: step 1 implemented, rest is plan. Phase 1 shipped in v0.24.0 (#370,

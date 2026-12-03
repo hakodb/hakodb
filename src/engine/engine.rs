@@ -1036,13 +1036,17 @@ pub struct DropReport {
 }
 
 impl Hako {
-    /// Phase 1 format gate (#369): storage writes v6 only when opted in.
+    /// The document format is single: every write is `VERSION 5`. The
+    /// field-id layouts (v6/v7/v8) stay readable for existing stores, but
+    /// nothing writes them any more.
     fn encode_doc_bytes(&self, doc: &crate::document::hako_doc::HakoDoc) -> Vec<u8> {
+        #[cfg(test)]
         if self.config.doc_format_v6 {
-            doc.encode_v8_buffered()
-        } else {
-            doc.encode_buffered()
+            // Test-only fixture path: a legacy field-id store for the
+            // compatibility tests. Production always writes v5.
+            return doc.encode_v8_buffered();
         }
+        doc.encode_buffered()
     }
 
     /// #217 P1: exclusive open — refuses (loudly) when the data dir is
@@ -4084,15 +4088,10 @@ impl Hako {
                 // The dedicated projected executor is a separate API used
                 // by FFI/hakocli when index-only reads matter.
                 if !projection.is_empty() {
-                    let mut kept = Vec::with_capacity(doc.fields.len());
-                    for (field, value) in doc.fields {
-                        if let Some(pruned) =
-                            crate::document::value::prune_field_value(&value, &projection, &field)
-                        {
-                            kept.push((field, pruned));
-                        }
-                    }
-                    doc.fields = kept;
+                    // ponytail: a plain projection only drops fields, so the
+                    // selected ones stay in place — no rebuild vector (one
+                    // alloc + one free per row).
+                    crate::document::value::prune_fields_owned(&mut doc.fields, &projection);
                 }
                 (id, doc)
             })

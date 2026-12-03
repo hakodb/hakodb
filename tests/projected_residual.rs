@@ -197,3 +197,77 @@ fn declined_projected_shape_keeps_its_rows() {
     assert_eq!(projected(&db, &q), reference(&db, &q));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The residual predicate decides the row; the projection is decoded for the
+/// winner only (and must still carry the nested path it asked for).
+#[test]
+fn residual_filter_decides_before_the_projection_is_decoded() {
+    let d = dir("split");
+    let db = open(&d);
+    let mut doc = HakoDoc::default();
+    doc.insert("key", Value::String("k1".into()));
+    doc.insert("name", Value::String("name-split".into()));
+    doc.insert("score", Value::Int(42));
+    doc.insert(
+        "profile",
+        Value::Map(vec![
+            (std::sync::Arc::from("city"), Value::String("c1".into())),
+            (std::sync::Arc::from("zip"), Value::Int(7)),
+        ]),
+    );
+    db.put("records", "r-split", &doc).expect("put");
+
+    // Hits: the projection carries the nested path, pruned to it.
+    let q = Query::new("records")
+        .where_filter("name", Operator::Eq, Value::String("name-split".into()));
+    let rows = db
+        .query_projected(q, &["score".to_string(), "profile.city".to_string()])
+        .expect("projected");
+    assert_eq!(rows.len(), 1);
+    let fields = &rows[0].1;
+    assert_eq!(
+        fields.iter().find(|(k, _)| k == "score").map(|(_, v)| v.clone()),
+        Some(Value::Int(42))
+    );
+    let profile = fields
+        .iter()
+        .find(|(k, _)| k == "profile")
+        .map(|(_, v)| v.clone())
+        .expect("profile field");
+    match profile {
+        Value::Map(m) => {
+            assert_eq!(m.len(), 1, "the nested prune must keep only the asked path");
+            assert_eq!(m[0].0.as_ref(), "city");
+            assert_eq!(m[0].1, Value::String("c1".into()));
+        }
+        other => panic!("expected a pruned map, got {other:?}"),
+    }
+
+    // Misses: the row is rejected even though it carries the projection.
+    let q = Query::new("records")
+        .where_filter("name", Operator::Eq, Value::String("name-miss".into()));
+    let rows = db
+        .query_projected(q, &["score".to_string()])
+        .expect("projected");
+    assert!(rows.is_empty(), "a non-matching row must not be projected");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Cross-type equality still hits in the projected path: the byte compare
+/// sees another tag and falls back to the semantic comparator.
+#[test]
+fn projected_cross_type_eq_still_hits() {
+    let d = dir("crosstype");
+    let db = open(&d);
+    let mut doc = HakoDoc::default();
+    doc.insert("key", Value::String("k1".into()));
+    doc.insert("pin", Value::Int(7062007));
+    db.put("records", "r-x", &doc).expect("put");
+
+    let q = Query::new("records").where_filter("pin", Operator::Eq, Value::String("7062007".into()));
+    let rows = db
+        .query_projected(q, &["key".to_string()])
+        .expect("projected");
+    assert_eq!(rows.len(), 1, "cross-type Eq must hit");
+    let _ = std::fs::remove_dir_all(&d);
+}

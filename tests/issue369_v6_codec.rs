@@ -1,4 +1,7 @@
-//! Phase 1 gate for #369: v6 field-id documents via the public engine API.
+//! The document format is single: every write is `VERSION 5`.
+//!
+//! The field-id layouts (v6/v7/v8) stay readable for existing stores, but
+//! nothing writes them any more — `doc_format_v6` is ignored.
 
 use hakodb::config::{DurabilityMode, HakoConfig};
 use hakodb::document::hako_doc::HakoDoc;
@@ -9,7 +12,6 @@ use std::time::Duration;
 
 fn cfg() -> HakoConfig {
     HakoConfig {
-        doc_format_v6: true,
         durability_mode: DurabilityMode::Manual,
         background_maintenance: false,
         ..Default::default()
@@ -30,7 +32,7 @@ fn dir(tag: &str) -> std::path::PathBuf {
 }
 
 #[test]
-fn v6_roundtrip_through_engine() {
+fn roundtrip_through_engine() {
     let d = dir("engine");
     let mut doc = HakoDoc::default();
     doc.insert("key", Value::String("k1".into()));
@@ -41,7 +43,7 @@ fn v6_roundtrip_through_engine() {
         db.put("docs", "d1", &doc).expect("put");
         let raw = db.get_raw_bytes("docs", "d1").expect("raw").expect("present");
         assert_eq!(raw[0], 0xF1);
-        assert_eq!(raw[1], 8, "storage should write the v8 u16 layout when enabled");
+        assert_eq!(raw[1], 5, "storage writes the single v5 layout");
         let got = db.get("docs", "d1").expect("get").expect("present");
         assert_eq!(got.fields, doc.fields);
         assert_eq!(db.get_view("docs", "d1").expect("view").unwrap().get("score"), Some(Value::Int(7)));
@@ -59,19 +61,20 @@ fn v6_roundtrip_through_engine() {
 }
 
 #[test]
-fn v5_default_remains_bitwise_v5() {
-    let d = dir("v5");
+fn the_legacy_field_id_flag_is_ignored() {
+    // `doc_format_v6` used to opt into the field-id layout. The writer emits
+    // one format now, so the flag must not change the stored bytes.
+    let d = dir("legacy-flag");
     let mut doc = HakoDoc::default();
     doc.insert("key", Value::String("k1".into()));
     {
         let db = Hako::open(&d, HakoConfig {
-            durability_mode: DurabilityMode::Manual,
-            background_maintenance: false,
-            ..Default::default()
+            doc_format_v6: true,
+            ..cfg()
         }).expect("open");
         db.put("docs", "d1", &doc).expect("put");
         let raw = db.get_raw_bytes("docs", "d1").expect("raw").expect("present");
-        assert_eq!(raw[1], 5, "default config must stay v5");
+        assert_eq!(raw[1], 5, "the legacy flag must not select a second format");
     }
     let _ = std::fs::remove_dir_all(&d);
 }

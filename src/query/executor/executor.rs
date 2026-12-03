@@ -1798,14 +1798,16 @@ impl ParallelQueryExecutor {
             let range =
                 crate::index::composite::range_builder::build_prefix_range(&idx.definition, &prefix_values);
             let wants_count = ops.iter().any(|op| matches!(op, AggregateOp::Count));
-            let count_key = "count".to_string();
-            let mut res: HashMap<String, f64> = HashMap::new();
+            // ponytail: the accumulator keys are borrowed — the old code
+            // cloned the key String for EVERY row (one alloc per row per op).
+            let count_key = "count";
+            let mut res: HashMap<&str, f64> = HashMap::new();
             for (key, _) in idx.tree.range((
                 std::ops::Bound::Included(range.start),
                 std::ops::Bound::Included(range.end),
             )) {
                 if wants_count {
-                    *res.entry(count_key.clone()).or_insert(0.0) += 1.0;
+                    *res.entry(count_key).or_insert(0.0) += 1.0;
                 }
                 for (target, entries) in targets.iter().zip(&planned) {
                     let Some(num) = decode_composite_numeric(
@@ -1820,19 +1822,19 @@ impl ParallelQueryExecutor {
                         match &entry.op {
                             AggregateOp::Count => {}
                             AggregateOp::Sum(_) => {
-                                *res.entry(entry.key.clone()).or_insert(0.0) += num;
+                                *res.entry(entry.key.as_str()).or_insert(0.0) += num;
                             }
                             AggregateOp::Avg(_) => {
-                                *res.entry(entry.key.clone()).or_insert(0.0) += num;
+                                *res.entry(entry.key.as_str()).or_insert(0.0) += num;
                                 let cnt = entry.aux.as_ref().expect("avg aux key");
-                                *res.entry(cnt.clone()).or_insert(0.0) += 1.0;
+                                *res.entry(cnt.as_str()).or_insert(0.0) += 1.0;
                             }
                             AggregateOp::Min(_) => {
-                                let slot = res.entry(entry.key.clone()).or_insert(num);
+                                let slot = res.entry(entry.key.as_str()).or_insert(num);
                                 *slot = slot.min(num);
                             }
                             AggregateOp::Max(_) => {
-                                let slot = res.entry(entry.key.clone()).or_insert(num);
+                                let slot = res.entry(entry.key.as_str()).or_insert(num);
                                 *slot = slot.max(num);
                             }
                         }
@@ -1842,18 +1844,18 @@ impl ParallelQueryExecutor {
             for entries in &planned {
                 for entry in entries {
                     if let AggregateOp::Avg(_) = &entry.op {
-                        if let Some(sum) = res.remove(&entry.key) {
+                        if let Some(sum) = res.remove(entry.key.as_str()) {
                             let cnt = entry.aux.as_ref().expect("avg aux key");
-                            let count = res.remove(cnt).unwrap_or(0.0);
+                            let count = res.remove(cnt.as_str()).unwrap_or(0.0);
                             if count > 0.0 {
                                 let out = entry.out.as_ref().expect("avg out key");
-                                res.insert(out.clone(), sum / count);
+                                res.insert(out.as_str(), sum / count);
                             }
                         }
                     }
                 }
             }
-            return Some(res);
+            return Some(res.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
         }
         None
     }
@@ -2031,7 +2033,23 @@ impl ParallelQueryExecutor {
         let mut final_results: HashMap<String, f64> = HashMap::new();
 
         let process_task = |task: QueryTask, thread_ops: Vec<AggregateOp>| -> HashMap<String, f64> {
-            let mut partial_results = HashMap::new();
+            // ponytail: the accumulator keys are built once per task and
+            // borrowed by the per-row update — the old code cloned (or
+            // formatted) a key String for EVERY row.
+            let op_keys: Vec<(String, String)> = thread_ops
+                .iter()
+                .map(|op| match op {
+                    AggregateOp::Count => ("count".to_string(), String::new()),
+                    AggregateOp::Sum(field) => (format!("sum_{}", field), String::new()),
+                    AggregateOp::Avg(field) => (
+                        format!("avg_tmp_{}", field),
+                        format!("avg_cnt_{}", field),
+                    ),
+                    AggregateOp::Min(field) => (format!("min_{}", field), String::new()),
+                    AggregateOp::Max(field) => (format!("max_{}", field), String::new()),
+                })
+                .collect();
+            let mut partial_results: HashMap<&str, f64> = HashMap::new();
             let storage_engine = task.storage.as_ref().unwrap().read().unwrap();
 
             for (id, pointer) in task.docs {
@@ -2040,25 +2058,23 @@ impl ParallelQueryExecutor {
                     // Check if the document matches the WHERE filters first
                     if matches_filters_view(&id, &bytes, &task.plan) {
                         if let Some(view) = HakoDocView::new(&bytes) {
-                            for op in &thread_ops {
+                            for (i, op) in thread_ops.iter().enumerate() {
                                 match op {
                                     AggregateOp::Count => {
-                                        *partial_results.entry("count".to_string()).or_insert(0.0) += 1.0;
+                                        *partial_results.entry("count").or_insert(0.0) += 1.0;
                                     }
                                     AggregateOp::Sum(field) | AggregateOp::Avg(field) => {
-                                        // IMPROVEMENT: Instead of failing if index is missing, 
+                                        // IMPROVEMENT: Instead of failing if index is missing,
                                         // we scan the document view for the field.
                                         if let Some((_, tag, data)) = view.iter().find(|(k, _, _)| k == field) {
                                             let borrowed = BorrowedValue { tag, data };
                                             if let Some(num) = borrowed.as_f64() {
-                                                let key = if matches!(op, AggregateOp::Sum(_)) {
-                                                    format!("sum_{}", field)
-                                                } else {
-                                                    format!("avg_tmp_{}", field)
-                                                };
+                                                let key = op_keys[i].0.as_str();
                                                 *partial_results.entry(key).or_insert(0.0) += num;
                                                 if matches!(op, AggregateOp::Avg(_)) {
-                                                    *partial_results.entry(format!("avg_cnt_{}", field)).or_insert(0.0) += 1.0;
+                                                    *partial_results
+                                                        .entry(op_keys[i].1.as_str())
+                                                        .or_insert(0.0) += 1.0;
                                                 }
                                             }
                                         }
@@ -2068,11 +2084,7 @@ impl ParallelQueryExecutor {
                                             let borrowed = BorrowedValue { tag, data };
                                             if let Some(num) = borrowed.as_f64() {
                                                 let is_min = matches!(op, AggregateOp::Min(_));
-                                                let key = if is_min {
-                                                    format!("min_{}", field)
-                                                } else {
-                                                    format!("max_{}", field)
-                                                };
+                                                let key = op_keys[i].0.as_str();
                                                 let entry = partial_results.entry(key).or_insert(num);
                                                 if is_min {
                                                     *entry = entry.min(num);
@@ -2089,6 +2101,9 @@ impl ParallelQueryExecutor {
                 }
             }
             partial_results
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect()
         };
 
         // --- 3. PARALLEL EXECUTION ---
@@ -2774,7 +2789,8 @@ impl ParallelQueryExecutor {
                 //     }
                 // }
                 // Ok(out)
-                let mut out = Vec::new();
+                // CRITICAL FIX: Direct `get()` on the BTreeMap prevents array allocation
+                let mut out = Vec::with_capacity(max_ids.min(256));
                 if let Some(sec_map) = indexes.secondary.get(collection) {
                     if let Some(index) = sec_map.get(field) {
                         
@@ -2803,7 +2819,7 @@ impl ParallelQueryExecutor {
                 values,
                 reverse,
             } => {
-                let mut out = Vec::new();
+                let mut out = Vec::with_capacity(max_ids.min(256));
                 if let Some(idx) = indexes.composite.get(*index_id) {
                     let range = crate::index::composite::range_builder::build_prefix_range(&idx.definition, values);
                     // ponytail: bounded walk — the old code materialized the
@@ -2828,7 +2844,7 @@ impl ParallelQueryExecutor {
             }
 
             ScanType::CompositeIndexRange { index_id, ranges, reverse } => {
-                let mut out = Vec::new();
+                let mut out = Vec::with_capacity(max_ids.min(256));
                 let mut skipped = 0usize;
                 if let Some(idx) = indexes.composite.get(*index_id) {
                     for (start_bound, end_bound) in ranges {
@@ -2899,7 +2915,7 @@ impl ParallelQueryExecutor {
             // }
 
             ScanType::SecondaryIndexRange { field, start, end, reverse } => {
-                let mut out = Vec::new();
+                let mut out = Vec::with_capacity(max_ids.min(256));
                 let mut skipped = 0usize;
                 if let Some(sec_map) = indexes.secondary.get(collection) {
                     if let Some(index) = sec_map.get(field) {
@@ -2938,7 +2954,7 @@ impl ParallelQueryExecutor {
             }
 
             ScanType::CursorIndex { index_id, start, end, reverse } => {
-                let mut out = Vec::new();
+                let mut out = Vec::with_capacity(max_ids.min(256));
                 if let Some(idx) = indexes.composite.get(*index_id) {
                     let iter = idx.tree.range((start.clone(), end.clone()));
                     
