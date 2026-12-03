@@ -4,6 +4,21 @@ Full per-release history for HakoDB. The README keeps only the latest three.
 
 ### Unreleased
 
+- **A projected scan can now be answered from a composite index's bytes.** When
+  a composite index covers the fields a query projects, the executor decodes the
+  projected values out of the composite key instead of walking a document per
+  row: the document is read only for its write timestamp and its liveness. The
+  scan choice does not depend on the projection - a projected and a
+  non-projected query return the same rows - and anything the index cannot
+  answer losslessly (a Map, an Array, a Reference, a BlobLink) falls back to
+  the document, row by row.
+- **A cursor-shaped query can ride a covering composite.** A range predicate on
+  the composite's leading field (`WHERE key > ? ORDER BY key`) now uses the
+  composite walk instead of the secondary index, so the projection can be
+  answered from the index bytes. A composite holds only the documents that
+  carry *every* indexed field, so the planner takes this path only when the
+  composite covers the whole collection (one index entry per live document) -
+  otherwise the secondary index answers, and no row is lost.
 - **The dense columnar sidecar can answer with the wrong rows.** The opt-in
   sidecar (`HakoConfig::columnar_sidecar`, default `false`) kept **one** sidecar
   per write generation, but the dense arrays are in the **scan field's** sort

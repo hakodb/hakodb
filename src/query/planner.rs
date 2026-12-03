@@ -8,6 +8,7 @@ use crate::index::composite::range_builder::{
     build_prefix_key, build_prefix_open_end, build_value_key, key_with_upper_sentinel,
 };
 use crate::index::manager::IndexManager;
+use smallvec::SmallVec;
 use std::ops::Bound; // Required for range definitions
 
 pub struct QueryPlanner;
@@ -326,29 +327,68 @@ impl QueryPlanner {
                         } else { matches_all = false; break; }
                     }
 
+                    // The cursor shape (hakodb#388): a range predicate on the
+                    // composite's LEADING field (`WHERE key > ? ORDER BY key`).
+                    // The composite walk answers it from the tree — the same
+                    // encoded-key domain the secondary index range uses — so
+                    // the row set is unchanged, and a projection the composite
+                    // covers can then be answered from the index bytes.
+                    //
+                    // ponytail: a composite holds only the documents that
+                    // carry EVERY indexed field, so its row set is the
+                    // collection's, not the secondary index's. The count
+                    // guard keeps the two equal: the tree holds one entry
+                    // per document exactly when no document misses a field.
+                    let leading_range = if matches_all
+                        && !query.filters.is_empty()
+                        && query.or_groups.is_empty()
+                        && query.elem_match.is_empty()
+                        && query.start_at.is_none()
+                        && query.start_after.is_none()
+                        && query.end_at.is_none()
+                        && query.end_before.is_none()
+                        && idx.definition.fields[0].direction == SortDirection::Asc
+                        && idx.tree.len() == collection_rows
+                    {
+                        Self::composite_leading_range(&idx.definition, query)
+                    } else {
+                        None
+                    };
+
                     // With filters, an unbounded order-index walk would verify
                     // every row. Let P4 build a bounded composite range first;
                     // this block keeps the pure/cursor pagination case.
-                    if matches_all && query.filters.is_empty() {
-                        let start = match (&query.start_at, &query.start_after) {
-                            (Some(v), _) => Bound::Included(build_cursor_range(&idx.definition, v, false)),
-                            (_, Some(v)) => Bound::Excluded(build_cursor_range(&idx.definition, v, false)),
-                            _ => Bound::Unbounded,
-                        };
-                        let end = match (&query.end_at, &query.end_before) {
-                            (Some(v), _) => Bound::Included(build_cursor_range(&idx.definition, v, false)),
-                            (_, Some(v)) => Bound::Excluded(build_cursor_range(&idx.definition, v, false)),
-                            _ => Bound::Unbounded,
+                    if matches_all && (query.filters.is_empty() || leading_range.is_some()) {
+                        let (ranges, filters_empty) = match leading_range {
+                            Some(r) => {
+                                // The range bounds pin the predicate exactly.
+                                (r, true)
+                            }
+                            None => {
+                                let start = match (&query.start_at, &query.start_after) {
+                                    (Some(v), _) => Bound::Included(build_cursor_range(&idx.definition, v, false)),
+                                    (_, Some(v)) => Bound::Excluded(build_cursor_range(&idx.definition, v, false)),
+                                    _ => Bound::Unbounded,
+                                };
+                                let end = match (&query.end_at, &query.end_before) {
+                                    (Some(v), _) => Bound::Included(build_cursor_range(&idx.definition, v, false)),
+                                    (_, Some(v)) => Bound::Excluded(build_cursor_range(&idx.definition, v, false)),
+                                    _ => Bound::Unbounded,
+                                };
+                                (
+                                    vec![(start, end)],
+                                    query.filters.is_empty() && query.or_groups.is_empty(),
+                                )
+                            }
                         };
 
-                        let filters_empty = query.filters.is_empty() && query.or_groups.is_empty();
                         let safe_limit = if filters_empty {
                             query.limit.map(|l| l + query.offset.unwrap_or(0))
                         } else { None };
 
                         return Self::make_plan(
                             query, 
-                            ScanType::CompositeIndexRange { index_id: idx.definition.id, ranges: vec![(start, end)], reverse: reverse_scan }, 
+                            ScanType::CompositeIndexRange { index_id: idx.definition.id, ranges, reverse: reverse_scan }, 
                             safe_limit, 
                             true, // order_satisfied
                             filters_empty
@@ -878,6 +918,39 @@ impl QueryPlanner {
             }
         }
         None
+    }
+
+    /// The composite bounds for range predicates on the composite's LEADING
+    /// field (`WHERE key > ? ORDER BY key`). The encoded-key domain is the
+    /// one the secondary index range uses, so the walk selects the same
+    /// values — the row set does not change.
+    fn composite_leading_range(
+        def: &CompositeIndexDefinition,
+        query: &Query,
+    ) -> Option<Vec<(Bound<SmallVec<[u8; 32]>>, Bound<SmallVec<[u8; 32]>>)>> {
+        let mut lower: Option<Bound<SmallVec<[u8; 32]>>> = None;
+        let mut upper: Option<Bound<SmallVec<[u8; 32]>>> = None;
+        for f in &query.filters {
+            if f.field != def.fields[0].field {
+                return None;
+            }
+            if !matches!(f.op, Operator::Gt | Operator::Gte | Operator::Lt | Operator::Lte) {
+                return None;
+            }
+            let key = build_value_key(def, &[], &f.value)?;
+            let key_end = key_with_upper_sentinel(&key);
+            match f.op {
+                Operator::Gt => lower = Some(Bound::Excluded(key_end)),
+                Operator::Gte => lower = Some(Bound::Included(key)),
+                Operator::Lt => upper = Some(Bound::Excluded(key)),
+                Operator::Lte => upper = Some(Bound::Included(key_end)),
+                _ => return None,
+            }
+        }
+        Some(vec![(
+            lower.unwrap_or(Bound::Unbounded),
+            upper.unwrap_or(Bound::Unbounded),
+        )])
     }
 
     /// True when a composite range scan pins every predicate of the original

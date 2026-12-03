@@ -170,3 +170,96 @@ fn covering_read_skips_a_deleted_document() {
     assert_eq!(after.len(), 50);
     assert!(!after.iter().any(|(id, _)| id == &before[10].0));
 }
+
+/// The cursor shape — a range predicate on the composite's leading field —
+/// rides the composite when the composite covers the collection, and the
+/// covering read answers the projection from the index bytes.
+#[test]
+fn cursor_shape_rides_the_covering_composite() {
+    let _guard = serial();
+    let db = open(&dir("cursor"), 2000);
+    let mut q = Query::new(COLL)
+        .where_filter(
+            "key",
+            hakodb::query::filter::Operator::Gt,
+            Value::String("k00500".into()),
+        )
+        .order_by("key", true)
+        .limit(50);
+    let plan = db.explain(q.clone()).expect("explain");
+    assert!(
+        matches!(plan.scan, hakodb::query::plan::ScanType::CompositeIndexRange { .. }),
+        "the cursor shape must ride the composite: {:?}",
+        plan.scan
+    );
+    let before = covering_read_runs();
+    let covered = db
+        .query(q.clone().select_fields(vec!["key".into(), "score".into()]))
+        .expect("query");
+    assert_eq!(covering_read_runs(), before + 1);
+    // The pointer path (a field the composite does not carry) must return
+    // the same rows in the same order.
+    let pointer = db
+        .query(
+            q.clone()
+                .select_fields(vec!["key".into(), "score".into(), "tenant".into()]),
+        )
+        .expect("query");
+    assert_eq!(covered.len(), pointer.len());
+    for ((id_a, doc_a), (id_b, doc_b)) in covered.iter().zip(pointer.iter()) {
+        assert_eq!(id_a, id_b);
+        assert_eq!(doc_a.get("key"), doc_b.get("key"));
+        assert_eq!(doc_a.get("score"), doc_b.get("score"));
+        assert_eq!(doc_a._time, doc_b._time);
+    }
+    assert_eq!(covered.len(), 50);
+    assert!(covered.first().unwrap().0.as_str() > "k00500");
+}
+
+/// The row set must not depend on the projection, and a document that
+/// misses one of the composite's fields keeps the composite from claiming
+/// the collection: the secondary index answers instead, so no row is lost.
+#[test]
+fn cursor_shape_keeps_the_rows_of_a_partial_document() {
+    let _guard = serial();
+    let db = open(&dir("partial"), 2000);
+    // One document without `score` — the composite cannot carry it.
+    let mut partial = HakoDoc::default();
+    partial.insert("key", Value::String("k99999".into()));
+    partial.insert("tenant", Value::String("t99".into()));
+    db.put(COLL, "k99999", &partial).expect("put");
+    assert!(db.await_quiescent(Duration::from_secs(30)));
+
+    let mut q = Query::new(COLL)
+        .where_filter(
+            "key",
+            hakodb::query::filter::Operator::Gt,
+            Value::String("k00500".into()),
+        )
+        .order_by("key", true)
+        .limit(2000);
+    let plan = db.explain(q.clone()).expect("explain");
+    assert!(
+        matches!(
+            plan.scan,
+            hakodb::query::plan::ScanType::SecondaryIndexRange { .. }
+        ),
+        "an incomplete composite must not take the cursor shape: {:?}",
+        plan.scan
+    );
+    let projected = db
+        .query(q.clone().select_fields(vec!["key".into(), "score".into()]))
+        .expect("query");
+    let plain = db.query(q).expect("query");
+    assert_eq!(projected.len(), plain.len());
+    for ((id_a, doc_a), (id_b, doc_b)) in projected.iter().zip(plain.iter()) {
+        assert_eq!(id_a, id_b);
+        assert_eq!(doc_a.get("key"), doc_b.get("key"));
+    }
+    // The document without `score` is still in the result — the index did
+    // not swallow it.
+    assert!(
+        plain.iter().any(|(id, _)| id == "k99999"),
+        "the partial document must not be dropped"
+    );
+}
