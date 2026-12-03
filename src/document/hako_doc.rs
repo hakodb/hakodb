@@ -9,13 +9,13 @@ const VERSION: u8 = VERSION_V5;
 /// Field-id layout shipped in v0.24.0: u64 ids in header and body.
 /// Read-only - v0.24.x wrote it, so an upgrade must still decode it.
 const VERSION6: u8 = 6;
-/// Current field-id layout: u16 ids, framing otherwise v6's.
-/// 12 fewer bytes per field. Written when `doc_format_v6` is on;
-/// v6 documents migrate here on compact/patch.
+/// Field-id layout shipped in v0.24.1/v0.24.2: u16 ids, framing otherwise
+/// v6's. 12 fewer bytes per field. Read-only - nothing writes it any more.
 const VERSION7: u8 = 7;
-/// Prototype: v7 framing plus a no-collision flag and a header byte length.
-/// With the flag set, a matcher can compare body ids to compile-time hashes
-/// without reading the name header at all.
+/// Field-id layout shipped in v0.24.3: v7 framing plus a no-collision flag
+/// and a header byte length. With the flag set, a matcher can compare body
+/// ids to compile-time hashes without reading the name header at all.
+/// Read-only - nothing writes it any more.
 const VERSION8: u8 = 8;
 const V8_NO_COLLISION: u16 = 0x8000;
 
@@ -1104,8 +1104,14 @@ impl<'a> HakoDocView<'a> {
     /// tag and value slice. For filter matching only — byte-compare keys,
     /// never materialize. Skipped (non-matching) fields cost pointer bumps
     /// alone; validation happens exactly once, on the owned-decode path
-    /// that accepted rows take anyway (so corrupt keys still reject: the
-    /// body scan below fails them, same outcome as validating here).
+    /// that accepted rows take anyway.
+    ///
+    /// ponytail: a name that is not valid UTF-8 is a corrupt document, and
+    /// the walk does not detect it — the caller validates the name it
+    /// actually decodes. The owned decode of the WHOLE document (the
+    /// full-doc path) still stops at the first corrupt name, so that path
+    /// keeps rejecting the row; the projected path decodes only the wanted
+    /// fields and skips a corrupt-named one.
     pub fn iter_raw(&self) -> HakoDocRawIter<'a> {
         HakoDocRawIter {
             bytes: self.bytes,

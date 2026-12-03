@@ -407,6 +407,9 @@ pub(crate) fn prune_fields_owned(
     projection: &[String],
 ) {
     if projection.is_empty() {
+        // Same contract as `prune_field_value`: an empty projection selects
+        // nothing, so every field goes.
+        fields.clear();
         return;
     }
     if plain_projection(projection) {
