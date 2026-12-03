@@ -377,16 +377,24 @@ impl ParallelQueryExecutor {
             if let Some(mut rows) =
                 self.execute_covering_scan(&storage_arc, indexes, &plan, skip_in_scan, max_ids)
             {
-                if offset_to_apply_later > 0 {
-                    rows.drain(..offset_to_apply_later);
+                // An empty exact-key result may hide cross-type matches (a
+                // stored Int against a String filter) — the pointer path
+                // redoes the scan as a verified sweep. Fall through to it: a
+                // projected query must not return fewer rows than the same
+                // query without the projection.
+                let may_hide_xtype = rows.is_empty() && Self::index_may_hide_xtype(&plan);
+                if !may_hide_xtype {
+                    if offset_to_apply_later > 0 {
+                        rows.drain(..offset_to_apply_later);
+                    }
+                    if let Some(limit) = plan.limit {
+                        rows.truncate(limit);
+                    }
+                    return Ok(rows
+                        .into_iter()
+                        .map(|(id, doc)| (id, RowRef::Owned(doc)))
+                        .collect());
                 }
-                if let Some(limit) = plan.limit {
-                    rows.truncate(limit);
-                }
-                return Ok(rows
-                    .into_iter()
-                    .map(|(id, doc)| (id, RowRef::Owned(doc)))
-                    .collect());
             }
         }
 
@@ -3255,6 +3263,11 @@ impl ParallelQueryExecutor {
             || !plan.or_groups.is_empty()
             || !plan.elem_match.is_empty()
             || !plan.order_by_satisfied
+            // The scan limit is the row budget. Without one the walk would
+            // decode every row of the range and throw all but `limit` away —
+            // the pointer path stops at the limit. Only a plan with a known
+            // budget can be answered from the index.
+            || plan.scan_limit.is_none()
         {
             return None;
         }
@@ -3401,12 +3414,17 @@ impl ParallelQueryExecutor {
         let Ok(Some(bytes)) = storage.read_pointer_shared(ptr) else { return; };
         let Some(view) = HakoDocView::new(&bytes) else { return; };
         values.clear();
-        if !crate::index::composite::key_encoder::decode_composite_values(
+        let decoded = crate::index::composite::key_encoder::decode_composite_values(
             cover.def,
             key,
             &cover.wanted,
             values,
-        ) {
+        );
+        // The index encodes ServerTimestamp as Null (the same fallback the
+        // secondary index uses), so a Null in the key cannot tell the two
+        // apart — that row comes from the document.
+        let ambiguous_null = decoded && values.iter().any(|v| matches!(v, Value::Null));
+        if !decoded || ambiguous_null {
             // The key does not carry the value losslessly — fall back to the
             // document for this row.
             if let Some(doc) = crate::query::executor::worker::unified_match_projected_doc(

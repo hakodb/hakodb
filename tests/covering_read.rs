@@ -8,6 +8,8 @@ use hakodb::document::hako_doc::HakoDoc;
 use hakodb::document::value::Value;
 use hakodb::engine::{BatchMutation, Hako, IndexSchema};
 use hakodb::query::executor::executor::covering_read_runs;
+use hakodb::query::filter::Operator;
+use hakodb::query::plan::ScanType;
 use hakodb::query::query::Query;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -397,4 +399,307 @@ fn cursor_shape_with_a_non_scalar_filter_keeps_the_secondary_index() {
     );
     let rows = db.query(q).expect("query");
     assert_eq!(rows.len(), 50);
+}
+
+/// A filter whose value has a numeric twin (an Int against a stored
+/// String) is the DHP `passw` hole: the index's exact-key range is empty
+/// while the semantic compare matches. The pointer path redoes an empty
+/// result as a verified sweep — the covering read must not answer an
+/// empty page of its own, or the projection would lose the row.
+#[test]
+fn cross_type_eq_keeps_the_pointer_path() {
+    let _guard = serial();
+    let db = Hako::open(
+        dir("xtype"),
+        HakoConfig {
+            background_maintenance: false,
+            ..Default::default()
+        },
+    )
+    .expect("open");
+    let batch: Vec<_> = (0..300)
+        .map(|i| {
+            let mut d = doc(i);
+            if i == 7 {
+                // A tenant that reads as the number 5 — the filter is Int(5).
+                d = HakoDoc::default();
+                d.insert("key", Value::String(format!("k{i:05}")));
+                d.insert("tenant", Value::String("5".into()));
+                d.insert("score", Value::Int(999));
+                d.insert("name", Value::String("name-5".into()));
+            }
+            BatchMutation::Put {
+                collection: COLL.to_string(),
+                doc_id: format!("k{i:05}"),
+                doc: d,
+            }
+        })
+        .collect();
+    db.write_batch(batch).expect("seed");
+    db.ensure_indexes(&IndexSchema {
+        secondary: vec![(COLL.to_string(), "tenant".into())],
+        composite: vec![(COLL.to_string(), vec!["tenant".into(), "score".into()])],
+        fts: vec![],
+        vector: vec![],
+        tracked: vec![],
+    })
+    .expect("indexes");
+    assert!(db.await_quiescent(Duration::from_secs(30)));
+
+    let q = Query::new(COLL)
+        .where_filter("tenant", Operator::Eq, Value::Int(5))
+        .where_filter("score", Operator::Gte, Value::Int(3))
+        .order_by("score", true)
+        .limit(50);
+    let plain = db.query(q.clone()).expect("query");
+    assert_eq!(plain.len(), 1, "the stored \"5\" must match the Int(5) filter");
+    let before = covering_read_runs();
+    let projected = db
+        .query(q.select_fields(vec!["tenant".into(), "score".into()]))
+        .expect("query");
+    assert_eq!(
+        covering_read_runs(),
+        before + 1,
+        "the covering read must have been the path under test"
+    );
+    assert_eq!(
+        projected.len(),
+        plain.len(),
+        "the projection must not lose the cross-type row"
+    );
+    assert_eq!(projected[0].0, plain[0].0);
+    assert_eq!(projected[0].1.get("score"), plain[0].1.get("score"));
+}
+
+/// The count guard (the composite holds every document) is a plan-time
+/// fact, and the plan cache freezes the plan that used it. A write that
+/// adds a document without the indexed field breaks the premise — a
+/// cached plan would silently drop that document from the page.
+#[test]
+fn a_document_without_the_composite_field_drops_the_cached_plan() {
+    let _guard = serial();
+    let db = open(&dir("stale"), 200);
+    let q = Query::new(COLL)
+        .where_filter(
+            "key",
+            Operator::Gt,
+            Value::String("k00000".into()),
+        )
+        .order_by("key", true)
+        .limit(500);
+    let plan = db.explain(q.clone()).expect("explain");
+    assert!(
+        matches!(plan.scan, ScanType::CompositeIndexRange { .. }),
+        "the cursor shape must ride the composite: {:?}",
+        plan.scan
+    );
+    // The plan is cached now.
+    let before = db.query(q.clone()).expect("query");
+    assert_eq!(before.len(), 199);
+
+    // A document without `score` — the composite cannot carry it.
+    let mut partial = HakoDoc::default();
+    partial.insert("key", Value::String("k99999".into()));
+    partial.insert("tenant", Value::String("t99".into()));
+    db.put(COLL, "k99999", &partial).expect("put");
+    assert!(db.await_quiescent(Duration::from_secs(30)));
+
+    let plan = db.explain(q.clone()).expect("explain");
+    assert!(
+        matches!(plan.scan, ScanType::SecondaryIndexRange { .. }),
+        "the stale composite plan must be dropped: {:?}",
+        plan.scan
+    );
+    let after = db
+        .query(q.select_fields(vec!["key".into(), "score".into()]))
+        .expect("query");
+    assert_eq!(after.len(), 200);
+    assert!(
+        after.iter().any(|(id, _)| id == "k99999"),
+        "the partial document must not be dropped"
+    );
+}
+
+/// The composite's byte order is the ENCODED order (a string is
+/// length-first), not the value order of a multi-field sort. A two-field
+/// ORDER BY keeps the secondary path, which sorts by value.
+#[test]
+fn a_multi_field_order_keeps_the_value_order() {
+    let _guard = serial();
+    let db = Hako::open(
+        dir("multiorder"),
+        HakoConfig {
+            background_maintenance: false,
+            ..Default::default()
+        },
+    )
+    .expect("open");
+    let names = [
+        "b0", "b2", "b4", "b6", "b8", "b10", "a001", "a003", "a005", "a007", "a009", "a011",
+    ];
+    let batch: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let mut d = HakoDoc::default();
+            d.insert("key", Value::Int(1));
+            d.insert("name", Value::String((*name).into()));
+            BatchMutation::Put {
+                collection: COLL.to_string(),
+                doc_id: format!("d{i:02}"),
+                doc: d,
+            }
+        })
+        .collect();
+    db.write_batch(batch).expect("seed");
+    db.ensure_indexes(&IndexSchema {
+        secondary: vec![(COLL.to_string(), "key".into())],
+        composite: vec![(COLL.to_string(), vec!["key".into(), "name".into()])],
+        fts: vec![],
+        vector: vec![],
+        tracked: vec![],
+    })
+    .expect("indexes");
+    assert!(db.await_quiescent(Duration::from_secs(30)));
+
+    let q = Query::new(COLL)
+        .where_filter("key", Operator::Gt, Value::Int(0))
+        .order_by("key", true)
+        .order_by("name", true);
+    let plan = db.explain(q.clone()).expect("explain");
+    assert!(
+        matches!(plan.scan, ScanType::SecondaryIndexRange { .. }),
+        "a multi-field ORDER BY must not ride the composite: {:?}",
+        plan.scan
+    );
+    let before = covering_read_runs();
+    let projected = db
+        .query(q.clone().select_fields(vec!["key".into(), "name".into()]))
+        .expect("query");
+    assert_eq!(
+        covering_read_runs(),
+        before,
+        "the covering read must not fire for a multi-field ORDER BY"
+    );
+    let plain = db.query(q).expect("query");
+    let names_of = |rows: &[(String, HakoDoc)]| -> Vec<String> {
+        rows.iter()
+            .map(|(_, d)| match d.get("name") {
+                Some(Value::String(s)) => s.clone(),
+                other => panic!("the name must be present: {other:?}"),
+            })
+            .collect()
+    };
+    let mut want: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+    want.sort();
+    assert_eq!(
+        names_of(&plain),
+        want,
+        "a multi-field ORDER BY must keep the value order"
+    );
+    assert_eq!(names_of(&projected), want, "the projection must keep the order");
+}
+
+/// A plan without a row budget (a range filter, no ORDER BY) must not be
+/// answered from the index: the walk would decode every row of the range
+/// and throw all but `limit` away — the pointer path stops at the limit.
+#[test]
+fn the_covering_read_needs_a_row_budget() {
+    let _guard = serial();
+    let db = Hako::open(
+        dir("budget"),
+        HakoConfig {
+            background_maintenance: false,
+            ..Default::default()
+        },
+    )
+    .expect("open");
+    let batch: Vec<_> = (0..2000)
+        .map(|i| {
+            BatchMutation::Put {
+                collection: COLL.to_string(),
+                doc_id: format!("k{i:05}"),
+                doc: doc(i),
+            }
+        })
+        .collect();
+    db.write_batch(batch).expect("seed");
+    db.ensure_indexes(&IndexSchema {
+        secondary: vec![(COLL.to_string(), "key".into())],
+        composite: vec![(COLL.to_string(), vec!["score".into(), "key".into()])],
+        fts: vec![],
+        vector: vec![],
+        tracked: vec![],
+    })
+    .expect("indexes");
+    assert!(db.await_quiescent(Duration::from_secs(30)));
+
+    let q = Query::new(COLL)
+        .where_filter("score", Operator::Gte, Value::Int(0))
+        .limit(10);
+    let before = covering_read_runs();
+    let rows = db
+        .query(q.select_fields(vec!["key".into(), "score".into()]))
+        .expect("query");
+    assert_eq!(
+        covering_read_runs(),
+        before,
+        "a plan without a row budget must not ride the index bytes"
+    );
+    assert_eq!(rows.len(), 10);
+}
+
+/// The index encodes ServerTimestamp as Null (the same fallback the
+/// secondary index uses), so a Null in the key cannot tell the two apart —
+/// that row comes from the document.
+#[test]
+fn a_server_timestamp_keeps_the_document_value() {
+    let _guard = serial();
+    let db = Hako::open(
+        dir("server-ts"),
+        HakoConfig {
+            background_maintenance: false,
+            ..Default::default()
+        },
+    )
+    .expect("open");
+    let batch: Vec<_> = (0..20)
+        .map(|i| {
+            let mut d = doc(i);
+            if i == 3 {
+                d.insert("score", Value::ServerTimestamp);
+            }
+            BatchMutation::Put {
+                collection: COLL.to_string(),
+                doc_id: format!("k{i:05}"),
+                doc: d,
+            }
+        })
+        .collect();
+    db.write_batch(batch).expect("seed");
+    db.ensure_indexes(&IndexSchema {
+        secondary: vec![(COLL.to_string(), "key".into())],
+        composite: vec![(COLL.to_string(), vec!["key".into(), "score".into()])],
+        fts: vec![],
+        vector: vec![],
+        tracked: vec![],
+    })
+    .expect("indexes");
+    assert!(db.await_quiescent(Duration::from_secs(30)));
+
+    let q = Query::new(COLL).order_by("key", true).limit(20);
+    let plain = db.query(q.clone()).expect("query");
+    let projected = db
+        .query(q.select_fields(vec!["key".into(), "score".into()]))
+        .expect("query");
+    assert_eq!(projected.len(), plain.len());
+    for ((id_a, doc_a), (id_b, doc_b)) in projected.iter().zip(plain.iter()) {
+        assert_eq!(id_a, id_b);
+        assert_eq!(
+            doc_a.get("score"),
+            doc_b.get("score"),
+            "the projected value must be the document's"
+        );
+    }
+    assert_eq!(projected[3].1.get("score"), Some(&Value::ServerTimestamp));
 }

@@ -70,7 +70,9 @@ impl PlanCache {
 
         // Fast path: read-only peek, no lock if no hit.
         if let Some((plan, ts)) = self.map.lock().get(&key).cloned() {
-            if now.duration_since(ts) < self.ttl {
+            if now.duration_since(ts) < self.ttl
+                && Self::plan_still_valid(&plan, indexes, collection_rows)
+            {
                 #[cfg(test)] self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return plan;
             }
@@ -111,6 +113,37 @@ impl PlanCache {
     pub fn invalidate(&self) {
         self.map.lock().clear();
         self.secondary_only.lock().clear();
+    }
+
+    /// A cached plan can outlive a fact it was built on. The composite
+    /// coverage is one (hakodb#388): the cursor shape rides a composite
+    /// only when the tree holds every document of the collection, and a
+    /// write that adds a document without the indexed field breaks that
+    /// premise — the cached plan would silently drop the document. Re-check
+    /// it on a hit, or re-plan.
+    fn plan_still_valid(
+        plan: &QueryPlan,
+        indexes: &IndexManager,
+        collection_rows: usize,
+    ) -> bool {
+        let crate::query::plan::ScanType::CompositeIndexRange { index_id, .. } = &plan.scan
+        else {
+            return true;
+        };
+        // Only the cursor shape (a filter plus an order the composite
+        // satisfies) uses the composite's row set as the answer's row set;
+        // the other composite plans filter on the composite's own field, so
+        // a missing document is excluded by the filter anyway.
+        if !plan.order_by_satisfied
+            || !plan.filters_satisfied_by_index
+            || plan.filters.is_empty()
+        {
+            return true;
+        }
+        match indexes.composite.get(*index_id) {
+            Some(idx) => idx.tree.len() == collection_rows,
+            None => true,
+        }
     }
 }
 

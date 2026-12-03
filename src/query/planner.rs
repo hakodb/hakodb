@@ -339,7 +339,14 @@ impl QueryPlanner {
                     // collection's, not the secondary index's. The count
                     // guard keeps the two equal: the tree holds one entry
                     // per document exactly when no document misses a field.
+                    //
+                    // One ORDER BY field only: the composite's byte order is
+                    // the ENCODED order (a string is length-first), which
+                    // matches the secondary index's order for one field but
+                    // not the value order of a multi-field sort — the
+                    // secondary path sorts by value, the composite does not.
                     let leading_range = if matches_all
+                        && query.order_by.len() == 1
                         && !query.filters.is_empty()
                         && query.or_groups.is_empty()
                         && query.elem_match.is_empty()
