@@ -147,6 +147,79 @@ fn value_span(key: &[u8], pos: usize, tag: u8) -> Option<usize> {
     pos.checked_add(len).filter(|end| *end <= key.len())
 }
 
+/// Decode the values of the composite's wanted fields from a tree key
+/// (hakodb#388). The key layout is the one `encode_composite_key` writes:
+/// `index id | value* | doc id`. `wanted` lists the field indexes to decode
+/// (ascending); the decoded values are pushed onto `out` in that order.
+///
+/// Returns `false` when a wanted value is not lossless in the key (a Map,
+/// Array, Reference or BlobLink encodes as a bare type tag) — the caller
+/// then falls back to the document.
+pub(crate) fn decode_composite_values(
+    def: &CompositeIndexDefinition,
+    key: &[u8],
+    wanted: &[usize],
+    out: &mut Vec<Value>,
+) -> bool {
+    if key.len() < 4 {
+        return false;
+    }
+    let mut pos = 4; // index id
+    let mut w = 0usize;
+    for (i, field) in def.fields.iter().enumerate() {
+        let Some(&tag) = key.get(pos) else { return false; };
+        let Some(end) = value_span(key, pos, tag) else { return false; };
+        if w < wanted.len() && wanted[w] == i {
+            let Some(value) = decode_value_bytes(tag, &key[pos + 1..end], &field.direction)
+            else {
+                return false;
+            };
+            out.push(value);
+            w += 1;
+        }
+        pos = end;
+    }
+    w == wanted.len()
+}
+
+/// Decode one encoded value. `data` is the payload after the type tag.
+fn decode_value_bytes(tag: u8, data: &[u8], direction: &SortDirection) -> Option<Value> {
+    match tag {
+        0 => Some(Value::Null),
+        1 => Some(Value::Bool(data.first().copied().unwrap_or(0) != 0)),
+        2 => {
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(data.get(..8)?);
+            maybe_flip(direction, &mut raw);
+            Some(Value::Int(i64::from_be_bytes(raw)))
+        }
+        3 => {
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(data.get(..8)?);
+            maybe_flip(direction, &mut raw);
+            Some(Value::Float(f64::from_bits(u64::from_be_bytes(raw))))
+        }
+        4 | 5 => {
+            let len = u32::from_be_bytes(data.get(..4)?.try_into().ok()?) as usize;
+            let body = data.get(4..4 + len)?;
+            let mut owned = body.to_vec();
+            maybe_flip(direction, &mut owned);
+            if tag == 4 {
+                Some(Value::String(String::from_utf8(owned).ok()?))
+            } else {
+                Some(Value::Binary(owned))
+            }
+        }
+        6 => {
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(data.get(..8)?);
+            maybe_flip(direction, &mut raw);
+            Some(Value::Timestamp(i64::from_be_bytes(raw)))
+        }
+        _ => None,
+    }
+}
+
 /// Decode only the numeric target field from a composite tree key. Prefix
 /// values are skipped by width, so no `Value` is allocated per row. The
 /// doc-id tail is never read.
