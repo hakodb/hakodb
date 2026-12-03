@@ -5,10 +5,12 @@
 The field-id layouts (v6/v7/v8) are **gone** (v0.25.0, issue #386). Nothing
 writes them, nothing reads them: `Hako::open` accepts `doc_format_v6` but the
 field is documented as ignored, and there is one writer (`VERSION 5`) and one
-decoder. A store written by v0.24.0 - v0.24.3 with `doc_format_v6 = true` no
-longer opens - that population was empty (the flag was opt-in in every release
-and no consumer of ours ever enabled it), so the trade was deliberate. The
-flag stays in `HakoConfig` so existing callers keep compiling.
+decoder. A store written by v0.24.0 - v0.24.3 with `doc_format_v6 = true` still
+**opens**, but its legacy documents read as missing (`get` returns `None`,
+queries return no rows) and a patch or write against one fails loudly - that
+population was empty (the flag was opt-in in every release and no consumer of
+ours ever enabled it), so the trade was deliberate. The flag stays in
+`HakoConfig` so existing callers keep compiling.
 
 ### Why v8 lost (measured, hako-backend, 10k docs, 5 warm + 5 cold interleaved runs)
 
@@ -256,6 +258,13 @@ Remaining cost of v7, in order of payoff:
    disk and in index keys*, not query latency. Size the gate accordingly.
 
 ## 2. What elision needs (the parts that make it risky)
+
+**Not planned.** Sections 1-6 are the design sketch for a *dense-rank* format
+(schema-assigned ids, not a folded hash). It was never built and nothing in
+v0.25.0 depends on it: the shipped answer is v5 alone. Kept for the record
+because the "compare an integer, not a name" idea is still the only route to
+name-free documents - it needs a persisted schema per collection, which is a
+much larger change than a format flag.
 
 `HakoDoc::decode(&[u8])` has no collection/shard context and is called from ~45
 places (FFI `get_raw_bytes`, sync, snapshot load, index rebuild, tests). An
