@@ -3280,7 +3280,11 @@ impl ParallelQueryExecutor {
             .map(|p| p.as_str())
             .chain(plan.order_by.iter().map(|o| o.field.as_str()))
         {
-            if f == "id" || f == "_time" {
+            // `id`/`_time` are not body fields — the key cannot reproduce
+            // them. A dotted name is a nested path: the pointer path decodes
+            // the whole top-level field and the engine prunes it, so the
+            // index's flat value is not the same shape.
+            if f == "id" || f == "_time" || f.contains('.') {
                 return None;
             }
             if !names.contains(&f) {

@@ -263,3 +263,138 @@ fn cursor_shape_keeps_the_rows_of_a_partial_document() {
         "the partial document must not be dropped"
     );
 }
+
+/// A collection whose composite index is `(key, profile.city)` — a dotted
+/// index field.
+fn open_dotted(dir: &std::path::Path, n: usize) -> Hako {
+    let db = Hako::open(
+        dir,
+        HakoConfig {
+            background_maintenance: false,
+            ..Default::default()
+        },
+    )
+    .expect("open");
+    let batch: Vec<_> = (0..n)
+        .map(|i| BatchMutation::Put {
+            collection: COLL.to_string(),
+            doc_id: format!("k{i:05}"),
+            doc: doc(i),
+        })
+        .collect();
+    db.write_batch(batch).expect("seed");
+    db.ensure_indexes(&IndexSchema {
+        secondary: vec![],
+        composite: vec![(COLL.to_string(), vec!["key".into(), "profile.city".into()])],
+        fts: vec![],
+        vector: vec![],
+        tracked: vec![],
+    })
+    .expect("indexes");
+    assert!(db.await_quiescent(Duration::from_secs(30)));
+    db
+}
+
+/// A dotted projection is a nested path: the pointer path decodes the whole
+/// top-level field and the engine prunes it afterwards. The index holds the
+/// flat nested value, not that shape — the covering read must not fire.
+#[test]
+fn dotted_projection_keeps_the_pointer_path() {
+    let _guard = serial();
+    // A composite that indexes the nested path — the index CAN carry the
+    // value, but not in the shape the projection selects.
+    let db = open_dotted(&dir("dotted"), 2000);
+    let before = covering_read_runs();
+    let rows = db
+        .query(
+            Query::new(COLL)
+                .order_by("key", true)
+                .limit(50)
+                .select_fields(vec!["profile.city".into()]),
+        )
+        .expect("query");
+    assert_eq!(
+        covering_read_runs(),
+        before,
+        "a dotted projection must not ride the index bytes"
+    );
+    assert_eq!(rows.len(), 50);
+    // The pruned shape: the top-level map with only the nested key.
+    for (_, doc) in rows.iter() {
+        match doc.get("profile") {
+            Some(Value::Map(m)) => {
+                assert_eq!(m.len(), 1, "only the projected sub-key survives");
+                assert_eq!(m[0].0.as_ref(), "city");
+            }
+            other => panic!("the pruned map must be present: {other:?}"),
+        }
+    }
+}
+
+/// A range predicate whose value the composite and the secondary index do NOT
+/// encode the same way (a Reference: a bare type tag in the composite, its
+/// payload in the secondary index) must keep the secondary path — the two
+/// bounds would select different rows.
+#[test]
+fn cursor_shape_with_a_non_scalar_filter_keeps_the_secondary_index() {
+    let _guard = serial();
+    let db = Hako::open(
+        &dir("nonscalar"),
+        HakoConfig {
+            background_maintenance: false,
+            ..Default::default()
+        },
+    )
+    .expect("open");
+    let batch: Vec<_> = (0..500)
+        .map(|i| {
+            let mut d = HakoDoc::default();
+            d.insert("key", Value::String(format!("k{i:05}")));
+            d.insert(
+                "ref",
+                Value::Reference {
+                    collection: "authors".into(),
+                    doc_id: format!("a{i:05}"),
+                },
+            );
+            BatchMutation::Put {
+                collection: COLL.to_string(),
+                doc_id: format!("k{i:05}"),
+                doc: d,
+            }
+        })
+        .collect();
+    db.write_batch(batch).expect("seed");
+    db.ensure_indexes(&IndexSchema {
+        secondary: vec![(COLL.to_string(), "ref".into())],
+        composite: vec![(COLL.to_string(), vec!["ref".into(), "key".into()])],
+        fts: vec![],
+        vector: vec![],
+        tracked: vec![],
+    })
+    .expect("indexes");
+    assert!(db.await_quiescent(Duration::from_secs(30)));
+
+    let q = Query::new(COLL)
+        .where_filter(
+            "ref",
+            hakodb::query::filter::Operator::Gt,
+            Value::Reference {
+                collection: "authors".into(),
+                doc_id: "a00100".into(),
+            },
+        )
+        .order_by("ref", true)
+        .limit(50);
+    let plan = db.explain(q.clone()).expect("explain");
+    assert!(
+        matches!(
+            plan.scan,
+            hakodb::query::plan::ScanType::SecondaryIndexRange { .. }
+        ),
+        "a non-scalar filter value must keep the secondary index: {:?}",
+        plan.scan
+    );
+    let rows = db.query(q).expect("query");
+    assert_eq!(rows.len(), 50);
+}

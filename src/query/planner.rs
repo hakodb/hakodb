@@ -938,6 +938,24 @@ impl QueryPlanner {
             if !matches!(f.op, Operator::Gt | Operator::Gte | Operator::Lt | Operator::Lte) {
                 return None;
             }
+            // The composite and the secondary index must agree on the bound.
+            // They encode the scalar tags (0..6) identically, but a
+            // Map/Array/Reference/BlobLink is a bare type tag in the
+            // composite and carries its payload in the secondary index — the
+            // two bounds would select different rows.
+            if !matches!(
+                f.value,
+                Value::Null
+                    | Value::Bool(_)
+                    | Value::Int(_)
+                    | Value::Float(_)
+                    | Value::String(_)
+                    | Value::Binary(_)
+                    | Value::Timestamp(_)
+                    | Value::ServerTimestamp
+            ) {
+                return None;
+            }
             let key = build_value_key(def, &[], &f.value)?;
             let key_end = key_with_upper_sentinel(&key);
             match f.op {
