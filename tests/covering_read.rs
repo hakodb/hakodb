@@ -178,7 +178,7 @@ fn covering_read_skips_a_deleted_document() {
 fn cursor_shape_rides_the_covering_composite() {
     let _guard = serial();
     let db = open(&dir("cursor"), 2000);
-    let mut q = Query::new(COLL)
+    let q = Query::new(COLL)
         .where_filter(
             "key",
             hakodb::query::filter::Operator::Gt,
@@ -230,7 +230,7 @@ fn cursor_shape_keeps_the_rows_of_a_partial_document() {
     db.put(COLL, "k99999", &partial).expect("put");
     assert!(db.await_quiescent(Duration::from_secs(30)));
 
-    let mut q = Query::new(COLL)
+    let q = Query::new(COLL)
         .where_filter(
             "key",
             hakodb::query::filter::Operator::Gt,

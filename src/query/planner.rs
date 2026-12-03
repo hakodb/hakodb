@@ -924,6 +924,7 @@ impl QueryPlanner {
     /// field (`WHERE key > ? ORDER BY key`). The encoded-key domain is the
     /// one the secondary index range uses, so the walk selects the same
     /// values — the row set does not change.
+    #[allow(clippy::type_complexity)]
     fn composite_leading_range(
         def: &CompositeIndexDefinition,
         query: &Query,
