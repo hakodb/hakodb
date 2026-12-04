@@ -212,6 +212,54 @@ fn declined_shapes_still_return_their_own_rows() {
     assert!(cursor.iter().all(|(id, _)| id.as_str() > "0000000100"));
 }
 
+/// #399: a projected residual page rides the same fused lane. Before, a
+/// projection made the lane decline and every candidate was materialised -
+/// the 8x cost the harness measured on the projected `full_scan` shape.
+#[test]
+fn projected_residual_page_matches_decoded_reference() {
+    let db = seed("projected");
+
+    let reference = db
+        .query(
+            Query::new("records")
+                .where_filter("name", Operator::Eq, Value::String("name-7".into()))
+                .order_by("key", true)
+                .limit(1000),
+        )
+        .expect("reference");
+    let reference_ids = keys(&reference);
+    assert!(reference_ids.len() > 100, "need enough matches for a page");
+
+    for (offset, limit) in [
+        (0usize, 1usize),
+        (0, 10),
+        (0, 100),
+        (5, 10),
+        (50, 50),
+    ] {
+        let q = Query::new("records")
+            .where_filter("name", Operator::Eq, Value::String("name-7".into()))
+            .order_by("key", true)
+            .offset(offset)
+            .limit(limit)
+            .select("key")
+            .select("score");
+        let got = db.query(q).expect("projected");
+        let expected: Vec<String> = reference_ids
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .cloned()
+            .collect();
+        assert_eq!(keys(&got), expected, "offset={offset} limit={limit}");
+        // The projection is the contract: only the asked fields come back.
+        for (_, doc) in &got {
+            let fields: Vec<&str> = doc.fields.iter().map(|(k, _)| k.as_ref()).collect();
+            assert_eq!(fields, vec!["key", "score"], "projected fields");
+        }
+    }
+}
+
 #[test]
 fn miss_page_is_empty() {
     let db = seed("miss");

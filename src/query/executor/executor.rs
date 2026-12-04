@@ -1010,14 +1010,20 @@ impl ParallelQueryExecutor {
     ///
     /// The caller has already established: bounded page, no pushed scan page
     /// (`scan_limit == None`), not index-satisfied, scan order == output order,
-    /// no cursor bounds, no projection and no OR/elemMatch matcher passes.
+    /// no cursor bounds and no OR/elemMatch matcher passes.
     ///
     /// This lane walks the scan in order, tests the predicates on borrowed
-    /// bytes against keys compiled once per call and calls `HakoDoc::decode`
-    /// only for rows that pass the predicate; `offset` is counted over those
-    /// decoded matches, and `limit` bounds the page. The old pipeline decoded
-    /// every candidate before testing it, rejected or not; the returned row
-    /// set and order are identical.
+    /// bytes against keys compiled once per call and decodes only for rows
+    /// that pass the predicate; `offset` is counted over those decoded
+    /// matches, and `limit` bounds the page. The old pipeline decoded every
+    /// candidate before testing it, rejected or not; the returned row set and
+    /// order are identical.
+    ///
+    /// A projected page decodes its winners with the same projected decoder
+    /// the pointer path uses (#399), so both paths return the same document
+    /// shape. Projected pages used to decline this lane and materialised
+    /// every candidate - the same 8x cost the harness measured on the
+    /// projected `full_scan` shape.
     ///
     /// Returns `None` if the keys cannot cover the whole conjunct list (the
     /// generic matcher keeps the row) so the caller falls back to the legacy
@@ -1061,6 +1067,12 @@ impl ParallelQueryExecutor {
         // `(String, Pointer)` pairs.
         let mut out: Vec<(String, RowRef)> = Vec::with_capacity(limit.min(256));
         let mut matched = 0usize;
+        // A projected page decodes the winners exactly like the pointer path
+        // (projection + ORDER BY fields), so both paths return the same
+        // document shape (#399).
+        let proj_prefixes =
+            crate::document::value::projection_prefixes(&optimized_plan.projection);
+        let projected = !optimized_plan.projection.is_empty();
         self.visit_scan_rows(
             &storage,
             indexes,
@@ -1087,7 +1099,16 @@ impl ParallelQueryExecutor {
                 // Decode before the offset count so a corrupt row keeps the legacy
                 // backfill behaviour: it is dropped everywhere, never counted as a
                 // page winner, and never shortens the page.
-                let Some(doc) = HakoDoc::decode(bytes) else {
+                let Some(doc) = (if projected {
+                    crate::query::executor::worker::unified_match_projected_doc(
+                        id,
+                        bytes,
+                        &optimized_plan,
+                        &proj_prefixes,
+                    )
+                } else {
+                    HakoDoc::decode(bytes)
+                }) else {
                     return Ok(true);
                 };
                 matched += 1;
@@ -1238,7 +1259,9 @@ impl ParallelQueryExecutor {
     /// `Eq` predicates, and a scan kind the lazy walker can drive. Mirrors the
     /// decoded fused-page gate; the two lanes must accept the same shapes.
     fn raw_residual_eligible(plan: &QueryPlan) -> bool {
-        Self::residual_filter_eligible(plan)
+        // The raw egress hands out the stored bytes: a projection has no
+        // meaning there, so keep the raw contract exactly as it was.
+        Self::residual_filter_eligible(plan) && plan.projection.is_empty()
     }
 
     /// The shape gate shared by the decoded fused page and the residual raw
@@ -1247,7 +1270,6 @@ impl ParallelQueryExecutor {
     fn residual_filter_eligible(plan: &QueryPlan) -> bool {
         plan.scan_limit.is_none()
             && !plan.filters.is_empty()
-            && plan.projection.is_empty()
             && !plan.filters_satisfied_by_index
             && plan.or_groups.is_empty()
             && plan.elem_match.is_empty()
@@ -3441,5 +3463,76 @@ impl ParallelQueryExecutor {
             fields.push((name.clone(), value));
         }
         out.push((doc_id.to_string(), HakoDoc { fields, _time: view._time }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::filter::{Filter, Operator};
+    use crate::query::order::OrderBy;
+    use crate::query::plan::{QueryPlan, ScanType};
+    use crate::query::query::Query;
+    use std::ops::Bound;
+
+    /// The residual shape of the `full_scan` lane: an unindexed Eq filter,
+    /// an indexed ORDER BY, a limit - and no pushed scan page.
+    fn residual_plan(projection: Vec<String>) -> QueryPlan {
+        let mut q = Query::new("records");
+        q.filters.push(Filter {
+            field: "name".into(),
+            op: Operator::Eq,
+            value: crate::document::value::Value::String("name-7".into()),
+        });
+        q.order_by.push(OrderBy {
+            field: "key".into(),
+            ascending: true,
+        });
+        q.limit = Some(100);
+        QueryPlan {
+            collection: "records".into(),
+            scan: ScanType::SecondaryIndexRange {
+                field: "key".into(),
+                start: Bound::Unbounded,
+                end: Bound::Unbounded,
+                reverse: false,
+            },
+            filters: q.filters.clone(),
+            or_groups: Vec::new(),
+            elem_match: Vec::new(),
+            order_by: q.order_by.clone(),
+            limit: q.limit,
+            offset: None,
+            projection,
+            scan_limit: None,
+            order_by_satisfied: true,
+            filters_satisfied_by_index: false,
+            defer_blobs: false,
+            raw: false,
+            has_cursor_bounds: false,
+        }
+    }
+
+    /// #399: a projected residual page rides the fused lane (it used to
+    /// decline and materialise every candidate).
+    #[test]
+    fn projected_residual_plan_is_eligible() {
+        let plan = residual_plan(vec!["key".into(), "score".into()]);
+        assert!(ParallelQueryExecutor::residual_filter_eligible(&plan));
+        // The raw egress hands out stored bytes: a projection means nothing
+        // there, so its contract stays as it was.
+        assert!(!ParallelQueryExecutor::raw_residual_eligible(&plan));
+        assert!(ParallelQueryExecutor::raw_residual_eligible(
+            &residual_plan(Vec::new())
+        ));
+    }
+
+    /// A pushed scan page still declines: the page cut is over candidates
+    /// there, not over matches, so the two lanes would disagree.
+    #[test]
+    fn pushed_scan_page_still_declines() {
+        let mut plan = residual_plan(Vec::new());
+        plan.scan_limit = Some(100);
+        assert!(!ParallelQueryExecutor::residual_filter_eligible(&plan));
     }
 }
