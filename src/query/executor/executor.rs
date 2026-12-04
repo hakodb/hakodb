@@ -30,6 +30,16 @@ static TOPN_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 /// query answered from a composite index's bytes instead of the documents.
 static COVERING_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Parallel residual-lane chunks since process start (#399 P2): one increment
+/// per candidate chunk the workers filtered.
+static RESIDUAL_PARALLEL_RUNS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// How many chunks the residual lane filtered in parallel.
+pub fn residual_parallel_runs() -> usize {
+    RESIDUAL_PARALLEL_RUNS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// How many queries the covering read has answered.
 pub fn covering_read_runs() -> usize {
     COVERING_READS.load(std::sync::atomic::Ordering::Relaxed)
@@ -105,6 +115,126 @@ use crate::index::index_key::decode_scalar_as_f64;
 
 pub struct ParallelQueryExecutor {
     workers: usize,
+}
+
+/// The residual lane's per-page filter context (#399 P2).
+///
+/// One page, one context: the optimized plan, the compiled comparison keys
+/// and the projection prefixes are computed once and shared by every worker.
+struct ResidualCtx<'a> {
+    optimized: &'a QueryPlan,
+    keys: &'a crate::query::match_key::MatchKeys,
+    proj_prefixes: Vec<&'a str>,
+    workers: usize,
+    offset: usize,
+    limit: usize,
+}
+
+impl<'a> ResidualCtx<'a> {
+    /// The first chunk: small, so a tiny page does not pay for a big one.
+    const FIRST_CHUNK_ROWS: usize = 32;
+
+    /// The largest chunk: the parallel dispatch is amortised over it.
+    const MAX_CHUNK_ROWS: usize = 1024;
+
+    /// The smallest chunk worth a parallel dispatch. Below it the dispatch
+    /// costs more than the filter work it would spread.
+    const PAR_MIN_ROWS: usize = 256;
+
+    /// The next chunk's row count, from the selectivity the last chunk showed.
+    ///
+    /// A sparse page needs many candidates per winner, a dense one few: the
+    /// next chunk is sized from the observed rate, so the walk stops close to
+    /// the limit instead of over-scanning a fixed block (a 1-row page must not
+    /// pay for 500 candidates) or stopping short.
+    fn next_chunk_rows(found: usize, candidates: usize, need: usize) -> (usize, bool) {
+        if found == 0 || need == 0 {
+            return (Self::MAX_CHUNK_ROWS, false);
+        }
+        // The candidates the remaining winners need, at the observed rate.
+        let est = need.saturating_mul(candidates) / found;
+        let rows = est.clamp(Self::FIRST_CHUNK_ROWS, Self::MAX_CHUNK_ROWS);
+        // The page ends inside this chunk when the estimate fits in it: that
+        // chunk is filtered sequentially, so it stops exactly at the limit.
+        (rows, est <= Self::MAX_CHUNK_ROWS)
+    }
+
+    /// Filter one chunk of candidates and append the winners.
+    ///
+    /// The chunk is filtered in parallel when it is big enough to pay for the
+    /// dispatch. `filter_map` keeps the chunk's order, so the page is
+    /// row-for-row identical to the sequential lane's.
+    ///
+    /// `exact` stops the filter at the limit (the page's last winner), so the
+    /// walk visits no candidate the sequential lane would not have visited.
+    /// Returns the number of matches the chunk found (the selectivity probe).
+    fn flush(
+        &self,
+        chunk: &[(&str, Arc<Vec<u8>>)],
+        out: &mut Vec<(String, RowRef)>,
+        matched: &mut usize,
+        exact: bool,
+    ) -> usize {
+        let filter = |(id, bytes): &(&str, Arc<Vec<u8>>)| {
+            crate::query::executor::worker::residual_match_decode(
+                id,
+                bytes,
+                self.optimized,
+                self.keys,
+                &self.proj_prefixes,
+            )
+        };
+        if !exact && self.workers > 1 && chunk.len() >= Self::PAR_MIN_ROWS {
+            RESIDUAL_PARALLEL_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let winners: Vec<(String, HakoDoc)> = chunk
+                .par_iter()
+                .filter_map(|row| filter(row).map(|doc| (row.0.to_string(), doc)))
+                .collect();
+            return self.take(winners, out, matched);
+        }
+        // The sequential path stops at the limit: no candidate is visited that
+        // the sequential lane would not have visited.
+        let mut found = 0usize;
+        for row in chunk {
+            let Some(doc) = filter(row) else { continue };
+            found += 1;
+            *matched += 1;
+            if *matched <= self.offset {
+                continue;
+            }
+            out.push((row.0.to_string(), RowRef::Owned(doc)));
+            if out.len() >= self.limit {
+                break;
+            }
+        }
+        found
+    }
+
+    /// Append the chunk's winners, counting the matches and skipping the
+    /// offset's prefix.
+    fn take(
+        &self,
+        winners: Vec<(String, HakoDoc)>,
+        out: &mut Vec<(String, RowRef)>,
+        matched: &mut usize,
+    ) -> usize {
+        let mut found = 0usize;
+        for (id, doc) in winners {
+            // Decode before the offset count so a corrupt row keeps the legacy
+            // backfill behaviour: it is dropped everywhere, never counted as a
+            // page winner, and never shortens the page.
+            found += 1;
+            *matched += 1;
+            if *matched <= self.offset {
+                continue;
+            }
+            out.push((id, RowRef::Owned(doc)));
+            if out.len() >= self.limit {
+                break;
+            }
+        }
+        found
+    }
 }
 
 /// One ORDER BY slot, resolved per direction at compare time.
@@ -1061,18 +1191,31 @@ impl ParallelQueryExecutor {
         let storage = storage_arc.read().unwrap();
         let blob_manager = storage.blob_manager.as_ref();
 
+        let ctx = ResidualCtx {
+            optimized: &optimized_plan,
+            keys: &keys,
+            proj_prefixes: crate::document::value::projection_prefixes(&optimized_plan.projection),
+            workers: self.workers,
+            offset,
+            limit,
+        };
+
         // The scan source cannot page early (the caller excluded `scan_limit`),
         // so this is the only page cut: over matches, in scan order. Walking the
         // source directly means the rejected prefix is never materialised as
         // `(String, Pointer)` pairs.
         let mut out: Vec<(String, RowRef)> = Vec::with_capacity(limit.min(256));
         let mut matched = 0usize;
-        // A projected page decodes the winners exactly like the pointer path
-        // (projection + ORDER BY fields), so both paths return the same
-        // document shape (#399).
-        let proj_prefixes =
-            crate::document::value::projection_prefixes(&optimized_plan.projection);
-        let projected = !optimized_plan.projection.is_empty();
+        // #399 P2: the candidates are filtered in parallel chunks - the lane is
+        // compute-bound per candidate (~630 ns measured), so the work is spread
+        // over the workers. The chunk order is the walk order, so the page is
+        // identical to the sequential lane's.
+        let mut chunk: Vec<(&str, Arc<Vec<u8>>)> =
+            Vec::with_capacity(ResidualCtx::FIRST_CHUNK_ROWS);
+        let mut chunk_rows = ResidualCtx::FIRST_CHUNK_ROWS;
+        // The first chunk is filtered exactly (it stops at the limit): it is
+        // the selectivity probe, and a tiny page ends inside it.
+        let mut exact = true;
         self.visit_scan_rows(
             &storage,
             indexes,
@@ -1086,39 +1229,29 @@ impl ParallelQueryExecutor {
                 let Some(shared) = storage.read_pointer_shared(ptr).ok().flatten() else {
                     return Ok(true);
                 };
-                let bytes: &[u8] = &shared;
-                if !crate::query::executor::worker::matches_filters_view_cached(
-                    id,
-                    bytes,
-                    &optimized_plan,
-                    &keys,
-                    false,
-                ) {
-                    return Ok(true);
+                chunk.push((id, shared));
+                if chunk.len() >= chunk_rows {
+                    let candidates = chunk.len();
+                    let found = ctx.flush(&chunk, &mut out, &mut matched, exact);
+                    chunk.clear();
+                    // Size the next chunk from the selectivity this one
+                    // showed: the walk stops close to the limit instead of
+                    // over-scanning a fixed block.
+                    let need = offset.saturating_add(limit).saturating_sub(matched);
+                    let (rows, ends_here) =
+                        ResidualCtx::next_chunk_rows(found, candidates, need);
+                    chunk_rows = rows;
+                    exact = ends_here;
+                    if out.len() >= limit {
+                        return Ok(false);
+                    }
                 }
-                // Decode before the offset count so a corrupt row keeps the legacy
-                // backfill behaviour: it is dropped everywhere, never counted as a
-                // page winner, and never shortens the page.
-                let Some(doc) = (if projected {
-                    crate::query::executor::worker::unified_match_projected_doc(
-                        id,
-                        bytes,
-                        &optimized_plan,
-                        &proj_prefixes,
-                    )
-                } else {
-                    HakoDoc::decode(bytes)
-                }) else {
-                    return Ok(true);
-                };
-                matched += 1;
-                if matched <= offset {
-                    return Ok(true);
-                }
-                out.push((id.to_string(), RowRef::Owned(doc)));
-                Ok(out.len() < limit)
+                Ok(true)
             },
         )?;
+        if !chunk.is_empty() {
+            ctx.flush(&chunk, &mut out, &mut matched, exact);
+        }
 
         if !defer {
             if let Some(bm) = blob_manager {
@@ -1302,16 +1435,21 @@ impl ParallelQueryExecutor {
     /// drive. No `Vec<(String, Pointer)>` is built: each row is presented to
     /// `visit` in exactly the order [`Self::execute_single_scan`] would have
     /// returned it, and `Ok(false)` stops the walk immediately.
-    fn visit_scan_rows<F>(
+    ///
+    /// The row lifetimes are tied to the borrowed storage and indexes, so a
+    /// caller may **keep** a row (the id is borrowed, not copied) and decide
+    /// later - that is what lets the residual lane filter a chunk of rows in
+    /// parallel (#399 P2).
+    fn visit_scan_rows<'a, F>(
         &self,
-        storage: &StorageEngine,
-        indexes: &IndexManager,
-        scan: &ScanType,
-        collection: &str,
+        storage: &'a StorageEngine,
+        indexes: &'a IndexManager,
+        scan: &'a ScanType,
+        collection: &'a str,
         visit: &mut F,
     ) -> Result<bool>
     where
-        F: FnMut(&str, &Pointer) -> Result<bool>,
+        F: FnMut(&'a str, &'a Pointer) -> Result<bool>,
     {
         match scan {
             ScanType::FullCollection => {
@@ -1362,12 +1500,15 @@ impl ParallelQueryExecutor {
                     if let Some(index) = sec_map.get(field) {
                         if let Some(doc_ids) = index.get_map().get(value) {
                             for doc_id in doc_ids {
-                                let key = Self::make_key(collection, doc_id);
-                                let Some(ptr) = storage.index.get(&key) else { continue };
+                                // The id is borrowed from the index (the old
+                                // `make_key` copied it per row); the lookup and
+                                // the walk both want the same bytes.
+                                let key = doc_id.as_ref();
+                                let Some(ptr) = storage.index.get(key) else { continue };
                                 if matches!(ptr, Pointer::Deleted { .. }) {
                                     continue;
                                 }
-                                if !visit(key.as_str(), ptr)? {
+                                if !visit(key, ptr)? {
                                     return Ok(false);
                                 }
                             }
