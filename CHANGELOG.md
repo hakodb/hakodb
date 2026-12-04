@@ -2,6 +2,46 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.25.2 - The residual (unindexed) scan lane gets parallel and projected
+
+One round, no public API change, no FFI/ABI change (the generated `hakodb.h`
+is byte-identical), no change to the document format (v5 only), no change to
+the query results.
+
+- **A projected scan no longer falls off the fused lane.** The residual lane
+  (a scan whose filter no index can satisfy) used to require an empty
+  projection, so a projected query fell back to the pointer path and
+  materialised **every** candidate before filtering - 8x slower than the same
+  query without a projection. The decoded path applies the projection after
+  the page is cut, so the exclusion bought nothing: the lane now accepts a
+  projection and decodes its winners with the same projected decoder the
+  pointer path uses, so both paths return the same document shape.
+- **The residual lane filters its candidates in parallel.** The walk collected
+  the candidates in scan order and filtered them one by one on the calling
+  thread; the candidates are now filtered in chunks by the worker pool, and
+  the chunk order is the walk order, so the page is row-for-row identical to
+  the sequential lane's. The chunk size follows the selectivity the previous
+  chunk showed, so a small page still ends inside the first chunk and visits
+  no candidate the sequential lane would not have visited.
+- **The candidate's read and its primary-index lookup moved to the workers.**
+  The chunk first carried the document bytes, then the pointer (the worker
+  that filters a candidate reads it), then only the document id (the worker
+  that filters a candidate looks the pointer up). The serial walk is now down
+  to the index iteration and the chunk push - the two things it must do
+  alone. The page, its order, the TopN lane's sequence numbering and the
+  read-failure contract (a row whose bytes cannot be read is dropped, never
+  counted, never shortening the page) are unchanged, and no state is added,
+  so there is nothing to rebuild after a reopen.
+- **The query-option contract on the residual path is now pinned by tests**:
+  range filters, cursor bounds, multi-field ORDER BY, aggregation, the raw
+  egress, a projected page and the all-predicates-must-match rule.
+- Evidence: the `full_scan` lane (10k docs, 10 phases, both orders
+  interleaved, medians and CV) is **1.45x faster warm** (1.454 -> 1.000 ms)
+  and **1.49x faster cold** (1.895 -> 1.268 ms) than v0.25.1; every other
+  lane is at parity (0.96x-1.04x). The checksum stays `100:123750`, the
+  generated `hakodb.h` is byte-identical, the C++ `hakobench` gate PASS, the
+  full test suite green and `cargo clippy --all-targets` clean.
+
 ### v0.25.1 - Covering-index read, sidecar correctness fixes (#388, #393)
 
 Two rounds, no public API change, no FFI/ABI change (the generated `hakodb.h`
