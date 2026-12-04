@@ -2,6 +2,37 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.25.3 - The projected residual lane gets the workers
+
+One round, no public API change, no FFI/ABI change (the generated `hakodb.h`
+is byte-identical), no change to the document format (v5 only), no change to
+the query results.
+
+- **The projected residual lane filters its candidates in the workers.** The
+  projected lane is the path the SDK/FFI uses: `hk_query_execute_ex` with a
+  projection goes to `Hako::query_projected_with_cancel`, and a query whose
+  filter no index can satisfy rides the *projected residual* lane. That lane
+  was fully serial - the calling thread walked the candidates one by one,
+  looked each one's pointer up in the primary index, read its bytes and
+  decided the filter, and only then decoded the winner's projected fields.
+  The lane now walks in chunks like the decoded lane has since v0.25.2: the
+  pointer lookup, the read, the filter and the winner's decode all run in the
+  workers, and the chunks are filtered in parallel. The chunk order is the
+  walk order, so the page is row-for-row identical to the serial lane's, the
+  offset/limit accounting is unchanged, and the legacy contract (a match
+  whose projection cannot be decoded is counted but dropped from the page) is
+  kept. Every SDK that sets a projection picks this up with no SDK change:
+  the FFI/ABI does not move.
+- Evidence: the projected residual shape (an unindexed `name` filter +
+  `ORDER BY key` + `select(key,score)`, 10k docs, 10 phases with both orders
+  interleaved, medians **and** CV) is **1.41x faster** - 0.886 -> 1.250 ms
+  warm (CV 4.3 % / 1.4 %) and 1.224 -> 1.740 ms cold (CV 2.1 % / 0.7 %) on the
+  engine path, and 1.176 -> 1.654 ms on the FFI path (Bun + `@hakodb/client`,
+  two native libs). Every other lane is at parity (0.98x-1.02x). The checksum
+  stays `100:123750`, the generated `hakodb.h` is byte-identical, the C++
+  `hakobench` gate PASS, the full test suite green (84 targets) and
+  `cargo clippy --all-targets` clean.
+
 ### v0.25.2 - The residual (unindexed) scan lane gets parallel and projected
 
 One round, no public API change, no FFI/ABI change (the generated `hakodb.h`
