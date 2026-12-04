@@ -125,6 +125,10 @@ struct ResidualCtx<'a> {
     optimized: &'a QueryPlan,
     keys: &'a crate::query::match_key::MatchKeys,
     proj_prefixes: Vec<&'a str>,
+    // The storage the chunk's pointers live in. The workers read the
+    // candidates' bytes through it (#399 P2b): the read is a cache miss per
+    // candidate, and the serial walk must not pay it.
+    storage: &'a StorageEngine,
     workers: usize,
     offset: usize,
     limit: usize,
@@ -165,20 +169,27 @@ impl<'a> ResidualCtx<'a> {
     /// dispatch. `filter_map` keeps the chunk's order, so the page is
     /// row-for-row identical to the sequential lane's.
     ///
+    /// The candidate's bytes are read by the worker that filters it, not by
+    /// the serial walk: the read is a cache miss per candidate, and the walk
+    /// is the lane's serial path (#399 P2b).
+    ///
     /// `exact` stops the filter at the limit (the page's last winner), so the
     /// walk visits no candidate the sequential lane would not have visited.
     /// Returns the number of matches the chunk found (the selectivity probe).
     fn flush(
         &self,
-        chunk: &[(&str, Arc<Vec<u8>>)],
+        chunk: &[(&str, &Pointer)],
         out: &mut Vec<(String, RowRef)>,
         matched: &mut usize,
         exact: bool,
     ) -> usize {
-        let filter = |(id, bytes): &(&str, Arc<Vec<u8>>)| {
+        let filter = |(id, ptr): &(&str, &Pointer)| {
+            // A read failure drops the row, never shortens the page with an
+            // error - the historical fused-lane skip contract.
+            let bytes = self.storage.read_pointer_shared(ptr).ok().flatten()?;
             crate::query::executor::worker::residual_match_decode(
                 id,
-                bytes,
+                &bytes,
                 self.optimized,
                 self.keys,
                 &self.proj_prefixes,
@@ -1195,6 +1206,7 @@ impl ParallelQueryExecutor {
             optimized: &optimized_plan,
             keys: &keys,
             proj_prefixes: crate::document::value::projection_prefixes(&optimized_plan.projection),
+            storage: &storage,
             workers: self.workers,
             offset,
             limit,
@@ -1210,7 +1222,10 @@ impl ParallelQueryExecutor {
         // compute-bound per candidate (~630 ns measured), so the work is spread
         // over the workers. The chunk order is the walk order, so the page is
         // identical to the sequential lane's.
-        let mut chunk: Vec<(&str, Arc<Vec<u8>>)> =
+        // #399 P2b: the chunk holds the pointers, not the bytes - the worker
+        // that filters a candidate reads it, so the serial walk does not pay
+        // the read's cache miss.
+        let mut chunk: Vec<(&str, &Pointer)> =
             Vec::with_capacity(ResidualCtx::FIRST_CHUNK_ROWS);
         let mut chunk_rows = ResidualCtx::FIRST_CHUNK_ROWS;
         // The first chunk is filtered exactly (it stops at the limit): it is
@@ -1223,13 +1238,7 @@ impl ParallelQueryExecutor {
             &plan.collection,
             &mut |id, ptr| {
                 Self::check_cancel(cancel)?;
-                // Match the historical fused-lane skip contract: a read
-                // failure or missing pointer drops the row, never shortens
-                // the page with an error.
-                let Some(shared) = storage.read_pointer_shared(ptr).ok().flatten() else {
-                    return Ok(true);
-                };
-                chunk.push((id, shared));
+                chunk.push((id, ptr));
                 if chunk.len() >= chunk_rows {
                     let candidates = chunk.len();
                     let found = ctx.flush(&chunk, &mut out, &mut matched, exact);
