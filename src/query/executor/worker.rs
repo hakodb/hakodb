@@ -860,6 +860,29 @@ pub(crate) fn matches_filters_view_cached(
     })
 }
 
+/// Residual-lane row: decide the match, then decode the winner.
+///
+/// The lane's contract (#399): a row that does not match, or whose winner
+/// cannot be decoded, is **dropped** - never counted as a match and never
+/// shortening the page. One row, one call - the sequential lane and the
+/// parallel chunks share it, so both decide identically.
+pub(crate) fn residual_match_decode(
+    doc_id: &str,
+    bytes: &[u8],
+    optimized_plan: &crate::query::plan::QueryPlan,
+    keys: &crate::query::match_key::MatchKeys,
+    proj_prefixes: &[&str],
+) -> Option<HakoDoc> {
+    if !matches_filters_view_cached(doc_id, bytes, optimized_plan, keys, false) {
+        return None;
+    }
+    if optimized_plan.projection.is_empty() {
+        HakoDoc::decode(bytes)
+    } else {
+        unified_match_projected_doc(doc_id, bytes, optimized_plan, proj_prefixes)
+    }
+}
+
 fn matches_filters_view_cached_with(
     doc_id: &str,
     bytes: &[u8],
