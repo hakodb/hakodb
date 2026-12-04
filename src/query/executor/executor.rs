@@ -169,21 +169,30 @@ impl<'a> ResidualCtx<'a> {
     /// dispatch. `filter_map` keeps the chunk's order, so the page is
     /// row-for-row identical to the sequential lane's.
     ///
-    /// The candidate's bytes are read by the worker that filters it, not by
-    /// the serial walk: the read is a cache miss per candidate, and the walk
-    /// is the lane's serial path (#399 P2b).
+    /// The candidate's pointer and bytes are resolved by the worker that
+    /// filters it, not by the serial walk: both are per-candidate work the
+    /// filter needs anyway, and the walk is the lane's serial path
+    /// (#399 P2b, #399 P2c).
     ///
     /// `exact` stops the filter at the limit (the page's last winner), so the
     /// walk visits no candidate the sequential lane would not have visited.
     /// Returns the number of matches the chunk found (the selectivity probe).
     fn flush(
         &self,
-        chunk: &[(&str, &Pointer)],
+        chunk: &[(&str, Option<&Pointer>)],
         out: &mut Vec<(String, RowRef)>,
         matched: &mut usize,
         exact: bool,
     ) -> usize {
-        let filter = |(id, ptr): &(&str, &Pointer)| {
+        let filter = |(id, ptr): &(&str, Option<&Pointer>)| {
+            // The scan source may hand over only the id (#399 P2c).
+            let ptr = match ptr {
+                Some(p) => *p,
+                None => match self.storage.index.get(*id) {
+                    Some(p) => p,
+                    None => return None,
+                },
+            };
             // A read failure drops the row, never shortens the page with an
             // error - the historical fused-lane skip contract.
             let bytes = self.storage.read_pointer_shared(ptr).ok().flatten()?;
@@ -1065,6 +1074,16 @@ impl ParallelQueryExecutor {
                 &plan.collection,
                 &mut |id, ptr| {
                     Self::check_cancel(cancel)?;
+                    // The scan source may hand over only the id (#399 P2c):
+                    // look the pointer up, and skip the rows the walk used to
+                    // skip (missing or deleted) without moving the sequence.
+                    let ptr = match ptr {
+                        Some(p) => p,
+                        None => match storage.index.get(id) {
+                            Some(p) if !matches!(p, Pointer::Deleted { .. }) => p,
+                            _ => return Ok(true),
+                        },
+                    };
                     let Some(shared) = storage.read_pointer_shared(ptr)? else {
                         seq += 1;
                         return Ok(true);
@@ -1225,7 +1244,9 @@ impl ParallelQueryExecutor {
         // #399 P2b: the chunk holds the pointers, not the bytes - the worker
         // that filters a candidate reads it, so the serial walk does not pay
         // the read's cache miss.
-        let mut chunk: Vec<(&str, &Pointer)> =
+        // #399 P2c: the chunk holds no pointer for the index-armed scans - the
+        // worker looks it up, so the serial walk does not pay the lookup.
+        let mut chunk: Vec<(&str, Option<&Pointer>)> =
             Vec::with_capacity(ResidualCtx::FIRST_CHUNK_ROWS);
         let mut chunk_rows = ResidualCtx::FIRST_CHUNK_ROWS;
         // The first chunk is filtered exactly (it stops at the limit): it is
@@ -1335,6 +1356,14 @@ impl ParallelQueryExecutor {
                 &plan.scan,
                 &plan.collection,
                 &mut |id, ptr| {
+                    // The scan source may hand over only the id (#399 P2c).
+                    let ptr = match ptr {
+                        Some(p) => p,
+                        None => match storage.index.get(id) {
+                            Some(p) => p,
+                            None => return Ok(true),
+                        },
+                    };
                     let Some(bytes) = storage.read_pointer_shared(ptr).ok().flatten() else {
                         return Ok(true);
                     };
@@ -1449,6 +1478,12 @@ impl ParallelQueryExecutor {
     /// caller may **keep** a row (the id is borrowed, not copied) and decide
     /// later - that is what lets the residual lane filter a chunk of rows in
     /// parallel (#399 P2).
+    ///
+    /// The pointer is `None` for the arms whose source only knows the doc id
+    /// (the secondary and composite index entries): the consumer looks it up
+    /// in the primary index, because the worker that filters the candidate
+    /// needs the pointer anyway (#399 P2c). The arms that already hold the
+    /// pointer hand it over.
     fn visit_scan_rows<'a, F>(
         &self,
         storage: &'a StorageEngine,
@@ -1458,7 +1493,7 @@ impl ParallelQueryExecutor {
         visit: &mut F,
     ) -> Result<bool>
     where
-        F: FnMut(&'a str, &'a Pointer) -> Result<bool>,
+        F: FnMut(&'a str, Option<&'a Pointer>) -> Result<bool>,
     {
         match scan {
             ScanType::FullCollection => {
@@ -1466,7 +1501,7 @@ impl ParallelQueryExecutor {
                     if matches!(ptr, Pointer::Deleted { .. }) {
                         continue;
                     }
-                    if !visit(key.as_str(), ptr)? {
+                    if !visit(key.as_str(), Some(ptr))? {
                         return Ok(false);
                     }
                 }
@@ -1487,7 +1522,7 @@ impl ParallelQueryExecutor {
                         if matches!(ptr, Pointer::Deleted { .. }) {
                             continue;
                         }
-                        if !visit(key.as_str(), ptr)? {
+                        if !visit(key.as_str(), Some(ptr))? {
                             return Ok(false);
                         }
                     }
@@ -1497,7 +1532,7 @@ impl ParallelQueryExecutor {
                         if matches!(ptr, Pointer::Deleted { .. }) {
                             continue;
                         }
-                        if !visit(key.as_str(), ptr)? {
+                        if !visit(key.as_str(), Some(ptr))? {
                             return Ok(false);
                         }
                     }
@@ -1513,11 +1548,9 @@ impl ParallelQueryExecutor {
                                 // `make_key` copied it per row); the lookup and
                                 // the walk both want the same bytes.
                                 let key = doc_id.as_ref();
-                                let Some(ptr) = storage.index.get(key) else { continue };
-                                if matches!(ptr, Pointer::Deleted { .. }) {
-                                    continue;
-                                }
-                                if !visit(key, ptr)? {
+                                // The primary lookup rides the consumer (#399
+                                // P2c): it needs the pointer anyway.
+                                if !visit(key, None)? {
                                     return Ok(false);
                                 }
                             }
@@ -1533,13 +1566,9 @@ impl ParallelQueryExecutor {
                         if *reverse {
                             for (_, ids) in range_iter.rev() {
                                 for doc_id in ids.iter().rev() {
-                                    let Some(ptr) = storage.index.get(doc_id.as_ref()) else {
-                                        continue;
-                                    };
-                                    if matches!(ptr, Pointer::Deleted { .. }) {
-                                        continue;
-                                    }
-                                    if !visit(doc_id.as_ref(), ptr)? {
+                                    // The primary lookup rides the consumer
+                                    // (#399 P2c).
+                                    if !visit(doc_id.as_ref(), None)? {
                                         return Ok(false);
                                     }
                                 }
@@ -1547,13 +1576,7 @@ impl ParallelQueryExecutor {
                         } else {
                             for (_, ids) in range_iter {
                                 for doc_id in ids {
-                                    let Some(ptr) = storage.index.get(doc_id.as_ref()) else {
-                                        continue;
-                                    };
-                                    if matches!(ptr, Pointer::Deleted { .. }) {
-                                        continue;
-                                    }
-                                    if !visit(doc_id.as_ref(), ptr)? {
+                                    if !visit(doc_id.as_ref(), None)? {
                                         return Ok(false);
                                     }
                                 }
@@ -1575,25 +1598,14 @@ impl ParallelQueryExecutor {
                     ));
                     if *reverse {
                         for (_, doc_id) in iter.rev() {
-                            let Some(ptr) = storage.index.get(doc_id.as_ref()) else {
-                                continue;
-                            };
-                            if matches!(ptr, Pointer::Deleted { .. }) {
-                                continue;
-                            }
-                            if !visit(doc_id.as_ref(), ptr)? {
+                            // The primary lookup rides the consumer (#399 P2c).
+                            if !visit(doc_id.as_ref(), None)? {
                                 return Ok(false);
                             }
                         }
                     } else {
                         for (_, doc_id) in iter {
-                            let Some(ptr) = storage.index.get(doc_id.as_ref()) else {
-                                continue;
-                            };
-                            if matches!(ptr, Pointer::Deleted { .. }) {
-                                continue;
-                            }
-                            if !visit(doc_id.as_ref(), ptr)? {
+                            if !visit(doc_id.as_ref(), None)? {
                                 return Ok(false);
                             }
                         }
@@ -1607,25 +1619,14 @@ impl ParallelQueryExecutor {
                         let iter = idx.tree.range((start_bound.clone(), end_bound.clone()));
                         if *reverse {
                             for (_, doc_id) in iter.rev() {
-                                let Some(ptr) = storage.index.get(doc_id.as_ref()) else {
-                                    continue;
-                                };
-                                if matches!(ptr, Pointer::Deleted { .. }) {
-                                    continue;
-                                }
-                                if !visit(doc_id.as_ref(), ptr)? {
+                                // The primary lookup rides the consumer (#399 P2c).
+                                if !visit(doc_id.as_ref(), None)? {
                                     return Ok(false);
                                 }
                             }
                         } else {
                             for (_, doc_id) in iter {
-                                let Some(ptr) = storage.index.get(doc_id.as_ref()) else {
-                                    continue;
-                                };
-                                if matches!(ptr, Pointer::Deleted { .. }) {
-                                    continue;
-                                }
-                                if !visit(doc_id.as_ref(), ptr)? {
+                                if !visit(doc_id.as_ref(), None)? {
                                     return Ok(false);
                                 }
                             }
@@ -2568,6 +2569,14 @@ impl ParallelQueryExecutor {
                     &plan.collection,
                     &mut |id, ptr| {
                         Self::check_cancel(cancel)?;
+                        // The scan source may hand over only the id (#399 P2c).
+                        let ptr = match ptr {
+                            Some(p) => p,
+                            None => match storage.index.get(id) {
+                                Some(p) => p,
+                                None => return Ok(true),
+                            },
+                        };
                         let Some(bytes) = storage.read_pointer_shared(ptr).ok().flatten() else {
                             return Ok(true);
                         };
