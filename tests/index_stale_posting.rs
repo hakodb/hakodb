@@ -178,6 +178,41 @@ fn a_batch_double_put_leaves_one_posting() {
     );
 }
 
+/// The stale posting must not survive a reopen: the RAM index snapshot
+/// carries the in-memory postings, so a stale one would come back.
+#[test]
+fn a_reopen_does_not_bring_the_old_posting_back() {
+    let d = dir("reopen");
+    {
+        let db = open(&d);
+        db.put("records", "r2", &doc_with("mango", 5)).expect("put");
+        db.create_index("records", "name").expect("index");
+        settle(&db);
+
+        db.patch(
+            "records",
+            "r2",
+            vec![("name".into(), Value::String("apple".into()))],
+        )
+        .expect("patch");
+        settle(&db);
+    } // the drop writes the RAM index snapshot
+
+    let db = open(&d);
+    settle(&db);
+
+    assert_eq!(
+        count(&db, "name", Value::String("mango".into())),
+        0.0,
+        "the stale posting must not come back with the snapshot"
+    );
+    assert_eq!(
+        count(&db, "name", Value::String("apple".into())),
+        1.0,
+        "the new posting must be there"
+    );
+}
+
 /// The composite index: the covering aggregation reads the values out of
 /// the tree keys, so a stale key sums a row that moved away. (The
 /// covering lane needs the filter field in a secondary index too - the
