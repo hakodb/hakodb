@@ -287,19 +287,18 @@ fn hash_filter_value(
             return;
         }
     }
-    // #420: the Between bounds ride in an Array, and the plan embeds the
-    // filter values - two Between filters with different bounds must never
-    // share a plan (the same rule as Near/Traverse). The array's contents
-    // are hashed, not just its discriminant.
-    if matches!(op, crate::query::filter::Operator::Between) {
-        if let crate::document::value::Value::Array(bounds) = v {
-            13u8.hash(h);
-            bounds.len().hash(h);
-            for b in bounds {
-                hash_value_deep(b, h);
-            }
-            return;
+    // #420/#424: an array-valued filter rides its CONTENTS into the plan:
+    // the Between bounds, an `In`/`NotIn` value list. Two such filters with
+    // different contents must never share a plan - the plan carries the
+    // filter values, so a stale plan answers with the previous query's
+    // rows. The array's contents are hashed, not just its discriminant.
+    if let crate::document::value::Value::Array(items) = v {
+        13u8.hash(h);
+        items.len().hash(h);
+        for i in items {
+            hash_value_deep(i, h);
         }
+        return;
     }
     hash_value(v, h);
 }
