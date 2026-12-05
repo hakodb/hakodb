@@ -335,25 +335,12 @@ impl IndexManager {
     }
 
     pub fn remove_document(&mut self, collection: &str, doc_id: &str, doc: &HakoDoc) {
-        // ponytail: the delete path keeps its own removal: the virtual
-        // fields ("id"/"_time") still miss their posting there (#441).
-        self.composite.remove_document(collection, doc_id, doc);
-
-        if let Some(fields) = self.fts.get_mut(collection) {
-            for (field_name, index) in fields.iter_mut() {
-                if let Some(Value::String(text)) = doc.get(field_name) {
-                    index.remove(text, doc_id);
-                }
-            }
-        }
-
-        if let Some(sec_map) = self.secondary.get_mut(collection) {
-            for (field_name, index) in sec_map.iter_mut() {
-                if let Some(val) = doc.get(field_name) {
-                    index.remove(&crate::index::index_key::encode_scalar(val), doc_id);
-                }
-            }
-        }
+        // ponytail (#441): the removal must mirror the insertion - the
+        // virtual fields ("id"/"_time") resolve from the key and the
+        // metadata on BOTH sides. The shared helper does it; the delete
+        // path used to look them up as doc fields and left their posting
+        // behind (the index-only count then counted a deleted doc).
+        self.unindex_document(collection, doc_id, doc);
 
         // Graph backlinks: drop edges touching the deleted doc (both
         // directions; the old doc rides along on this path).
