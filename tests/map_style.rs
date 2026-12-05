@@ -101,7 +101,6 @@ fn the_map_runs_after_the_limit_and_offset_cut() {
     let rows = db
         .query_mapped(Query::new("c").limit(3).offset(2), |_id, _doc| {
             calls += 1;
-            ()
         })
         .expect("mapped");
     assert_eq!(rows.len(), 3, "the page is three rows");
