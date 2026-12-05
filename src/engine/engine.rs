@@ -3985,13 +3985,17 @@ impl Hako {
     /// mapped query and an unmapped one share the same plan.
     ///
     /// ```
+    /// use hakodb::document::value::Value;
     /// use hakodb::engine::Hako;
     /// use hakodb::query::query::Query;
     ///
     /// # fn demo(db: &Hako) -> hakodb::error::Result<()> {
     /// // the tenant of every row, as plain strings
     /// let tenants = db.query_mapped(Query::new("records"), |_id, doc| {
-    ///     doc.get("tenant").and_then(|v| v.as_str().map(str::to_string))
+    ///     match doc.get("tenant") {
+    ///         Some(Value::String(s)) => Some(s.clone()),
+    ///         _ => None,
+    ///     }
     /// })?;
     /// # Ok(())
     /// # }
