@@ -104,7 +104,31 @@ impl Query {
     }
 
     /// Add an AND filter. Multiple calls are combined with AND.
+    ///
+    /// A [`Operator::Between`] filter (the bounds as
+    /// `Value::Array([lo, hi])`) is desugared into the existing two range
+    /// filters (`Gte` + `Lte`), so the planner, the plan cache and the
+    /// index pushdown see the form they already know (issue #420). A
+    /// malformed bounds value stays a `Between` filter and fails closed in
+    /// the matcher.
     pub fn where_filter(mut self, field: &str, op: Operator, value: Value) -> Self {
+        if op == Operator::Between {
+            if let Value::Array(bounds) = &value {
+                if let [lo, hi] = bounds.as_slice() {
+                    self.filters.push(Filter {
+                        field: field.to_string(),
+                        op: Operator::Gte,
+                        value: lo.clone(),
+                    });
+                    self.filters.push(Filter {
+                        field: field.to_string(),
+                        op: Operator::Lte,
+                        value: hi.clone(),
+                    });
+                    return self;
+                }
+            }
+        }
         self.filters.push(Filter {
             field: field.to_string(),
             op,
@@ -116,6 +140,12 @@ impl Query {
     /// Shortcut for `where_filter(field, Operator::Eq, value)`.
     pub fn where_eq(self, field: &str, value: Value) -> Self {
         self.where_filter(field, Operator::Eq, value)
+    }
+
+    /// Two-sided range: `lo <= field <= hi`, inclusive on both ends
+    /// (issue #420).
+    pub fn where_between(self, field: &str, lo: Value, hi: Value) -> Self {
+        self.where_filter(field, Operator::Between, Value::Array(vec![lo, hi]))
     }
 
     /// Sort by one field. Call repeatedly for multiple keys.
