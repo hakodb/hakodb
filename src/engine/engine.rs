@@ -5860,6 +5860,7 @@ impl Hako {
             &query.collection,
             "grouped aggregation: the index is still backfilling; \
              await quiescence before the grouped count",
+            None,
         )?;
 
         let Some(shard_arc) = self.try_get_shard_on_disk(&query.collection)? else {
@@ -5899,12 +5900,20 @@ impl Hako {
     /// query that reads it directly. The planner's fallback (a full scan)
     /// covers the ordinary query paths; an index-only path has no
     /// fallback, so it waits here instead of reading a partial index.
-    fn await_index_ready(&self, collection: &str, err_msg: &str) -> Result<()> {
+    fn await_index_ready(
+        &self,
+        collection: &str,
+        err_msg: &str,
+        cancel: Option<&CancelToken>,
+    ) -> Result<()> {
         if self.index_query_ready(collection) {
             return Ok(());
         }
         let deadline = Instant::now() + Duration::from_secs(30);
         while !self.index_query_ready(collection) {
+            if let Some(token) = cancel {
+                token.check()?;
+            }
             if Instant::now() >= deadline {
                 return Err(crate::error::HakoError::QueryError(
                     format!(
@@ -5931,7 +5940,11 @@ impl Hako {
     /// * the order is the outer query's order (the inner rows of one outer
     ///   row follow the index's posting-list order);
     /// * the key is **byte-exact** (the same encoded key as the secondary
-    ///   index): a stored `Int` and a `"7"` string do not match.
+    ///   index): a stored `Int` and a `"7"` string do not match;
+    /// * the inner document must **still carry the key**: an update that
+    ///   changes an indexed field leaves the old posting in the index, so
+    ///   the join re-checks the fetched document (the same way the plain
+    ///   query path re-checks the filter).
     ///
     /// **The consistency model**: each inner read sees the current state -
     /// the inner side may change between two outer rows (a torn view). The
@@ -5995,6 +6008,7 @@ impl Hako {
             self.await_index_ready(
                 &join.collection,
                 "join: the inner index is still backfilling",
+                cancel,
             )?;
         }
 
@@ -6002,7 +6016,6 @@ impl Hako {
         // outer query and applied after the join.
         let limit = query.limit.unwrap_or(usize::MAX);
         let offset = query.offset.unwrap_or(0);
-        let target = offset.saturating_add(limit);
         let mut outer_query = query;
         outer_query.limit = None;
         outer_query.offset = None;
@@ -6013,22 +6026,31 @@ impl Hako {
         // page is not full yet (some outer rows did not match): the rows
         // already seen are skipped by id, so every outer row is joined at
         // most once. An unbounded join (no limit) scans once.
-        let mut bound = target.max(MIN_JOIN_OUTER_ROWS);
+        let mut bound = limit.max(MIN_JOIN_OUTER_ROWS);
+        // The `seen` set is only needed when the outer query is re-run (the
+        // window grows): it skips the rows an earlier window already
+        // joined. An unbounded join scans once - no set, no id clone.
+        // shortcut: in the bounded case the set grows with the outer rows
+        // scanned (the scan order is not stable across queries, so the
+        // window must dedup by id); a streaming cursor would replace it.
         let mut seen: HashSet<String> = HashSet::new();
         let mut joined: Vec<JoinRow> = Vec::new();
+        // The joined rows the OFFSET eats: they are dropped as they
+        // arrive, so the page never holds them.
+        let mut skipped = 0usize;
         // The inner matches are collected in one buffer that is reused for
         // every outer row (a Vec per row was the join's second-biggest
         // overhead).
         let mut matches: Vec<(String, HakoDoc)> = Vec::new();
         loop {
             let mut q = outer_query.clone();
-            q.limit = Some(bound);
+            q.limit = if bound == usize::MAX { None } else { Some(bound) };
             // The outer side: materialised first, so the join never holds
             // two shard locks at once.
             let outer_rows = self.query_with_cancel(q, cancel)?;
             let exhausted = outer_rows.len() < bound;
             for (outer_id, outer) in outer_rows {
-                if !seen.insert(outer_id.clone()) {
+                if bound != usize::MAX && !seen.insert(outer_id.clone()) {
                     continue; // joined in an earlier window
                 }
                 if let Some(token) = cancel {
@@ -6038,7 +6060,26 @@ impl Hako {
                 let Some(key) = outer.get(&join.on_outer) else {
                     continue;
                 };
-                self.inner_matches(&join, key, &mut matches)?;
+                // The page's remaining budget bounds the materialised rows:
+                // a posting list with a million entries must not be read
+                // whole for a page of ten. The offset's rows are read too
+                // (they must be counted), but they are dropped below.
+                let need = limit.saturating_sub(joined.len());
+                let eat = offset.saturating_sub(skipped);
+                let budget = need.saturating_add(eat);
+                if budget == 0 {
+                    break; // the page is full
+                }
+                self.inner_matches(&join, key, budget, cancel, &mut matches)?;
+                if matches.is_empty() {
+                    continue;
+                }
+                // The rows the offset eats are dropped as they arrive.
+                let eat_here = eat.min(matches.len());
+                skipped += eat_here;
+                if eat_here > 0 {
+                    matches.drain(..eat_here);
+                }
                 if matches.is_empty() {
                     continue;
                 }
@@ -6072,20 +6113,19 @@ impl Hako {
                     }
                 }
                 // The joined rows are the unit: stop once the page is full.
-                if joined.len() >= target {
+                if joined.len() >= limit {
                     break;
                 }
             }
-            if joined.len() >= target || exhausted {
+            if joined.len() >= limit || exhausted {
                 break;
             }
             bound = bound.saturating_mul(2);
         }
 
-        // The page: the joined rows' own offset/limit. The rows are cut in
-        // place (a second Vec would move every row again).
-        let offset = offset.min(joined.len());
-        joined.drain(..offset);
+        // The page: the joined rows' own limit. The offset was already
+        // applied - the rows it eats were dropped as they arrived, so the
+        // page never held them.
         joined.truncate(limit);
         Ok(joined)
     }
@@ -6094,19 +6134,30 @@ impl Hako {
     /// id, or the inner side's posting list for an indexed field. The
     /// rows are collected in the caller's buffer (reused for every outer
     /// row).
+    ///
+    /// `max` bounds the rows produced (the page's remaining budget) and
+    /// `cancel` is checked before every inner read.
     fn inner_matches(
         &self,
         join: &Join,
         key: &Value,
+        max: usize,
+        cancel: Option<&CancelToken>,
         out: &mut Vec<(String, HakoDoc)>,
     ) -> Result<()> {
         out.clear();
+        if max == 0 {
+            return Ok(());
+        }
         if join.on_inner.is_empty() {
             // The inner side is keyed by its document id: the key must be
             // the id string (byte-exact, like every other lookup).
             let Value::String(id) = key else {
                 return Ok(());
             };
+            if let Some(token) = cancel {
+                token.check()?;
+            }
             if let Some(doc) = self.get(&join.collection, id)? {
                 out.push((id.clone(), doc));
             }
@@ -6119,9 +6170,28 @@ impl Hako {
             };
             if let Some(ids) = ids {
                 for id in ids {
+                    if out.len() >= max {
+                        break; // the page is full
+                    }
+                    if let Some(token) = cancel {
+                        token.check()?;
+                    }
                     let Some(doc) = self.get(&join.collection, &id)? else {
                         continue; // deleted between the index read and the fetch
                     };
+                    // The posting can be STALE: an update inserts the new
+                    // posting but leaves the old one (the index has no
+                    // remove-on-update for a changed value). The plain query
+                    // path re-checks the filter on the fetched row; the join
+                    // must do the same - the inner document must still carry
+                    // the key, compared the same byte-exact way the index
+                    // compared it.
+                    let current = doc
+                        .get(&join.on_inner)
+                        .map(crate::index::index_key::encode_scalar);
+                    if current.as_deref() != Some(encoded.as_slice()) {
+                        continue; // the document moved to another key
+                    }
                     out.push((id.to_string(), doc));
                 }
             }
