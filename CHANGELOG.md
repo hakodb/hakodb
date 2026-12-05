@@ -2,6 +2,102 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.25.4 - The query gaps close: Between, GROUP BY, the map-style API, the keyed join
+
+Twelve rounds, no breaking change, no change to the document format (v5
+only). The generated `hakodb.h` gains exactly three declarations (the
+`Between` and the two GROUP BY calls); the map-style API and the join
+are Rust-side only.
+
+**The new query shapes**
+
+- **A `Between` operator** (#420) - one predicate that carries two
+  bounds: `Operator::Between` with the bounds in `Filter.value` as
+  `Value::Array([lo, hi])` (inclusive on both ends). It desugars in
+  `Query::where_filter` into `Gte` + `Lte`, so every existing path (the
+  planner, the plan cache, the FFI) sees the two bounds it already
+  knows. The FFI gains `hk_query_where_between`, and the plan cache
+  hashes the bounds, so two different `Between` filters never share a
+  plan.
+- **GROUP BY, stage 1** (#426) - `COUNT(*)` grouped by a
+  **secondary-indexed** field is answered from the posting lists (no
+  scan): `Query::group_by`, `QueryBuilder::group_by`/`group_count`,
+  `Hako::execute_grouped_aggregation -> Vec<GroupRow>`, `GroupRow { key,
+  values }`, and the FFI `hk_query_group_by` +
+  `hk_query_execute_grouped_aggregation`. The group key is decoded with
+  `index_key::decode_scalar`, and `ORDER BY` on the group field flips
+  the order. The grouped count refuses another aggregate, more than one
+  group field, any filter/OR/elemMatch, and a field with no secondary
+  index - and it waits (bounded) for the index to be ready, because it
+  has no scan fallback.
+- **The map-style result API** (#428) - `Hako::query_mapped`,
+  `query_try_mapped`, `query_mapped_projected`: a query/cursor/range/
+  offset page mapped by a caller's function. The map runs on the calling
+  thread **after** the page is cut (stage 3 - the map inside the worker
+  threads - stays open), so it is not part of the plan and not part of
+  the plan-cache key.
+- **The keyed join** (#430, #436) - `Hako::join` / `join_with_cancel`,
+  `Join::by_id` / `by_field` / `with_fields`, `JoinRow { outer_id,
+  outer, inner_id, inner }`. An inner join: the outer row is looked up
+  in the inner collection (by the inner document's id, or by an inner
+  field with a secondary index - one-to-many). The LIMIT/OFFSET count
+  the **joined** rows, the key is byte-exact, the order is the outer
+  query's order, the outer rows are materialised first (a join never
+  holds two shard locks at once), and the inner side must be indexed
+  (an un-indexed inner field is refused - it would be a cross product in
+  disguise). Stage 2 (the hash join for an un-indexed inner field) and
+  stage 3 (the reference join as a query shape) stay open in #409.
+
+**The bug fixes** (each one on its own PR, each one with its own
+measurement)
+
+- **A projected query with `limit = 0` returned one row** (#413) - the
+  projected lane now returns an empty page.
+- **A projected query ordered by `_time` returned the rows in id order**
+  (#412) - the placeholder sort arm is gone.
+- **A projected query with a residual filter and an offset skipped
+  candidates, not matches** (#421) - the early offset drain now runs
+  only when every candidate is a match.
+- **A numeric-string bound compared in the wrong direction against a
+  stored `Int`/`Float`** (#422) - `score >= "8"` returned the rows
+  *below* 8. The cross-type comparison keeps the **stored value's**
+  direction; the `Eq`/`Ne` rules are unchanged.
+- **An array-valued filter hit a stale cached plan** (#424) - `In [1]`
+  and `In [3]` hashed the same (the array's discriminant only), so the
+  second query answered with the first query's rows. An array-valued
+  filter now hashes its **contents**.
+- **The header build panicked when the header was unchanged** (#431) -
+  cbindgen 0.28 reports "nothing to write" for a byte-identical header
+  and `build.rs` read that as "the write failed". The build script owns
+  the write now: it renders the bytes once, refuses an empty header,
+  and skips the write when the bytes are unchanged (the mtime stays).
+- **The keyed join returned a stale inner match** (#436) - an update
+  that changes a document's indexed field leaves the old posting in the
+  secondary index, and the join took the posting's ids as the matches.
+  The join re-checks the key on the fetched document now, the same way
+  the plain query path re-checks the filter.
+
+**The evidence**
+
+- The lane parity, every round: 17/17 checksums OK, the `ms` ratios
+  inside 0.86x - 1.16x. The outliers are the build's code-layout
+  lottery, not work: a control build with a **comment-only** change
+  (zero code difference) moves the same lanes by the same magnitude
+  (0.90x - 1.16x) in the opposite direction.
+- The new shapes, measured on the box: the grouped count is **8.5x
+  warm / 8.1x cold** faster than the same count over a scan (the
+  posting lists against the collection), the `Between` filter is at
+  parity with the two bounds spelled out, the map-style API is at
+  parity with the caller's own loop (1.00x warm, 1.04x cold), and the
+  keyed join is **6.5x warm / 5.5x cold** faster than a filtered query
+  per outer row.
+- The fused residual lane (#418) admits a **mixed** filter shape now
+  (at least one byte-safe `Eq` conjunct): **2.8x warm / 2.9x cold**
+  faster on that shape, the `Eq`-only shape unchanged.
+- The full test suite green (93 targets) and `cargo clippy --all-targets`
+  with zero warnings on every round (the `--no-default-features` build
+  is warning-free too).
+
 ### v0.25.3 - The projected residual lane gets the workers
 
 One round, no public API change, no FFI/ABI change (the generated `hakodb.h`
