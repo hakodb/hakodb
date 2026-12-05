@@ -6016,6 +6016,10 @@ impl Hako {
         let mut bound = target.max(MIN_JOIN_OUTER_ROWS);
         let mut seen: HashSet<String> = HashSet::new();
         let mut joined: Vec<JoinRow> = Vec::new();
+        // The inner matches are collected in one buffer that is reused for
+        // every outer row (a Vec per row was the join's second-biggest
+        // overhead).
+        let mut matches: Vec<(String, HakoDoc)> = Vec::new();
         loop {
             let mut q = outer_query.clone();
             q.limit = Some(bound);
@@ -6034,18 +6038,40 @@ impl Hako {
                 let Some(key) = outer.get(&join.on_outer) else {
                     continue;
                 };
-                for (inner_id, inner) in self.inner_matches(&join, key)? {
+                self.inner_matches(&join, key, &mut matches)?;
+                if matches.is_empty() {
+                    continue;
+                }
+                // The FIRST matched row takes the outer id and document BY
+                // MOVE: a deep clone of the document per row was the join's
+                // biggest overhead (a one-to-one join clones nothing). The
+                // extra rows of a one-to-many inner side clone them.
+                if matches.len() == 1 {
+                    let (inner_id, inner) = matches.pop().unwrap();
+                    joined.push(JoinRow {
+                        outer_id,
+                        outer,
+                        inner_id,
+                        inner,
+                    });
+                } else {
+                    let (inner_id, inner) = matches.remove(0);
                     joined.push(JoinRow {
                         outer_id: outer_id.clone(),
                         outer: outer.clone(),
                         inner_id,
                         inner,
                     });
-                    // The joined rows are the unit: stop once the page is full.
-                    if joined.len() >= target {
-                        break;
+                    for (inner_id, inner) in matches.drain(..) {
+                        joined.push(JoinRow {
+                            outer_id: outer_id.clone(),
+                            outer: outer.clone(),
+                            inner_id,
+                            inner,
+                        });
                     }
                 }
+                // The joined rows are the unit: stop once the page is full.
                 if joined.len() >= target {
                     break;
                 }
@@ -6056,18 +6082,30 @@ impl Hako {
             bound = bound.saturating_mul(2);
         }
 
-        Ok(joined.into_iter().skip(offset).take(limit).collect())
+        // The page: the joined rows' own offset/limit. The rows are cut in
+        // place (a second Vec would move every row again).
+        let offset = offset.min(joined.len());
+        joined.drain(..offset);
+        joined.truncate(limit);
+        Ok(joined)
     }
 
     /// The inner rows for one join key (issue #430): the inner document's
-    /// id, or the inner side's posting list for an indexed field.
-    fn inner_matches(&self, join: &Join, key: &Value) -> Result<Vec<(String, HakoDoc)>> {
-        let mut out: Vec<(String, HakoDoc)> = Vec::new();
+    /// id, or the inner side's posting list for an indexed field. The
+    /// rows are collected in the caller's buffer (reused for every outer
+    /// row).
+    fn inner_matches(
+        &self,
+        join: &Join,
+        key: &Value,
+        out: &mut Vec<(String, HakoDoc)>,
+    ) -> Result<()> {
+        out.clear();
         if join.on_inner.is_empty() {
             // The inner side is keyed by its document id: the key must be
             // the id string (byte-exact, like every other lookup).
             let Value::String(id) = key else {
-                return Ok(out);
+                return Ok(());
             };
             if let Some(doc) = self.get(&join.collection, id)? {
                 out.push((id.clone(), doc));
@@ -6094,7 +6132,7 @@ impl Hako {
                 crate::document::value::prune_fields_owned(&mut doc.fields, &join.fields);
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     pub fn put_subdocument(
