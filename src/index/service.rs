@@ -26,6 +26,17 @@ impl IndexingService {
         manager.remove_document(collection, doc_id, doc);
     }
 
+    /// Drop the postings of the doc's PREVIOUS state before the new ones
+    /// land (#438): an update must not leave the old posting behind.
+    pub fn apply_unput(
+        manager: &mut IndexManager,
+        collection: &str,
+        doc_id: &str,
+        old: &HakoDoc,
+    ) {
+        manager.unindex_document(collection, doc_id, old);
+    }
+
     /// P2 inflate-on-index: resolve blob-resident values of `fields` so a
     /// live write indexes exactly what backfill would (backfill resolves
     /// before indexing). Returns None when nothing needs resolving

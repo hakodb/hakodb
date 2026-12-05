@@ -248,7 +248,7 @@ pub async fn apply_replicated_batch(
     db.bump_versions_by_keys(affected_keys);
 
     // 4. PHASE 4: hand to the indexer.
-    let index_docs: Vec<(String, Arc<HakoDoc>)> = accepted_ops.iter().filter_map(|op| {
+    let index_docs: Vec<crate::engine::engine::IndexPut> = accepted_ops.iter().filter_map(|op| {
         if let WalOp::PutInlined { key, value } = op {
             // Naked ID from "col:id" form, else the key as-is.
             let doc_id = key.split_once(':')
@@ -256,7 +256,14 @@ pub async fn apply_replicated_batch(
                 .unwrap_or_else(|| key.clone());
 
             // Decode and wrap in Arc immediately.
-            HakoDoc::decode(value).map(|d| (doc_id, Arc::new(d)))
+            // ponytail (#443): the sync-apply path does not carry the
+            // previous state yet, so an overwrite leaves the old posting
+            // behind.
+            HakoDoc::decode(value).map(|d| crate::engine::engine::IndexPut {
+                id: doc_id,
+                doc: Arc::new(d),
+                old: None,
+            })
         } else {
             None
         }

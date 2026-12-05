@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "cloud-sync")]
-use crate::engine::engine::IndexList;
+use crate::engine::engine::{IndexList, IndexPut};
 #[cfg(feature = "cloud-sync")]
 use crate::document::hako_doc::HakoDoc;
 #[cfg(feature = "cloud-sync")]
@@ -677,7 +677,7 @@ impl CloudSync {
                 crate::sync_guard::local_fingerprint(db.config.encryption_key.as_deref());
 
             let mut apply_ops: Vec<WalOp> = Vec::with_capacity(items.len());
-            let mut index_puts: Vec<(String, Arc<HakoDoc>)> = Vec::new();
+            let mut index_puts: Vec<IndexPut> = Vec::new();
             let mut sender_relays: HashMap<Option<String>, Vec<WalOp>> = HashMap::new();
 
             for item in &items {
@@ -728,7 +728,14 @@ impl CloudSync {
                             value: value.clone(),
                         });
                         if let Some(doc) = HakoDoc::decode(value) {
-                            index_puts.push((key.clone(), Arc::new(doc)));
+                            // ponytail (#443): the sync-apply path does not
+                            // carry the previous state yet, so an
+                            // overwrite leaves the old posting behind.
+                            index_puts.push(IndexPut {
+                                id: key.clone(),
+                                doc: Arc::new(doc),
+                                old: None,
+                            });
                         }
                         // Hybrid-clock watermark (issue #80): accepted
                         // remote ts raises the floor for local stamps.
@@ -863,7 +870,7 @@ impl CloudSync {
         db: &Arc<Hako>,
         collection: &str,
         ops: Vec<WalOp>,
-        index_puts: Vec<(String, Arc<HakoDoc>)>,
+        index_puts: Vec<IndexPut>,
         keys: Vec<Arc<str>>,
     ) {
         let shard_arc = match db.get_shard(collection) {
