@@ -22,10 +22,10 @@
 //!   the matcher falls back to [`crate::query::filter::compare_values`]. A miss
 //!   must never become a rejection on its own.
 //!
-//! An empty key slot means "not eligible". Every call site falls back to the
-//! old encode-and-compare path for that position, so a plan built by hand
-//! (tests, older snapshot) stays correct: it merely pays the old per-row
-//! encode, never a wrong comparison.
+//! An empty key slot means "no byte verdict for this conjunct": the matcher
+//! decides it with the semantic comparator (issue #418), so a plan built by
+//! hand (tests, older snapshot) stays correct: it merely pays the semantic
+//! compare for that position, never a wrong comparison.
 
 use smallvec::SmallVec;
 
@@ -116,17 +116,34 @@ pub fn encode_for_filter(op: &Operator, v: &Value) -> Option<MatchKey> {
 /// * values must be [`byte_safe`] (no `Float` bit aliasing, no `Map`/`Array`
 ///   field-order ambiguity).
 ///
-/// This is the eligibility gate used by the executor's fused page lane. A plan
-/// that fails it keeps the generic matcher.
+/// This is the narrow gate: it is the whole-list form of [`has_byte_safe_eq`].
 #[inline]
 pub fn can_preverify(filters: &[Filter]) -> bool {
-    filters.iter().all(|f| {
-        !f.field.contains('.')
-            && f.field != "id"
-            && f.field != "_time"
-            && f.op == Operator::Eq
-            && byte_safe(&f.value)
-    })
+    filters.iter().all(byte_safe_eq)
+}
+
+/// True when **at least one** predicate can be decided by comparing encoded
+/// bytes (issue #418).
+///
+/// The fused residual lane needs one byte-safe `Eq` conjunct to earn its
+/// dispatch; the semantic matcher decides the rest. A predicate list that
+/// holds no such conjunct keeps the legacy materialising path.
+#[inline]
+pub fn has_byte_safe_eq(filters: &[Filter]) -> bool {
+    filters.iter().any(byte_safe_eq)
+}
+
+/// One predicate the byte compare may decide: no dotted path, no `id` /
+/// `_time` (they live in the document header, not the body), `Eq` only
+/// (ordering and membership need `compare_values`), and a [`byte_safe`]
+/// value (no `Float` bit aliasing, no `Map`/`Array` field-order ambiguity).
+#[inline]
+fn byte_safe_eq(f: &Filter) -> bool {
+    !f.field.contains('.')
+        && f.field != "id"
+        && f.field != "_time"
+        && f.op == Operator::Eq
+        && byte_safe(&f.value)
 }
 
 /// Per-fused-page key list, parallel to `QueryPlan::filters`.
@@ -136,19 +153,21 @@ pub struct MatchKeys {
 }
 
 impl MatchKeys {
-    /// Compile the key list only when it covers the **whole** predicate list;
-    /// otherwise return `None` and the caller keeps the generic matcher.
+    /// Compile the key list when at least one predicate is a byte-safe `Eq`.
     ///
-    /// A partially-filled cache is not useful: the matcher needs a byte verdict
-    /// for every conjunct before it may skip a decode, and one semantic
-    /// predicate in the list forces the decode for the row anyway.
+    /// The other predicates keep an **empty slot**: the matcher reads an
+    /// empty slot as "decide this conjunct semantically" (issue #418), so a
+    /// mixed list is decided by the byte compare where it can and by the
+    /// semantic comparator everywhere else. The byte rules stay the same: a
+    /// hit is final, a miss is not (a stored `Int(7)` against a `String("7")`
+    /// filter compares equal semantically).
     pub fn compile_fast_eq(filters: &[Filter]) -> Option<Self> {
-        if filters.is_empty() || !can_preverify(filters) {
+        if filters.is_empty() || !has_byte_safe_eq(filters) {
             return None;
         }
         let mut keys = Vec::with_capacity(filters.len());
         for f in filters {
-            keys.push(encode_for_filter(&f.op, &f.value)?);
+            keys.push(encode_for_filter(&f.op, &f.value).unwrap_or_default());
         }
         Some(Self { filters: keys })
     }
@@ -217,8 +236,9 @@ mod tests {
         }
     }
 
-    /// An ineligible position keeps an empty key, and a mixed list must refuse
-    /// the whole cache rather than return a partially usable one.
+    /// An ineligible position keeps an empty key: the matcher reads it as
+    /// "decide this conjunct semantically" (issue #418), so a mixed list is
+    /// usable and stays correct.
     #[test]
     fn plan_layout_keeps_empty_slots() {
         let eq_filter = Filter {
@@ -240,5 +260,40 @@ mod tests {
         assert!(!can_preverify(&[float_filter]));
         assert!(!can_preverify(&[ne_filter]));
         assert!(MatchKeys::compile_fast_eq(&[eq_filter]).is_some());
+    }
+
+    /// #418 (the #399 G1 round): a mixed list earns the lane with one
+    /// byte-safe `Eq` conjunct; the other positions keep an empty slot, which
+    /// the matcher reads as "decide it semantically".
+    #[test]
+    fn a_mixed_list_keeps_an_empty_slot_for_the_semantic_conjunct() {
+        let eq_filter = Filter {
+            field: "a".into(),
+            op: Operator::Eq,
+            value: Value::String("x".into()),
+        };
+        let gte_filter = Filter {
+            field: "b".into(),
+            op: Operator::Gte,
+            value: Value::Int(1),
+        };
+        assert!(has_byte_safe_eq(&[eq_filter.clone(), gte_filter.clone()]));
+        assert!(!can_preverify(&[eq_filter.clone(), gte_filter.clone()]));
+        let keys = MatchKeys::compile_fast_eq(&[eq_filter, gte_filter]).expect("the Eq earns the lane");
+        assert!(!keys.filters[0].is_empty(), "the Eq conjunct has a byte key");
+        assert!(keys.filters[1].is_empty(), "the semantic conjunct has no byte key");
+    }
+
+    /// Without a byte-safe `Eq` there is nothing to pre-verify: the lane
+    /// keeps the legacy path.
+    #[test]
+    fn a_list_without_a_byte_safe_eq_has_no_keys() {
+        let gte_filter = Filter {
+            field: "b".into(),
+            op: Operator::Gte,
+            value: Value::Int(1),
+        };
+        assert!(!has_byte_safe_eq(std::slice::from_ref(&gte_filter)));
+        assert!(MatchKeys::compile_fast_eq(&[gte_filter]).is_none());
     }
 }
