@@ -184,7 +184,12 @@ pub fn compare_values(a: &Value, op: &Operator, b: &Value) -> bool {
         //     }
         //     eval_ordering(a.cmp(b), op)
         // },
-        (Value::String(s), Value::Int(i)) | (Value::Int(i), Value::String(s)) => {
+        // The cross-type numeric arms keep the STORED value's direction
+        // (#422): the comparison is "the stored value against the bound",
+        // so the two directions are separate arms. Merging them into one
+        // symmetric arm swapped the operands and inverted every ordering
+        // (a stored Int(7) against the bound "8" answered 7 >= 8).
+        (Value::String(s), Value::Int(i)) => {
             if let Ok(parsed) = s.parse::<i64>() {
                 return eval_ordering(parsed.cmp(i), op);
             }
@@ -193,9 +198,25 @@ pub fn compare_values(a: &Value, op: &Operator, b: &Value) -> bool {
             if matches!(op, Operator::Ne) { return true; }
             eval_ordering(a.cmp(b), op)
         },
-        (Value::String(s), Value::Float(f)) | (Value::Float(f), Value::String(s)) => {
+        (Value::Int(i), Value::String(s)) => {
+            if let Ok(parsed) = s.parse::<i64>() {
+                return eval_ordering(i.cmp(&parsed), op);
+            }
+            if matches!(op, Operator::Eq) { return false; }
+            if matches!(op, Operator::Ne) { return true; }
+            eval_ordering(a.cmp(b), op)
+        },
+        (Value::String(s), Value::Float(f)) => {
             if let Ok(parsed) = s.parse::<f64>() {
                 return eval_ordering(parsed.total_cmp(f), op);
+            }
+            if matches!(op, Operator::Eq) { return false; }
+            if matches!(op, Operator::Ne) { return true; }
+            eval_ordering(a.cmp(b), op)
+        },
+        (Value::Float(f), Value::String(s)) => {
+            if let Ok(parsed) = s.parse::<f64>() {
+                return eval_ordering(f.total_cmp(&parsed), op);
             }
             if matches!(op, Operator::Eq) { return false; }
             if matches!(op, Operator::Ne) { return true; }
