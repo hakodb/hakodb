@@ -86,11 +86,22 @@ fn gen_header() {
         .with_config(cfg)
         .generate()
         .expect("Unable to generate C header");
-    // cbindgen 0.28: write_to_file reports a plain bool, not a Result —
-    // a swallowed failure here is exactly the "build green, no header"
-    // CI incident, so be loud.
-    if !header.write_to_file(&output) {
-        panic!("Unable to write C header to {}", output.display());
+    // ponytail: own the write — cbindgen 0.28's write_to_file returns false
+    // for TWO different cases: "nothing to write" (the file is already
+    // byte-identical — the healthy path on a rebuild) and its internal
+    // no-op guard. Treating that bool as "the write failed" made every
+    // rebuild after a non-FFI change panic with "Unable to write C header"
+    // (hakodb#431). Render the bytes once, then write them ourselves: an
+    // empty header or a failed write stays loud, an unchanged header is a
+    // no-op (and keeps the file's mtime, which cbindgen's own path kept).
+    let mut bytes = Vec::new();
+    header.write(&mut bytes);
+    if bytes.is_empty() {
+        panic!("the generated C header is empty — refusing to ship it");
+    }
+    let unchanged = std::fs::read(&output).map(|old| old == bytes).unwrap_or(false);
+    if !unchanged {
+        std::fs::write(&output, &bytes).expect("Unable to write C header");
     }
     // ponytail: stable per-target copy next to the binaries. OUT_DIR hides
     // under the build dir — unusable as a consumer path, and its depth is
@@ -104,7 +115,11 @@ fn gen_header() {
     // --verify` and source-tree hygiene intact.
     let profile_dir = profile_dir_of(&out_dir, &profile)
         .expect("profile dir not found above OUT_DIR — refusing to ship a header consumers can't find");
-    std::fs::copy(&output, profile_dir.join("hakodb.h")).expect("Unable to copy C header");
+    let profile_header = profile_dir.join("hakodb.h");
+    let copied = std::fs::read(&profile_header).map(|old| old == bytes).unwrap_or(false);
+    if !copied {
+        std::fs::copy(&output, &profile_header).expect("Unable to copy C header");
+    }
 }
 
 /// The profile dir (`target/<profile>/`) above OUT_DIR, located by NAME:
