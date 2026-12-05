@@ -43,6 +43,11 @@ impl Join {
     /// Join the inner side by an **indexed field**: the outer row's
     /// `on_outer` field holds the inner field's value. One outer row can
     /// match several inner rows (the index's posting list).
+    ///
+    /// The inner document must still carry the key: an update that changes
+    /// an indexed field leaves the old posting in the index, so the join
+    /// re-checks the fetched document (the same way the plain query path
+    /// re-checks the filter).
     pub fn by_field(collection: &str, on_outer: &str, on_inner: &str) -> Self {
         Join {
             collection: collection.to_string(),

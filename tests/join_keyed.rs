@@ -11,6 +11,9 @@
 //!   match);
 //! * a join on an inner field **without** an index is refused (it would be
 //!   a cross product in disguise).
+//! * an inner document that **moved to another key** (its indexed field
+//!   changed) no longer matches - the posting can be stale, and the join
+//!   re-checks the key on the fetched document.
 
 use hakodb::config::{DurabilityMode, HakoConfig};
 use hakodb::document::hako_doc::HakoDoc;
@@ -378,6 +381,98 @@ fn the_page_is_exact_when_most_outer_rows_do_not_match() {
         all_ids[..5].to_vec(),
         "the page is the head of the unbounded join"
     );
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #436: an inner document that **moved to another key** (its indexed
+/// field changed) no longer matches the old key. The index's posting can
+/// be stale - an update inserts the new posting but leaves the old one -
+/// so the join re-checks the key on the fetched document.
+#[test]
+fn an_inner_document_that_moved_to_another_key_no_longer_matches() {
+    let d = dir("stale");
+    let cfg = HakoConfig {
+        durability_mode: DurabilityMode::Manual,
+        ..Default::default()
+    };
+    let db = Hako::open(&d, cfg).expect("open");
+
+    // The inner side: an indexed field.
+    let mut doc = HakoDoc::default();
+    doc.insert("name", Value::String("old".into()));
+    db.put("cities", "c1", &doc).expect("city");
+    db.create_index("cities", "name").expect("index");
+    assert!(db.await_quiescent(std::time::Duration::from_secs(30)));
+
+    // The outer side: one row pointing at "old".
+    let mut doc = HakoDoc::default();
+    doc.insert("city", Value::String("old".into()));
+    db.put("visits", "v1", &doc).expect("visit");
+    assert!(db.await_quiescent(std::time::Duration::from_secs(30)));
+
+    let before = db
+        .join(
+            Query::new("visits"),
+            Join::by_field("cities", "city", "name"),
+        )
+        .expect("join");
+    assert_eq!(before.len(), 1, "the old key matches: {before:?}");
+
+    // The inner document moves to another key.
+    db.patch(
+        "cities",
+        "c1",
+        vec![("name".into(), Value::String("new".into()))],
+    )
+    .expect("patch");
+    assert!(db.await_quiescent(std::time::Duration::from_secs(30)));
+
+    let stale = db
+        .join(
+            Query::new("visits"),
+            Join::by_field("cities", "city", "name"),
+        )
+        .expect("join");
+    assert!(
+        stale.is_empty(),
+        "the document moved away - the old key must not match: {stale:?}"
+    );
+
+    // The new key matches it.
+    let mut doc = HakoDoc::default();
+    doc.insert("city", Value::String("new".into()));
+    db.put("visits", "v2", &doc).expect("visit");
+    assert!(db.await_quiescent(std::time::Duration::from_secs(30)));
+    let fresh = db
+        .join(
+            Query::new("visits"),
+            Join::by_field("cities", "city", "name"),
+        )
+        .expect("join");
+    assert_eq!(fresh.len(), 1, "the new key matches: {fresh:?}");
+    assert_eq!(fresh[0].inner_id, "c1");
+    assert_eq!(fresh[0].outer_id, "v2");
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #436: a cancelled join stops - the token is checked before the inner
+/// reads, not only once per outer row.
+#[test]
+fn a_cancelled_join_stops() {
+    let (d, db) = open("cancel");
+
+    let token = hakodb::CancelToken::new();
+    token.cancel();
+    let err = db
+        .join_with_cancel(
+            Query::new("books"),
+            Join::by_id("authors", "author"),
+            Some(&token),
+        )
+        .expect_err("a cancelled join must fail");
+    assert_eq!(err.kind(), hakodb::error::ErrorKind::Cancelled);
 
     let _ = std::fs::remove_dir_all(&d);
 }
