@@ -283,6 +283,16 @@ impl IndexManager {
         }
     }
 
+    /// True when the collection carries an index family whose postings a
+    /// write can stale (the secondary, composite and FTS families). The
+    /// index worker asks this while it holds the lock; the write path
+    /// must not (that would couple every write to the worker) (#438).
+    pub fn has_posting_indexes(&self, collection: &str) -> bool {
+        self.secondary.get(collection).is_some_and(|m| !m.is_empty())
+            || self.fts.get(collection).is_some_and(|m| !m.is_empty())
+            || self.composite.indexes_for_collection(collection).next().is_some()
+    }
+
     /// Drop the postings of the doc's PREVIOUS state (the secondary,
     /// composite and FTS families). An update must not leave the old
     /// posting behind (#438): the index-only paths (the count, the sum)

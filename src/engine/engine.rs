@@ -1219,6 +1219,12 @@ impl Hako {
                                 })
                         };
                         let mut persist = match storage_persist.lock() { Ok(g) => g, Err(_) => break };
+                        // ponytail (#438): the old postings only matter for
+                        // a collection that carries a posting index. The
+                        // worker knows (it holds the lock); the write path
+                        // must not ask - that would couple every write to
+                        // this worker (the write lane measured the wait).
+                        let has_postings = mgr.has_posting_indexes(&collection);
                         for put in puts.iter() {
                             let id = put.id.as_str();
                             let doc = &put.doc;
@@ -1236,17 +1242,19 @@ impl Hako {
                             // composite and FTS postings of the old values
                             // must go, or the index-only paths (the count)
                             // answer from a stale posting.
-                            if let Some(old_bytes) = &put.old {
-                                if let Some(old) = HakoDoc::decode(old_bytes) {
-                                    IndexingService::apply_unput(&mut mgr, &collection, id, &old);
-                                    for idx in mgr.indexes_for_collection(&collection) {
-                                        // The log must mirror the tree.
-                                        if !idx.definition.filter_passes(id, &old) {
-                                            continue;
-                                        }
-                                        if let Some(vals) = idx.document_values(id, &old) {
-                                            let key_bytes = crate::index::composite::key_encoder::encode_composite_key(&idx.definition, &vals, id);
-                                            let _ = persist.delete(idx.definition.id, key_bytes.to_vec(), id.to_string());
+                            if has_postings {
+                                if let Some(old_bytes) = &put.old {
+                                    if let Some(old) = HakoDoc::decode(old_bytes) {
+                                        IndexingService::apply_unput(&mut mgr, &collection, id, &old);
+                                        for idx in mgr.indexes_for_collection(&collection) {
+                                            // The log must mirror the tree.
+                                            if !idx.definition.filter_passes(id, &old) {
+                                                continue;
+                                            }
+                                            if let Some(vals) = idx.document_values(id, &old) {
+                                                let key_bytes = crate::index::composite::key_encoder::encode_composite_key(&idx.definition, &vals, id);
+                                                let _ = persist.delete(idx.definition.id, key_bytes.to_vec(), id.to_string());
+                                            }
                                         }
                                     }
                                 }
@@ -2669,16 +2677,7 @@ impl Hako {
                 }
             }
             let shard_arc = self.get_shard(&col_name)?;
-            // let index_entries = work.index_puts; 
-            // ponytail (#438): an overwritten doc's PREVIOUS state rides
-            // along with the index update, so the worker can drop the
-            // old postings (an index-only count trusts the posting
-            // list). Skipped when the collection carries no posting
-            // index - nothing to stale. The flag is read BEFORE the
-            // shard lock, so the write path never waits on the index
-            // worker while holding it.
-            let capture_old = !work.index_puts.is_empty()
-                && self.collection_has_posting_indexes(&col_name);
+            // let index_entries = work.index_puts;
 
             let t_apply = Instant::now();
             {
@@ -2755,10 +2754,13 @@ impl Hako {
                             // capture cannot race another writer (and a doc
                             // written twice in one batch chains: the second
                             // put's old state is the first put's new one).
-                            // The bytes are shared, not copied.
-                            if capture_old {
-                                put.old = shard.get_shared(&put.id).ok().flatten();
-                            }
+                            // The bytes are shared, not copied. The write
+                            // path does NOT ask whether the collection has
+                            // posting indexes: that read would block on the
+                            // index worker and stall every write behind it
+                            // (the write lane measured the wait). The
+                            // worker decides - it holds the lock.
+                            put.old = shard.get_shared(&put.id).ok().flatten();
                             let ptr = Pointer::Inlined(Arc::new(value.clone()));
                             shard.update_index_entry_deferred(put.id.clone(), Some(ptr), &mut pending_sorted);
                         }
@@ -3070,16 +3072,12 @@ impl Hako {
             }
             // ponytail (#438): the dest doc's previous state rides along
             // with the index update (the overwrite must drop the old
-            // postings). The flag is read BEFORE the shard lock: the
-            // index worker takes the index lock and then the shard read
-            // lock, so the write path must not invert that order.
-            let capture_old = self.collection_has_posting_indexes(dst);
-            let mut old_dest: Option<Arc<Vec<u8>>> = None;
+            // postings). No index-lock read here - the write path must
+            // not wait on the index worker.
+            let old_dest: Option<Arc<Vec<u8>>>;
             {
                 let mut shard = dst_arc.write().unwrap();
-                if capture_old {
-                    old_dest = shard.get_shared(id).ok().flatten();
-                }
+                old_dest = shard.get_shared(id).ok().flatten();
                 let tx_id = shard.next_tx_id;
                 shard.next_tx_id += 1;
                 shard.wal.append_batch_fast(
@@ -9519,16 +9517,6 @@ impl Hako {
                         .is_none_or(|p| p.load(Ordering::Acquire) == 0)
                 })
                 .unwrap_or(false)
-    }
-
-    /// True when the collection carries an index family whose postings a
-    /// write can stale (the secondary, composite and FTS families). The
-    /// capture of the previous state is skipped when there is none (#438).
-    fn collection_has_posting_indexes(&self, collection: &str) -> bool {
-        let mgr = self.indexes.read().unwrap();
-        mgr.secondary.get(collection).is_some_and(|m| !m.is_empty())
-            || mgr.fts.get(collection).is_some_and(|m| !m.is_empty())
-            || mgr.composite.indexes_for_collection(collection).next().is_some()
     }
 
     /// Queue one index update and account it globally (quiescence) and per
