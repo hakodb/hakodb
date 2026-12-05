@@ -329,3 +329,55 @@ fn an_outer_projection_without_the_join_key_is_refused() {
 
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The page is EXACT even when most outer rows do not match: the join
+/// keeps scanning (the outer window grows) until the page is full.
+#[test]
+fn the_page_is_exact_when_most_outer_rows_do_not_match() {
+    let d = dir("sparse");
+    let cfg = HakoConfig {
+        durability_mode: DurabilityMode::Manual,
+        ..Default::default()
+    };
+    let db = Hako::open(&d, cfg).expect("open");
+    // One author, and 300 books of which only the last 10 point at it.
+    let mut doc = HakoDoc::default();
+    doc.insert("name", Value::String("Ada".into()));
+    db.put("authors", "a1", &doc).expect("author");
+    for i in 0..300 {
+        let mut doc = HakoDoc::default();
+        doc.insert("n", Value::Int(i));
+        if i >= 290 {
+            doc.insert("author", Value::String("a1".into()));
+        }
+        db.put("books", &format!("b{i:03}"), &doc).expect("book");
+    }
+
+    // The page is full: 5 rows, not the 0 the first window would find.
+    let rows = db
+        .join(
+            Query::new("books").limit(5),
+            Join::by_id("authors", "author"),
+        )
+        .expect("join");
+    assert_eq!(rows.len(), 5, "the page is exact: {rows:?}");
+    assert!(
+        rows.iter().all(|r| r.inner_id == "a1"),
+        "every row is the matched author"
+    );
+
+    // The unbounded join finds all 10 matches - the same rows.
+    let all = db
+        .join(Query::new("books"), Join::by_id("authors", "author"))
+        .expect("join");
+    assert_eq!(all.len(), 10, "ten matches: {all:?}");
+    let page_ids: Vec<String> = rows.iter().map(|r| r.outer_id.clone()).collect();
+    let all_ids: Vec<String> = all.iter().map(|r| r.outer_id.clone()).collect();
+    assert_eq!(
+        page_ids,
+        all_ids[..5].to_vec(),
+        "the page is the head of the unbounded join"
+    );
+
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -185,6 +185,11 @@ pub(crate) static LOCK_STATS: LockPhaseStats = LockPhaseStats {
 /// even under wide query mixes.
 const ROW_CACHE_CAP: usize = 512;
 
+/// The smallest outer window a bounded join scan pulls before it checks
+/// the page (issue #430): a tiny page still needs a useful window - the
+/// window doubles when the page is not full yet.
+const MIN_JOIN_OUTER_ROWS: usize = 256;
+
 /// Storage for [`ROW_CACHE_CAP`]: map for O(1) probes, `order` for FIFO
 /// eviction (pop oldest, insert newest).
 #[derive(Default)]
@@ -5997,38 +6002,58 @@ impl Hako {
         // outer query and applied after the join.
         let limit = query.limit.unwrap_or(usize::MAX);
         let offset = query.offset.unwrap_or(0);
+        let target = offset.saturating_add(limit);
         let mut outer_query = query;
         outer_query.limit = None;
         outer_query.offset = None;
 
-        // The outer side: materialised first, so the join never holds two
-        // shard locks at once.
-        let outer_rows = self.query_with_cancel(outer_query, cancel)?;
-
+        // The outer scan is BOUNDED (the study's rule: the outer scan may
+        // stop early - a join's limit cuts the joined rows, not the outer
+        // ones). The window starts at the page's needs and grows when the
+        // page is not full yet (some outer rows did not match): the rows
+        // already seen are skipped by id, so every outer row is joined at
+        // most once. An unbounded join (no limit) scans once.
+        let mut bound = target.max(MIN_JOIN_OUTER_ROWS);
+        let mut seen: HashSet<String> = HashSet::new();
         let mut joined: Vec<JoinRow> = Vec::new();
-        for (outer_id, outer) in outer_rows {
-            if let Some(token) = cancel {
-                token.check()?;
-            }
-            // No key, no match.
-            let Some(key) = outer.get(&join.on_outer) else {
-                continue;
-            };
-            for (inner_id, inner) in self.inner_matches(&join, key)? {
-                joined.push(JoinRow {
-                    outer_id: outer_id.clone(),
-                    outer: outer.clone(),
-                    inner_id,
-                    inner,
-                });
-                // The joined rows are the unit: stop once the page is full.
-                if joined.len() >= offset.saturating_add(limit) {
+        loop {
+            let mut q = outer_query.clone();
+            q.limit = Some(bound);
+            // The outer side: materialised first, so the join never holds
+            // two shard locks at once.
+            let outer_rows = self.query_with_cancel(q, cancel)?;
+            let exhausted = outer_rows.len() < bound;
+            for (outer_id, outer) in outer_rows {
+                if !seen.insert(outer_id.clone()) {
+                    continue; // joined in an earlier window
+                }
+                if let Some(token) = cancel {
+                    token.check()?;
+                }
+                // No key, no match.
+                let Some(key) = outer.get(&join.on_outer) else {
+                    continue;
+                };
+                for (inner_id, inner) in self.inner_matches(&join, key)? {
+                    joined.push(JoinRow {
+                        outer_id: outer_id.clone(),
+                        outer: outer.clone(),
+                        inner_id,
+                        inner,
+                    });
+                    // The joined rows are the unit: stop once the page is full.
+                    if joined.len() >= target {
+                        break;
+                    }
+                }
+                if joined.len() >= target {
                     break;
                 }
             }
-            if joined.len() >= offset.saturating_add(limit) {
+            if joined.len() >= target || exhausted {
                 break;
             }
+            bound = bound.saturating_mul(2);
         }
 
         Ok(joined.into_iter().skip(offset).take(limit).collect())
