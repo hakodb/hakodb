@@ -15,6 +15,9 @@ pub fn compact_segment(
 
     for (key, raw_value) in entries {
         let mut final_payload = raw_value.clone();
+        // The bit is only set with the `compression` feature; without it the
+        // binding stays immutable (no warning in that build).
+        #[allow(unused_mut)]
         let mut compression_bit = 0u32;
         #[cfg(not(feature = "compression"))]
         let _ = use_compression;

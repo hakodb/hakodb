@@ -293,6 +293,9 @@ pub async fn apply_replicated_batch(
 /// re-creating on every packet would restart backfills + invalidate the
 /// plan cache network-wide for zero benefit. Pure (no sockets): the mesh
 /// unit test covers the logic for all planes.
+// The sync features call it; a build without them has no caller (the
+// function stays for the feature builds, so the warning is silenced here).
+#[allow(dead_code)]
 pub(crate) fn apply_peer_index_defs(db: &Arc<Hako>, indexes: &IndexList) {
     for (col, fields) in &indexes.secondary {
         for field in fields {
