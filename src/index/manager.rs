@@ -283,7 +283,50 @@ impl IndexManager {
         }
     }
 
+    /// Drop the postings of the doc's PREVIOUS state (the secondary,
+    /// composite and FTS families). An update must not leave the old
+    /// posting behind (#438): the index-only paths (the count, the sum)
+    /// trust the posting list, so a stale entry is a wrong answer, not
+    /// only wasted work.
+    ///
+    /// The removal mirrors the insertion, virtual fields included ("id"
+    /// resolves from the key, "_time" from the metadata). The graph
+    /// traverse edges stay: they are not postings (the traverse index
+    /// has its own lifecycle).
+    pub fn unindex_document(&mut self, collection: &str, doc_id: &str, old: &HakoDoc) {
+        self.composite.remove_document(collection, doc_id, old);
+
+        if let Some(fields) = self.fts.get_mut(collection) {
+            for (field_name, index) in fields.iter_mut() {
+                if let Some(Value::String(text)) = old.get(field_name) {
+                    index.remove(text, doc_id);
+                }
+            }
+        }
+
+        if let Some(sec_map) = self.secondary.get_mut(collection) {
+            crate::index::index_key::ENC_SCRATCH.with(|scratch| {
+                let mut enc = scratch.borrow_mut();
+                for (field_name, index) in sec_map.iter_mut() {
+                    enc.clear();
+                    if field_name.as_str() == "id" {
+                        crate::index::index_key::encode_str_scalar_into(doc_id, &mut enc);
+                    } else if field_name.as_str() == "_time" {
+                        crate::index::index_key::encode_scalar_into(&Value::Int(old._time), &mut enc);
+                    } else if let Some(val) = old.get(field_name) {
+                        crate::index::index_key::encode_scalar_into(val, &mut enc);
+                    } else {
+                        continue;
+                    }
+                    index.remove(&enc, doc_id);
+                }
+            });
+        }
+    }
+
     pub fn remove_document(&mut self, collection: &str, doc_id: &str, doc: &HakoDoc) {
+        // ponytail: the delete path keeps its own removal: the virtual
+        // fields ("id"/"_time") still miss their posting there (#441).
         self.composite.remove_document(collection, doc_id, doc);
 
         if let Some(fields) = self.fts.get_mut(collection) {
