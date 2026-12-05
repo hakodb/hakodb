@@ -1464,7 +1464,7 @@ impl ParallelQueryExecutor {
             // lanes apply it over matches. Keep the legacy contract there.
             && !(matches!(plan.scan, ScanType::SortedKeys { .. })
                 && plan.offset.unwrap_or(0) > 0)
-            && crate::query::match_key::can_preverify(&plan.filters)
+            && crate::query::match_key::has_byte_safe_eq(&plan.filters)
             && Self::residual_scan_supported(&plan.scan)
     }
 
@@ -2440,7 +2440,7 @@ impl ParallelQueryExecutor {
             && !plan.has_cursor_bounds
             && (plan.order_by.is_empty() || plan.order_by_satisfied)
             && !(matches!(plan.scan, ScanType::SortedKeys { .. }) && plan.offset.unwrap_or(0) > 0)
-            && crate::query::match_key::can_preverify(&plan.filters)
+            && crate::query::match_key::has_byte_safe_eq(&plan.filters)
             && Self::residual_scan_supported(&plan.scan)
     }
 
@@ -3738,5 +3738,35 @@ mod tests {
         let mut plan = residual_plan(Vec::new());
         plan.scan_limit = Some(100);
         assert!(!ParallelQueryExecutor::residual_filter_eligible(&plan));
+    }
+
+    /// #418 (the #399 G1 round): a mixed predicate list - one byte-safe `Eq`
+    /// plus a semantic conjunct - rides the fused lane. The gate used to
+    /// refuse it, so the lane materialised every candidate.
+    #[test]
+    fn mixed_predicate_plan_is_eligible() {
+        let mut plan = residual_plan(Vec::new());
+        plan.filters.push(Filter {
+            field: "score".into(),
+            op: Operator::Gte,
+            value: crate::document::value::Value::Int(100),
+        });
+        assert!(ParallelQueryExecutor::residual_filter_eligible(&plan));
+        assert!(ParallelQueryExecutor::raw_residual_eligible(&plan));
+    }
+
+    /// Without a byte-safe `Eq` conjunct there is nothing for the byte
+    /// compare to decide, so the lane keeps the legacy path.
+    #[test]
+    fn a_plan_without_a_byte_safe_eq_still_declines() {
+        let mut plan = residual_plan(Vec::new());
+        plan.filters.clear();
+        plan.filters.push(Filter {
+            field: "score".into(),
+            op: Operator::Gte,
+            value: crate::document::value::Value::Int(100),
+        });
+        assert!(!ParallelQueryExecutor::residual_filter_eligible(&plan));
+        assert!(!ParallelQueryExecutor::raw_residual_eligible(&plan));
     }
 }

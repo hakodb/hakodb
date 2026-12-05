@@ -796,8 +796,9 @@ fn elem_match_pass(view: &HakoDocView, plan: &crate::query::plan::QueryPlan) -> 
 
 /// [`matches_filters_view`] with a pre-compiled key per predicate.
 ///
-/// Only valid when `keys` covers `plan.filters` positionally and every slot is
-/// non-empty, which the fused page lane guarantees. Semantics are those of
+/// Valid when `keys` covers `plan.filters` positionally. A slot may be
+/// **empty**: it means "no byte verdict for this conjunct" (issue #418), and
+/// the semantic comparator decides it. Semantics are those of
 /// `matches_filters_view`, with one shortcut that is safe for the admitted
 /// types (`Eq` + byte-safe value):
 ///
@@ -824,8 +825,7 @@ fn match_preverified_fields<'a, I, K>(
         for (i, f) in plan.filters.iter().enumerate() {
             if match_bufs.and_matches[i] || key != f.field.as_bytes() { continue; }
             let Some(expected) = keys.filters.get(i) else { continue };
-            if expected.is_empty() { continue; }
-            if f.op == Operator::Eq && expected.tag() == Some(tag) {
+            if !expected.is_empty() && f.op == Operator::Eq && expected.tag() == Some(tag) {
                 // Same canonical tag: byte equality IS value equality.
                 if !expected.matches(tag, data) {
                     // This occurrence is a miss, but a later duplicate field
@@ -834,6 +834,8 @@ fn match_preverified_fields<'a, I, K>(
                 }
                 match_bufs.and_matches[i] = true;
             } else if compare_raw_bytes(tag, data, &f.op, &f.value) {
+                // No byte key for this conjunct (issue #418): the semantic
+                // comparator decides it.
                 match_bufs.and_matches[i] = true;
             }
         }
