@@ -2457,15 +2457,16 @@ impl Hako {
                 BatchMutation::Put { collection, doc_id, doc } => (collection, doc_id, doc, false, false),
                 BatchMutation::Patch { collection, doc_id, updates } => {
                     let indexed = indexed_fields_cache.entry(collection.clone()).or_insert_with(|| {
-                        let mut fields = HashSet::new();
+                        // ponytail (#442): the "is this field indexed?" set is
+                        // the shared one - the secondary, the FTS, the
+                        // composite and the vector families. The old local
+                        // set left the FTS (and the vector) fields out, so a
+                        // patch to them took the in-place fast path and the
+                        // index kept the old value.
                         let mgr = self.indexes.read().unwrap();
-                        if let Some(sec) = mgr.secondary.get(&collection) {
-                            fields.extend(sec.keys().cloned());
-                        }
-                        for idx in mgr.indexes_for_collection(&collection) {
-                            fields.extend(idx.definition.fields.iter().map(|f| f.field.clone()));
-                        }
-                        fields
+                        Self::indexed_fields_for(&mgr, &collection)
+                            .into_iter()
+                            .collect()
                     });
                     if updates.iter().all(|(field, _)| !indexed.contains(field)) {
                         let shard_arc = self.get_shard(&collection)?;
