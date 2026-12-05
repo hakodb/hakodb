@@ -2729,9 +2729,19 @@ impl ParallelQueryExecutor {
         //     }
         // }
 
-        // Apply Offset/Limit to Index results early if satisfied
+        // Apply Offset/Limit to Index results early if satisfied.
+        // ponytail: the early drain may only run when every candidate IS a
+        // match (#421). With a residual filter the offset must cut over the
+        // MATCHES, not over the candidates - the decoded lane counts the
+        // matches, and the two lanes must return the same page.
         let mut docs_to_process = docs;
-        if !can_push_offset && plan.order_by_satisfied && offset_to_apply_later > 0 {
+        if !can_push_offset
+            && plan.order_by_satisfied
+            && plan.filters_satisfied_by_index
+            && plan.or_groups.is_empty()
+            && plan.elem_match.is_empty()
+            && offset_to_apply_later > 0
+        {
             let skip = offset_to_apply_later.min(docs_to_process.len());
             docs_to_process.drain(0..skip);
             offset_to_apply_later = 0;
