@@ -264,6 +264,19 @@ impl<'a> QueryBuilder<'a> {
         Ok(res.get(&format!("max_{}", field)).copied())
     }
 
+    /// Group the aggregation by `field` (issue #426). Stage 1: one field
+    /// with a secondary index.
+    pub fn group_by(mut self, field: &str) -> Self {
+        self.query.group_by.push(field.to_string());
+        self
+    }
+
+    /// The grouped count: one row per group, ordered by the group key.
+    pub fn group_count(mut self) -> Result<Vec<crate::query::query::GroupRow>> {
+        self.query.aggregations = vec![AggregateOp::Count];
+        self.db.execute_grouped_aggregation(self.query)
+    }
+
     // --- Terminal Execution Methods (Chained Mutations) ---
 
     /// Delete all documents matching this query

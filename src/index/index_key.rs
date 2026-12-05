@@ -199,6 +199,57 @@ pub fn decode_scalar_as_f64(bytes: &[u8]) -> Option<f64> {
     }
 }
 
+/// Decode a secondary-index key back into its value - the mirror of
+/// `encode_scalar_into`.
+///
+/// The Map/Array keys are a bare type tag (the index does not carry their
+/// contents), and a truncated or unknown key decodes to `None`: the caller
+/// falls back instead of guessing a value.
+pub fn decode_scalar(bytes: &[u8]) -> Option<Value> {
+    let (&tag, rest) = bytes.split_first()?;
+    match tag {
+        0 => Some(Value::Null),
+        1 => match rest.first()? {
+            0 => Some(Value::Bool(false)),
+            1 => Some(Value::Bool(true)),
+            _ => None,
+        },
+        2 => Some(Value::Int(i64::from_be_bytes(rest.get(..8)?.try_into().ok()?))),
+        3 => Some(Value::Float(f64::from_bits(u64::from_be_bytes(
+            rest.get(..8)?.try_into().ok()?,
+        )))),
+        4 => {
+            let len = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+            let s = rest.get(4..4 + len)?;
+            Some(Value::String(std::str::from_utf8(s).ok()?.to_string()))
+        }
+        5 => {
+            let len = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+            Some(Value::Binary(rest.get(4..4 + len)?.to_vec()))
+        }
+        6 => Some(Value::Timestamp(i64::from_be_bytes(rest.get(..8)?.try_into().ok()?))),
+        10 => {
+            let coll_len = *rest.first()? as usize;
+            let coll = rest.get(1..1 + coll_len)?;
+            let rest = rest.get(1 + coll_len..)?;
+            let id_len = *rest.first()? as usize;
+            let doc_id = rest.get(1..1 + id_len)?;
+            Some(Value::Reference {
+                collection: std::str::from_utf8(coll).ok()?.to_string(),
+                doc_id: std::str::from_utf8(doc_id).ok()?.to_string(),
+            })
+        }
+        11 => {
+            let offset = u64::from_be_bytes(rest.get(..8)?.try_into().ok()?);
+            let len = u32::from_be_bytes(rest.get(8..12)?.try_into().ok()?);
+            Some(Value::BlobLink { offset, len })
+        }
+        // 8 (Map) and 9 (Array) carry a bare tag - their contents are not
+        // in the key. 7 is unused.
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,5 +322,40 @@ mod tests {
         assert_equiv(0x47, b"12");
         // Unknown tag falls back.
         assert_equiv(0xFF, b"zzz");
+    }
+
+    /// The key decoder is the mirror of the key encoder: every scalar shape
+    /// survives the round trip, and a truncated key never decodes to a
+    /// value (the caller falls back).
+    #[test]
+    fn decode_scalar_round_trips() {
+        let shapes = vec![
+            Value::Null,
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Int(-42),
+            Value::Float(1.5),
+            Value::String("t01".into()),
+            Value::Binary(vec![1, 2, 3]),
+            Value::Timestamp(1234),
+            Value::Reference {
+                collection: "c".into(),
+                doc_id: "d".into(),
+            },
+            Value::BlobLink { offset: 9, len: 4 },
+        ];
+        for v in shapes {
+            let key = encode_scalar(&v);
+            assert_eq!(decode_scalar(&key), Some(v.clone()), "round trip: {v:?}");
+            for n in 0..key.len() {
+                assert!(
+                    decode_scalar(&key[..n]).is_none(),
+                    "a truncated key must not decode: {v:?} at {n}"
+                );
+            }
+        }
+        // The Map/Array keys carry only a type tag: no value, no decode.
+        assert_eq!(decode_scalar(&encode_scalar(&Value::Map(vec![]))), None);
+        assert_eq!(decode_scalar(&encode_scalar(&Value::Array(vec![]))), None);
     }
 }

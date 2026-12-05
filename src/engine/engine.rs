@@ -5752,6 +5752,84 @@ impl Hako {
         res
     }
 
+    /// A **grouped** aggregation (issue #426). Stage 1: `COUNT(*)` grouped
+    /// by a secondary-indexed field, answered from the index's posting
+    /// lists - no document is read.
+    ///
+    /// The groups come back ordered by the group key (ascending) unless the
+    /// query carries an ORDER BY on the same field; `LIMIT`/`OFFSET` apply
+    /// to the **groups**.
+    pub fn execute_grouped_aggregation(
+        &self,
+        query: Query,
+    ) -> Result<Vec<crate::query::query::GroupRow>> {
+        if !self.allowed(&query.collection, AccessOp::Query) {
+            return Err(self.deny(AccessOp::Query, &query.collection, None));
+        }
+
+        // The grouped count reads the index directly, so it must not run
+        // against a partial index (the create/recover backfill window) and
+        // it must not miss a write whose index update is still queued.
+        // Stage 1 has no scan fallback, so wait for the index (bounded) and
+        // fail closed if it does not settle.
+        self.await_index_ready(&query.collection)?;
+
+        let Some(shard_arc) = self.try_get_shard_on_disk(&query.collection)? else {
+            return Ok(Vec::new());
+        };
+        let indexes = self.indexes.read().unwrap();
+        let rows = shard_arc.read().unwrap().count_prefix("");
+
+        let is_ready = self.index_query_ready(&query.collection);
+        let vec_ready = self.vector_query_ready();
+        let plan = self.plan_for(
+            &query,
+            &indexes,
+            rows,
+            self.config.query_workers,
+            is_ready,
+            vec_ready,
+        );
+
+        let res = self.executor.execute_grouped_aggregation(
+            &indexes,
+            plan.clone(),
+            &query.aggregations,
+            &query.group_by,
+        );
+
+        self.record_audit(AuditEntry {
+            op: AccessOp::Query,
+            collection: query.collection.clone(),
+            doc_id: None,
+            ok: res.is_ok(),
+        });
+        res
+    }
+
+    /// Wait (bounded) until the collection's index may be trusted by a
+    /// query that reads it directly. The planner's fallback (a full scan)
+    /// covers the ordinary query paths; an index-only path has no
+    /// fallback, so it waits here instead of reading a partial index.
+    fn await_index_ready(&self, collection: &str) -> Result<()> {
+        if self.index_query_ready(collection) {
+            return Ok(());
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !self.index_query_ready(collection) {
+            if Instant::now() >= deadline {
+                return Err(crate::error::HakoError::QueryError(
+                    format!(
+                        "grouped aggregation: the `{collection}` index is still backfilling; \
+                         await quiescence before the grouped count"
+                    ),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
     pub fn put_subdocument(
         &self,
         col: &str,

@@ -4022,6 +4022,87 @@ pub extern "C" fn hk_query_execute_aggregation(
     })
 }
 
+/// Adds a GROUP BY field to the query (issue #426). Stage 1: one field with
+/// a secondary index.
+#[no_mangle]
+pub extern "C" fn hk_query_group_by(query: *mut HK_Query, field: *const c_char) -> i32 {
+    if query.is_null() {
+        return set_last_error_err("null query handle");
+    }
+    let field = match cstr_to_string(field) {
+        Ok(s) => s,
+        Err(e) => return set_last_error_err(e),
+    };
+    let q = unsafe { &mut *query };
+    q.query.group_by.push(field);
+    clear_last_error();
+    0
+}
+
+/// Runs a grouped aggregation and returns the groups as JSON:
+/// `[{"key":[{"field":"tenant","value":"t01"}],"values":{"count":42}}, ...]`
+/// (issue #426). Stage 1: `COUNT(*)` grouped by an indexed field.
+/// The caller frees the returned string with `hk_string_free`.
+#[no_mangle]
+pub extern "C" fn hk_query_execute_grouped_aggregation(
+    engine: *mut HK_Engine,
+    query: *const HK_Query,
+) -> *mut c_char {
+    safety_shield!(std::ptr::null_mut(), {
+        if engine.is_null() || query.is_null() {
+            set_last_error_err("null engine or query handle");
+            return std::ptr::null_mut();
+        }
+
+        let engine = unsafe { &*engine };
+        let query_wrapper = unsafe { &*query };
+
+        match engine
+            .db
+            .execute_grouped_aggregation(query_wrapper.query.clone())
+        {
+            Ok(rows) => {
+                let json: Vec<serde_json::Value> = rows
+                    .iter()
+                    .map(|row| {
+                        serde_json::json!({
+                            "key": row
+                                .key
+                                .iter()
+                                .map(|(field, value)| serde_json::json!({
+                                    "field": field,
+                                    "value": value.to_json(),
+                                }))
+                                .collect::<Vec<serde_json::Value>>(),
+                            "values": row.values,
+                        })
+                    })
+                    .collect();
+                match serde_json::to_string(&json) {
+                    Ok(json) => match CString::new(json) {
+                        Ok(c_str) => {
+                            clear_last_error();
+                            c_str.into_raw()
+                        }
+                        Err(e) => {
+                            set_last_error_err(e.to_string());
+                            std::ptr::null_mut()
+                        }
+                    },
+                    Err(e) => {
+                        set_last_error_err(e.to_string());
+                        std::ptr::null_mut()
+                    }
+                }
+            }
+            Err(e) => {
+                set_last_error_err(e.to_string());
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn hk_doc_insert_timestamp(
     doc: *mut HK_Doc,

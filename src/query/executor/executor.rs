@@ -40,6 +40,43 @@ pub fn residual_parallel_runs() -> usize {
     RESIDUAL_PARALLEL_RUNS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The group order (issue #426): the engine's type order (the same weights
+/// the filter comparator uses), then the natural order inside a type. The
+/// sort is stable, so the groups of one type keep the index's order.
+fn group_value_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (wa, wb) = (a.type_weight(), b.type_weight());
+    if wa != wb {
+        return wa.cmp(&wb);
+    }
+    match (a, b) {
+        (Value::Null, Value::Null) => Ordering::Equal,
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        (Value::Float(x), Value::Float(y)) => x.total_cmp(y),
+        (Value::Int(x), Value::Float(y)) => (*x as f64).total_cmp(y),
+        (Value::Float(x), Value::Int(y)) => x.total_cmp(&(*y as f64)),
+        (Value::String(x), Value::String(y)) => x.cmp(y),
+        (Value::Binary(x), Value::Binary(y)) => x.cmp(y),
+        (Value::Timestamp(x), Value::Timestamp(y)) => x.cmp(y),
+        (
+            Value::Reference {
+                collection: c1,
+                doc_id: i1,
+            },
+            Value::Reference {
+                collection: c2,
+                doc_id: i2,
+            },
+        ) => c1.cmp(c2).then(i1.cmp(i2)),
+        (
+            Value::BlobLink { offset: o1, len: l1 },
+            Value::BlobLink { offset: o2, len: l2 },
+        ) => o1.cmp(o2).then(l1.cmp(l2)),
+        _ => Ordering::Equal,
+    }
+}
+
 /// How many queries the covering read has answered.
 pub fn covering_read_runs() -> usize {
     COVERING_READS.load(std::sync::atomic::Ordering::Relaxed)
@@ -2424,6 +2461,102 @@ impl ParallelQueryExecutor {
         }
 
         Ok(final_results)
+    }
+
+    /// Stage 1 of the grouped aggregation (issue #426): `COUNT(*)` grouped by
+    /// a **secondary-indexed** field, answered from the posting lists - no
+    /// document is read.
+    ///
+    /// The count of a group is the number of documents that carry the group
+    /// field with that value: a document **without** the field is in no
+    /// group (the index does not hold it).
+    ///
+    /// The groups come back ordered by the group key (ascending) unless the
+    /// query carries an ORDER BY on the same field; `LIMIT`/`OFFSET` apply
+    /// to the **groups**.
+    pub fn execute_grouped_aggregation(
+        &self,
+        indexes: &IndexManager,
+        plan: QueryPlan,
+        ops: &[AggregateOp],
+        group_fields: &[String],
+    ) -> Result<Vec<crate::query::query::GroupRow>> {
+        use crate::error::HakoError;
+        let _inflight = InflightGuard::take();
+        // Stage 1: one Count, one group field, no filters. An empty op list
+        // means the grouped count (the stage 1 shape).
+        let count_only = ops.is_empty() || matches!(ops, [AggregateOp::Count]);
+        if !count_only {
+            return Err(HakoError::QueryError(
+                "grouped aggregation: stage 1 supports COUNT(*) only".into(),
+            ));
+        }
+        let Some(field) = group_fields.first() else {
+            return Err(HakoError::QueryError(
+                "grouped aggregation: no GROUP BY field".into(),
+            ));
+        };
+        if group_fields.len() > 1 {
+            return Err(HakoError::QueryError(
+                "grouped aggregation: stage 1 supports one GROUP BY field".into(),
+            ));
+        }
+        if !plan.filters.is_empty()
+            || !plan.or_groups.is_empty()
+            || !plan.elem_match.is_empty()
+        {
+            return Err(HakoError::QueryError(
+                "grouped aggregation: stage 1 supports no filters".into(),
+            ));
+        }
+        let Some(index) = indexes
+            .secondary
+            .get(&plan.collection)
+            .and_then(|m| m.get(field.as_str()))
+        else {
+            return Err(HakoError::QueryError(
+                format!("grouped aggregation: `{field}` has no secondary index"),
+            ));
+        };
+
+        // The groups: the index's posting lists.
+        let mut groups: Vec<(crate::document::value::Value, f64)> = Vec::new();
+        for (key, ids) in index.get_map() {
+            let Some(value) = crate::index::index_key::decode_scalar(key) else {
+                continue;
+            };
+            groups.push((value, ids.len() as f64));
+        }
+
+        // The order: by the group key (the default), or the query's ORDER BY
+        // on the same field.
+        let ascending = match plan.order_by.as_slice() {
+            [] => true,
+            [o] if o.field == *field => o.ascending,
+            _ => {
+                return Err(HakoError::QueryError(
+                    "grouped aggregation: stage 1 supports an ORDER BY on the group field only"
+                        .into(),
+                ))
+            }
+        };
+        groups.sort_by(|a, b| group_value_cmp(&a.0, &b.0));
+        if !ascending {
+            groups.reverse();
+        }
+
+        // LIMIT/OFFSET apply to the groups.
+        let offset = plan.offset.unwrap_or(0);
+        let limit = plan.limit.unwrap_or(usize::MAX);
+        Ok(groups
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(value, count)| crate::query::query::GroupRow {
+                key: vec![(field.clone(), value)],
+                values: [("count".to_string(), count)].into_iter().collect(),
+            })
+            .collect())
     }
 
     #[allow(clippy::type_complexity)]
