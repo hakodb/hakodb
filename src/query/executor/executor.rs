@@ -2546,6 +2546,14 @@ impl ParallelQueryExecutor {
     ) -> Result<Vec<(String, Vec<(String, Value)>)>> {
         let _inflight = InflightGuard::take();
         Self::check_cancel(cancel)?;
+        // issue #413: a zero limit asks for no rows at all. The decoded and
+        // raw lanes answer that with an empty page; this lane used to push
+        // its first winner before it checked the limit, so it answered with
+        // one row. Same query, different result, depending on the entry
+        // point - and this is the SDK/FFI path.
+        if plan.limit == Some(0) {
+            return Ok(Vec::new());
+        }
         // issue #237: ORDER BY fields must be decoded even when they are
         // outside the caller projection, otherwise the post-scan sort below
         // compares missing values. Keep the original list to prune them at
