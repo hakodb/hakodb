@@ -3975,6 +3975,84 @@ impl Hako {
         self.query_with_cancel(query, None)
     }
 
+    /// The map-style result API (issue #428): the same page as
+    /// [`Self::query`], mapped by a caller function, in one call.
+    ///
+    /// The map runs on the calling thread **after** the page is cut - the
+    /// limit/offset are applied over the scanned rows, exactly like the
+    /// projection - so the map never sees a row the caller would not get.
+    /// The map is not part of the query, the plan or the plan-cache key: a
+    /// mapped query and an unmapped one share the same plan.
+    ///
+    /// ```
+    /// use hakodb::document::value::Value;
+    /// use hakodb::engine::Hako;
+    /// use hakodb::query::query::Query;
+    ///
+    /// # fn demo(db: &Hako) -> hakodb::error::Result<()> {
+    /// // the tenant of every row, as plain strings
+    /// let tenants = db.query_mapped(Query::new("records"), |_id, doc| {
+    ///     match doc.get("tenant") {
+    ///         Some(Value::String(s)) => Some(s.clone()),
+    ///         _ => None,
+    ///     }
+    /// })?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn query_mapped<R, F>(&self, query: Query, mut f: F) -> Result<Vec<(String, R)>>
+    where
+        F: FnMut(&str, &HakoDoc) -> R,
+    {
+        Ok(self
+            .query(query)?
+            .into_iter()
+            .map(|(id, doc)| {
+                let mapped = f(&id, &doc);
+                (id, mapped)
+            })
+            .collect())
+    }
+
+    /// [`Self::query_mapped`] with a **fallible** map: the first error
+    /// aborts the query and is returned - **no partial page** (issue #428).
+    pub fn query_try_mapped<R, F>(&self, query: Query, mut f: F) -> Result<Vec<(String, R)>>
+    where
+        F: FnMut(&str, &HakoDoc) -> Result<R>,
+    {
+        let mut out = Vec::new();
+        for (id, doc) in self.query(query)? {
+            let mapped = f(&id, &doc)?;
+            out.push((id, mapped));
+        }
+        Ok(out)
+    }
+
+    /// The **projected** map (issue #428): the map sees only the projected
+    /// fields - the same selective decode the FFI/SDK path uses
+    /// ([`Self::query_projected`]).
+    ///
+    /// The rows, the order and the page are the projected query's; the map
+    /// only changes the shape of each row.
+    pub fn query_mapped_projected<R, F>(
+        &self,
+        query: Query,
+        fields: &[String],
+        mut f: F,
+    ) -> Result<Vec<(String, R)>>
+    where
+        F: FnMut(&str, &[(String, Value)]) -> R,
+    {
+        Ok(self
+            .query_projected(query, fields)?
+            .into_iter()
+            .map(|(id, values)| {
+                let mapped = f(&id, &values);
+                (id, mapped)
+            })
+            .collect())
+    }
+
     fn rebind_cached_plan(plan: &mut crate::query::plan::QueryPlan, query: &Query) {
         use std::ops::Bound;
 
