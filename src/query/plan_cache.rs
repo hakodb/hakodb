@@ -214,6 +214,9 @@ fn hash_query(q: &Query, secondary_only: &HashSet<String>) -> u64 {
     q.raw.hash(&mut h);
     for p in &q.projection { p.hash(&mut h); }
     for a in &q.aggregations { hash_agg(a, &mut h); }
+    // The GROUP BY fields (issue #426): two queries that differ only by
+    // their grouping must not share a plan.
+    for g in &q.group_by { g.hash(&mut h); }
 
     // Cursor bounds â€” these change the index range and must invalidate.
     // ponytail: tag WHICH bound is set, not just its value â€” start_at=[k]

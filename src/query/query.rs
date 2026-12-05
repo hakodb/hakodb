@@ -46,6 +46,9 @@ pub struct Query {
     pub offset: Option<usize>,
     pub projection: Vec<String>,
     pub aggregations: Vec<AggregateOp>, // Added this field
+    /// The GROUP BY fields (issue #426). Stage 1: one field with a
+    /// secondary index, counted from the posting lists.
+    pub group_by: Vec<String>,
 
     pub start_at: Option<Vec<Value>>,
     pub start_after: Option<Vec<Value>>,
@@ -80,6 +83,27 @@ pub enum AggregateOp {
     Max(String),
 }
 
+/// One group of a grouped aggregation: the group key (the field and its
+/// value) and the aggregate values of that group (issue #426).
+///
+/// ```
+/// use hakodb::query::query::GroupRow;
+/// use hakodb::document::value::Value;
+///
+/// let row = GroupRow {
+///     key: vec![("tenant".to_string(), Value::String("t01".into()))],
+///     values: [("count".to_string(), 42.0)].into_iter().collect(),
+/// };
+/// assert_eq!(row.values["count"], 42.0);
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupRow {
+    /// The group key: one `(field, value)` pair per GROUP BY field.
+    pub key: Vec<(String, Value)>,
+    /// The aggregate values: `"count"` (and, later, `"sum_<field>"` etc.).
+    pub values: std::collections::HashMap<String, f64>,
+}
+
 impl Query {
     /// Start a query on `collection` with no filters.
     pub fn new(collection: &str) -> Self {
@@ -93,6 +117,7 @@ impl Query {
             offset: None, 
             projection: Vec::new(),
             aggregations: Vec::new(), // Initialize
+            group_by: Vec::new(),
             
             start_at: None,
             start_after: None,
@@ -146,6 +171,17 @@ impl Query {
     /// (issue #420).
     pub fn where_between(self, field: &str, lo: Value, hi: Value) -> Self {
         self.where_filter(field, Operator::Between, Value::Array(vec![lo, hi]))
+    }
+
+    /// Group the aggregation by `field` (issue #426). Stage 1: one field
+    /// with a secondary index, counted from the posting lists.
+    ///
+    /// The grouped result is ordered by the group key (ascending) unless
+    /// the query carries an ORDER BY on the same field; `LIMIT`/`OFFSET`
+    /// apply to the **groups**.
+    pub fn group_by(mut self, field: &str) -> Self {
+        self.group_by.push(field.to_string());
+        self
     }
 
     /// Sort by one field. Call repeatedly for multiple keys.
