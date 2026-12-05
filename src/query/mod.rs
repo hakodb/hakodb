@@ -3,6 +3,7 @@ pub mod composite_planner;
 pub mod executor;
 pub mod field_stats;
 pub mod filter;
+pub mod join;
 pub mod order;
 pub mod plan;
 pub mod match_key;

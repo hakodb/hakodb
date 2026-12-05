@@ -277,6 +277,12 @@ impl<'a> QueryBuilder<'a> {
         self.db.execute_grouped_aggregation(self.query)
     }
 
+    /// The keyed join (issue #430): the outer query joined with the inner
+    /// collection. The LIMIT/OFFSET count the **joined** rows.
+    pub fn join_rows(self, join: crate::query::join::Join) -> Result<Vec<crate::query::join::JoinRow>> {
+        self.db.join(self.query, join)
+    }
+
     // --- Terminal Execution Methods (Chained Mutations) ---
 
     /// Delete all documents matching this query
