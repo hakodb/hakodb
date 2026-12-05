@@ -408,6 +408,7 @@ fn parse_filter_op(name: &str) -> Result<Operator, String> {
         "array_contains_any" => Operator::ArrayContainsAny,
         "array_all_eq" => Operator::ArrayAllEq,
         "not_in" => Operator::NotIn,
+        "between" => Operator::Between,
         other => return Err(format!("unknown filter op `{other}`")),
     })
 }
@@ -7786,6 +7787,41 @@ pub extern "C" fn hk_query_where_in(
         op: Operator::In,
         value: Value::Array(array_inner.items),
     });
+    0
+}
+
+/// Adds a BETWEEN filter: `lo <= field <= hi` (inclusive on both ends).
+/// The bounds ride in an HK_Array of exactly two items (the shape
+/// `hk_query_where_in` uses).
+/// This takes ownership of the HK_Array and frees it.
+#[no_mangle]
+pub extern "C" fn hk_query_where_between(
+    query: *mut HK_Query,
+    field: *const c_char,
+    bounds: *mut HK_Array,
+) -> i32 {
+    if query.is_null() || bounds.is_null() {
+        return -1;
+    }
+    let f = match cstr_to_string(field) {
+        Ok(v) => v,
+        Err(e) => return set_last_error_err(e),
+    };
+
+    // Take the items from the FFI array and destroy the handle
+    let array_inner = unsafe { Box::from_raw(bounds) };
+    let mut items = array_inner.items;
+    if items.len() != 2 {
+        return set_last_error_err("between requires exactly two bounds");
+    }
+    let hi = items.pop().expect("two bounds");
+    let lo = items.pop().expect("two bounds");
+
+    let q = unsafe { &mut *query };
+    q.query = q
+        .query
+        .clone()
+        .where_filter(&f, Operator::Between, Value::Array(vec![lo, hi]));
     0
 }
 

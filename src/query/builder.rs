@@ -135,6 +135,13 @@ impl<'a> QueryBuilder<'a> {
         self.where_filter(field, Operator::Gt, value)
     }
 
+    /// Two-sided range: `lo <= field <= hi`, inclusive on both ends
+    /// (issue #420). The bounds ride as one `Between` filter and are
+    /// desugared into the two range filters the planner already knows.
+    pub fn where_between(self, field: &str, lo: impl Into<Value>, hi: impl Into<Value>) -> Self {
+        self.where_filter(field, Operator::Between, Value::Array(vec![lo.into(), hi.into()]))
+    }
+
     /// KNN filter: `query` f32s ride the filter as LE Binary (same carrier
     /// as stored embeddings); k rides `.limit(k)`.
     pub fn where_near(self, field: &str, query: &[f32]) -> Self {

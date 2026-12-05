@@ -54,6 +54,12 @@ pub enum Operator {
     /// `depth` bound). Same contract as Near: only the Traverse scan
     /// evaluates it, every other path answers false (fail-closed).
     Traverse,
+    /// Two-sided range: `lo <= value <= hi`, inclusive on both ends (issue
+    /// #420). The bounds ride in `Filter.value` as `Value::Array([lo, hi])`
+    /// (`Value` has no tuple variant, and the operator tells this carrier
+    /// apart from `In`'s). Appended last: same discriminant rule as
+    /// `Near`/`Traverse`.
+    Between,
 }
 
 /// How the filters in a group are combined.
@@ -141,6 +147,15 @@ pub fn compare_values(a: &Value, op: &Operator, b: &Value) -> bool {
             } else {
                 false
             };
+        }
+        // #420: the bounds pair - `lo <= value <= hi`, with the same
+        // comparator the two range filters use (so the cross-type numeric
+        // rule and the Null type-weight rule are the existing ones). A
+        // malformed bounds value fails closed.
+        Operator::Between => {
+            let Value::Array(bounds) = b else { return false };
+            let [lo, hi] = bounds.as_slice() else { return false };
+            return compare_values(a, &Operator::Gte, lo) && compare_values(a, &Operator::Lte, hi);
         }
         _ => {} // Fall through to standard comparisons
     }
@@ -306,6 +321,7 @@ fn eval_ordering(ord: Ordering, op: &Operator) -> bool {
         // verifies everything itself and marks the plan satisfied) may
         // produce rows for it. Any re-verification path answers false.
         // Traverse identical: only the Traverse scan evaluates it.
-        | Operator::Near | Operator::Traverse => false,
+        // Between identical: it is answered by the bounds pair above.
+        | Operator::Near | Operator::Traverse | Operator::Between => false,
     }
 }

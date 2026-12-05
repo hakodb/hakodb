@@ -284,7 +284,46 @@ fn hash_filter_value(
             return;
         }
     }
+    // #420: the Between bounds ride in an Array, and the plan embeds the
+    // filter values - two Between filters with different bounds must never
+    // share a plan (the same rule as Near/Traverse). The array's contents
+    // are hashed, not just its discriminant.
+    if matches!(op, crate::query::filter::Operator::Between) {
+        if let crate::document::value::Value::Array(bounds) = v {
+            13u8.hash(h);
+            bounds.len().hash(h);
+            for b in bounds {
+                hash_value_deep(b, h);
+            }
+            return;
+        }
+    }
     hash_value(v, h);
+}
+
+/// `hash_value` hashes an Array/Map by discriminant only (the plan shape
+/// does not depend on the contents). The Between bounds need the contents:
+/// a recursive hash of the value.
+fn hash_value_deep(v: &crate::document::value::Value, h: &mut DefaultHasher) {
+    use crate::document::value::Value;
+    match v {
+        Value::Array(items) => {
+            14u8.hash(h);
+            items.len().hash(h);
+            for i in items {
+                hash_value_deep(i, h);
+            }
+        }
+        Value::Map(pairs) => {
+            15u8.hash(h);
+            pairs.len().hash(h);
+            for (k, vv) in pairs {
+                k.hash(h);
+                hash_value_deep(vv, h);
+            }
+        }
+        other => hash_value(other, h),
+    }
 }
 
 fn hash_agg(a: &crate::query::query::AggregateOp, h: &mut DefaultHasher) {
