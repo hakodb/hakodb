@@ -20,6 +20,7 @@ use crate::index::service::IndexingService;
 use crate::index::storage::index_storage::IndexStorage;
 use crate::index::traverse::TraverseSpec;
 use crate::query::executor::executor::ParallelQueryExecutor;
+use crate::query::join::{Join, JoinRow};
 use crate::query::plan_cache::PlanCache;
 use crate::query::query::Query;
 use crate::query::builder::Collection;
@@ -5850,7 +5851,11 @@ impl Hako {
         // it must not miss a write whose index update is still queued.
         // Stage 1 has no scan fallback, so wait for the index (bounded) and
         // fail closed if it does not settle.
-        self.await_index_ready(&query.collection)?;
+        self.await_index_ready(
+            &query.collection,
+            "grouped aggregation: the index is still backfilling; \
+             await quiescence before the grouped count",
+        )?;
 
         let Some(shard_arc) = self.try_get_shard_on_disk(&query.collection)? else {
             return Ok(Vec::new());
@@ -5889,7 +5894,7 @@ impl Hako {
     /// query that reads it directly. The planner's fallback (a full scan)
     /// covers the ordinary query paths; an index-only path has no
     /// fallback, so it waits here instead of reading a partial index.
-    fn await_index_ready(&self, collection: &str) -> Result<()> {
+    fn await_index_ready(&self, collection: &str, err_msg: &str) -> Result<()> {
         if self.index_query_ready(collection) {
             return Ok(());
         }
@@ -5898,14 +5903,173 @@ impl Hako {
             if Instant::now() >= deadline {
                 return Err(crate::error::HakoError::QueryError(
                     format!(
-                        "grouped aggregation: the `{collection}` index is still backfilling; \
-                         await quiescence before the grouped count"
+                        "{}: the `{collection}` index is still backfilling; \
+                         await quiescence before the query",
+                        err_msg
                     ),
                 ));
             }
             std::thread::sleep(Duration::from_millis(1));
         }
         Ok(())
+    }
+
+    /// A **keyed join** between two collections (issue #430): the outer row's
+    /// field is looked up in the inner collection - by the inner document's
+    /// id, or by an inner field with a secondary index.
+    ///
+    /// The semantics:
+    /// * **inner join**: only the matched pairs are returned (the SQL
+    ///   default); an outer row with no inner match contributes no row;
+    /// * the **LIMIT/OFFSET count the joined rows**, not the outer rows (the
+    ///   outer query's limit/offset are taken over the joined rows);
+    /// * the order is the outer query's order (the inner rows of one outer
+    ///   row follow the index's posting-list order);
+    /// * the key is **byte-exact** (the same encoded key as the secondary
+    ///   index): a stored `Int` and a `"7"` string do not match.
+    ///
+    /// **The consistency model**: each inner read sees the current state -
+    /// the inner side may change between two outer rows (a torn view). The
+    /// engine has no multi-collection read snapshot; a consistent view is a
+    /// separate feature.
+    ///
+    /// The outer rows are materialised first (the outer shard's lock is
+    /// released), then the inner reads happen one at a time: a join never
+    /// holds two shard locks at once.
+    pub fn join(&self, query: Query, join: Join) -> Result<Vec<JoinRow>> {
+        self.join_with_cancel(query, join, None)
+    }
+
+    /// [`Self::join`] with cooperative cancellation: the token is checked
+    /// before the outer scan and before every inner read.
+    pub fn join_with_cancel(
+        &self,
+        query: Query,
+        join: Join,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Vec<JoinRow>> {
+        if !self.allowed(&join.collection, AccessOp::Query) {
+            return Err(self.deny(AccessOp::Query, &join.collection, None));
+        }
+
+        // The outer side must be a plain row query: an aggregate or a
+        // grouped count has no rows to join.
+        if !query.aggregations.is_empty() || !query.group_by.is_empty() {
+            return Err(crate::error::HakoError::QueryError(
+                "join: the outer query must not carry an aggregate or a GROUP BY".into(),
+            ));
+        }
+        // The outer projection must keep the join key - the projection
+        // drops the fields the caller did not ask for, and a dropped key
+        // would silently turn every row into a non-match.
+        if !query.projection.is_empty() && !query.projection.contains(&join.on_outer) {
+            return Err(crate::error::HakoError::QueryError(format!(
+                "join: the outer query's projection must include the join key `{}`",
+                join.on_outer
+            )));
+        }
+
+        // The inner side must be keyed: a join on an inner field without an
+        // index would be a cross product in disguise.
+        if !join.on_inner.is_empty() {
+            let has_index = self
+                .indexes
+                .read()
+                .unwrap()
+                .secondary
+                .get(&join.collection)
+                .is_some_and(|m| m.contains_key(&join.on_inner));
+            if !has_index {
+                return Err(crate::error::HakoError::QueryError(format!(
+                    "join: the inner collection `{}` has no secondary index on `{}`",
+                    join.collection, join.on_inner
+                )));
+            }
+            // The index must be ready: a partial index would answer with
+            // missing inner rows.
+            self.await_index_ready(
+                &join.collection,
+                "join: the inner index is still backfilling",
+            )?;
+        }
+
+        // The limit/offset count the JOINED rows: they are taken off the
+        // outer query and applied after the join.
+        let limit = query.limit.unwrap_or(usize::MAX);
+        let offset = query.offset.unwrap_or(0);
+        let mut outer_query = query;
+        outer_query.limit = None;
+        outer_query.offset = None;
+
+        // The outer side: materialised first, so the join never holds two
+        // shard locks at once.
+        let outer_rows = self.query_with_cancel(outer_query, cancel)?;
+
+        let mut joined: Vec<JoinRow> = Vec::new();
+        for (outer_id, outer) in outer_rows {
+            if let Some(token) = cancel {
+                token.check()?;
+            }
+            // No key, no match.
+            let Some(key) = outer.get(&join.on_outer) else {
+                continue;
+            };
+            for (inner_id, inner) in self.inner_matches(&join, key)? {
+                joined.push(JoinRow {
+                    outer_id: outer_id.clone(),
+                    outer: outer.clone(),
+                    inner_id,
+                    inner,
+                });
+                // The joined rows are the unit: stop once the page is full.
+                if joined.len() >= offset.saturating_add(limit) {
+                    break;
+                }
+            }
+            if joined.len() >= offset.saturating_add(limit) {
+                break;
+            }
+        }
+
+        Ok(joined.into_iter().skip(offset).take(limit).collect())
+    }
+
+    /// The inner rows for one join key (issue #430): the inner document's
+    /// id, or the inner side's posting list for an indexed field.
+    fn inner_matches(&self, join: &Join, key: &Value) -> Result<Vec<(String, HakoDoc)>> {
+        let mut out: Vec<(String, HakoDoc)> = Vec::new();
+        if join.on_inner.is_empty() {
+            // The inner side is keyed by its document id: the key must be
+            // the id string (byte-exact, like every other lookup).
+            let Value::String(id) = key else {
+                return Ok(out);
+            };
+            if let Some(doc) = self.get(&join.collection, id)? {
+                out.push((id.clone(), doc));
+            }
+        } else {
+            // The inner side is keyed by an indexed field: the posting list.
+            let encoded = crate::index::index_key::encode_scalar(key);
+            let ids = {
+                let indexes = self.indexes.read().unwrap();
+                indexes.lookup_secondary(&join.collection, &join.on_inner, &encoded)
+            };
+            if let Some(ids) = ids {
+                for id in ids {
+                    let Some(doc) = self.get(&join.collection, &id)? else {
+                        continue; // deleted between the index read and the fetch
+                    };
+                    out.push((id.to_string(), doc));
+                }
+            }
+        }
+        // The caller asked for a few inner fields: drop the rest.
+        if !join.fields.is_empty() {
+            for (_, doc) in out.iter_mut() {
+                crate::document::value::prune_fields_owned(&mut doc.fields, &join.fields);
+            }
+        }
+        Ok(out)
     }
 
     pub fn put_subdocument(
