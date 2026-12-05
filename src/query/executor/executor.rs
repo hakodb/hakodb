@@ -2853,7 +2853,13 @@ impl ParallelQueryExecutor {
                 for order in &plan.order_by {
                     let cmp = match order.field.as_str() {
                         "id" => id_a.cmp(id_b),
-                        "_time" => { /* handle time if projected */ id_a.cmp(id_b) } // Placeholder
+                        // issue #412: `_time` is a header pseudo-field the
+                        // decoder emits into the projection when the query
+                        // orders by it (the ORDER BY fields are added to the
+                        // projection above), so the generic lookup below
+                        // finds it. This arm used to compare the id - a
+                        // placeholder - so the projected path sorted by id
+                        // while the decoded path sorted by time.
                         _ => {
                             let av = fields_a.iter().find(|(k, _)| k == &order.field).map(|(_, v)| v);
                             let bv = fields_b.iter().find(|(k, _)| k == &order.field).map(|(_, v)| v);
