@@ -10696,3 +10696,93 @@ mod columnar_snapshot_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod grouped_aggregation_tests {
+    use super::*;
+    use crate::config::DurabilityMode;
+    use crate::query::query::Query;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn dir() -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!("hako-grouped-gate-{nanos}"));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// #453: the grouped count answers from the index's posting lists, so it
+    /// must not answer while an index update is in flight - the posting list
+    /// can still carry a document's PREVIOUS group.
+    ///
+    /// The gate is the per-collection pending counter (#444 V2): the write
+    /// path raises it before the write returns, and the grouped count waits
+    /// for it to settle. The counter is raised here by hand, so the window is
+    /// deterministic (the worker would apply the op too fast to catch).
+    #[test]
+    fn the_grouped_count_waits_for_a_pending_index_op() {
+        let d = dir();
+        let db = Arc::new(
+            Hako::open(
+                &d,
+                HakoConfig {
+                    durability_mode: DurabilityMode::Manual,
+                    background_maintenance: false,
+                    ..Default::default()
+                },
+            )
+            .expect("open"),
+        );
+        for i in 0..40 {
+            let mut doc = HakoDoc::default();
+            doc.insert("tenant", Value::String(format!("t{:02}", i % 4)));
+            db.put_owned("records", &format!("r{i:02}"), doc).expect("put");
+        }
+        db.create_index("records", "tenant").expect("index");
+        assert!(db.await_quiescent(Duration::from_secs(30)), "quiescence");
+
+        // Warm up the query path (the first call pays the plan/shard setup).
+        let warm = db
+            .execute_grouped_aggregation(Query::new("records").group_by("tenant"))
+            .expect("grouped");
+        assert_eq!(warm.len(), 4, "the four tenants");
+
+        // The gate's input: the collection's pending index ops.
+        let pending = {
+            let mut map = db.index_inflight_by_collection.write().unwrap();
+            Arc::clone(
+                map.entry("records".to_string())
+                    .or_insert_with(|| Arc::new(std::sync::atomic::AtomicUsize::new(0))),
+            )
+        };
+        pending.store(1, Ordering::Release);
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let db2 = Arc::clone(&db);
+        let handle = std::thread::spawn(move || {
+            started_tx.send(()).expect("started");
+            db2.execute_grouped_aggregation(Query::new("records").group_by("tenant"))
+        });
+        started_rx.recv().expect("the query thread starts");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !handle.is_finished(),
+            "the grouped count must wait for the pending index op instead of \
+             answering from the posting lists"
+        );
+
+        // The op settles: the count answers.
+        pending.store(0, Ordering::Release);
+        let rows = handle.join().expect("join").expect("grouped");
+        assert_eq!(rows.len(), 4, "the four tenants");
+        let total: f64 = rows.iter().map(|r| r.values["count"]).sum();
+        assert_eq!(total, 40.0, "every document is in a group");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
