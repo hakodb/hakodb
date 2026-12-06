@@ -154,6 +154,47 @@ fn a_deleted_doc_leaves_no_field_posting() {
     );
 }
 
+/// A secondary index on a **virtual field**, created AFTER the docs, must
+/// still find them (#446): the create-time backfill filtered the documents
+/// with `doc.get(field)`, but the virtual fields are not doc fields - they
+/// resolve from the key and the metadata. The filter dropped every
+/// document, so the index came up empty (the live write path had it right
+/// for the docs written after the index).
+#[test]
+fn a_virtual_field_index_created_after_the_docs_finds_them() {
+    let d = dir("virtual-backfill");
+    let db = open(&d);
+    db.put("records", "r2", &doc_with("mango")).expect("put");
+    settle(&db);
+    let time = db.get("records", "r2").expect("get").expect("live")._time;
+
+    // The indexes come AFTER the docs: the backfill must carry them.
+    db.create_index("records", "id").expect("index");
+    db.create_index("records", "_time").expect("index");
+    settle(&db);
+
+    assert_eq!(
+        count(&db, "id", Value::String("r2".into())),
+        1.0,
+        "the backfill must index the doc under its id"
+    );
+    assert_eq!(
+        count(&db, "_time", Value::Int(time)),
+        1.0,
+        "the backfill must index the doc under its _time"
+    );
+    assert_eq!(
+        ids(&db, "id", Value::String("r2".into())),
+        vec!["r2".to_string()],
+        "the row path must find the doc too"
+    );
+    assert_eq!(
+        ids(&db, "_time", Value::Int(time)),
+        vec!["r2".to_string()],
+        "the row path must find the doc under its _time too"
+    );
+}
+
 /// A reopened database must not resurrect the posting either (the RAM
 /// index snapshot carries the in-memory postings).
 #[test]
