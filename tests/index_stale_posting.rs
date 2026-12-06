@@ -416,3 +416,87 @@ fn a_secondary_backfill_does_not_index_a_stale_state() {
         "the moved docs must be found under their current value"
     );
 }
+
+/// #461: the **lazy collection load** (`start_collection_load`) must index
+/// the CURRENT state of a document - the same race as #444 and #459, in the
+/// lazy-load path.
+///
+/// The load backfills the RAM indexes from a pointer snapshot, so a write
+/// that lands while it runs leaves the snapshot pointing at the document's
+/// PREVIOUS bytes. The backfill then inserts the OLD posting - and that
+/// posting outlives the write (the worker's op ran before it), so the
+/// query answers with a row that moved away.
+#[test]
+fn a_lazy_load_does_not_index_a_stale_state() {
+    let d = dir("lazy-load-race");
+    // Phase 1: the seed + the index (the collection is not lazy yet).
+    {
+        let db = open(&d);
+        let mut batch = Vec::new();
+        for i in 0..4000 {
+            batch.push(hakodb::engine::BatchMutation::Put {
+                collection: "records".into(),
+                doc_id: format!("d{:05}", i),
+                doc: doc_with("mango", i as i64),
+            });
+        }
+        db.write_batch(batch).expect("batch");
+        db.create_index("records", "name").expect("index");
+        settle(&db);
+    }
+
+    // Phase 2: the collection is lazy, so the reopen leaves it unloaded and
+    // the RAM indexes empty.
+    let db = Hako::open(
+        &d,
+        HakoConfig {
+            durability_mode: DurabilityMode::Manual,
+            lazy_collections: vec!["records".to_string()],
+            ..Default::default()
+        },
+    )
+    .expect("open");
+    assert!(db.is_lazy_unloaded("records"), "the collection must be lazy");
+    assert!(db.start_collection_load("records").expect("start"));
+
+    // A batch of writes lands while the load is still running: the docs
+    // move from "mango" to "apple". The docs are spread over the load's
+    // processing order, so the backfill reads at least one of them AFTER
+    // its write.
+    let moved: Vec<String> = (0..50).map(|i| format!("d{:05}", i * 37)).collect();
+    let mut batch = Vec::new();
+    for id in &moved {
+        batch.push(hakodb::engine::BatchMutation::Put {
+            collection: "records".into(),
+            doc_id: id.clone(),
+            doc: doc_with("apple", 1),
+        });
+    }
+    db.write_batch(batch).expect("batch");
+
+    settle(&db);
+
+    let mango = ids(&db, "name", Operator::Eq, Value::String("mango".into()));
+    assert_eq!(
+        mango.len(),
+        3950,
+        "the moved docs must not answer under the old value"
+    );
+    assert!(
+        !mango.iter().any(|id| moved.contains(id)),
+        "the stale posting must not return the row that moved away"
+    );
+    assert_eq!(
+        count(&db, "name", Value::String("mango".into())),
+        3950.0,
+        "the index-only count must not count the moved docs"
+    );
+    let mut apple = ids(&db, "name", Operator::Eq, Value::String("apple".into()));
+    apple.sort();
+    let mut expected = moved.clone();
+    expected.sort();
+    assert_eq!(
+        apple, expected,
+        "the moved docs must be found under their current value"
+    );
+}

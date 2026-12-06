@@ -2159,20 +2159,32 @@ impl Hako {
                     let storage = shard_arc.read().unwrap();
                     for (key, ptr) in chunk {
                         if let Ok(Some(bytes)) = storage.read_pointer_internal(ptr, false) {
-                            resolved_docs.push((key.clone(), bytes));
+                            resolved_docs.push((key.clone(), ptr.clone(), bytes));
                         }
                     }
                 }
                 let mut decoded_docs = Vec::new();
-                for (doc_id, bytes) in &resolved_docs {
+                for (doc_id, ptr, bytes) in &resolved_docs {
                     if let Some(doc) = HakoDoc::decode_projected(bytes, &wanted) {
-                        decoded_docs.push((doc_id.as_str(), doc));
+                        decoded_docs.push((doc_id.as_str(), ptr, doc));
                     }
                 }
                 {
                     let mut mgr = idx_mgr.write().unwrap();
+                    // #461: a document may have been rewritten while the
+                    // backfill was reading it. Its index op carries the
+                    // CURRENT state, so the backfill must not re-insert the
+                    // old one: a stale posting outlives the write and
+                    // answers queries with a row that moved away. The
+                    // pointer check runs under the index lock, so it cannot
+                    // race the op application (the worker takes the same
+                    // lock) - the same shape as #444 and #459.
+                    {
+                        let storage = shard_arc.read().unwrap();
+                        decoded_docs.retain(|(key, ptr, _)| storage.pointer_is_current(key, ptr));
+                    }
                     let refs: Vec<(&str, &HakoDoc)> =
-                        decoded_docs.iter().map(|(id, d)| (*id, d)).collect();
+                        decoded_docs.iter().map(|(id, _, d)| (*id, d)).collect();
                     IndexingService::backfill_secondary(&mut mgr, &collection, refs.iter().copied());
                     IndexingService::backfill_fts(&mut mgr, &collection, refs.iter().copied());
                     IndexingService::backfill_composite(&mut mgr, &collection, refs.iter().copied());
