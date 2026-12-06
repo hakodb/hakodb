@@ -273,6 +273,41 @@ fn the_grouped_count_works_through_the_ffi() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// #453: the grouped count answers from the posting lists, so it must not
+/// answer while an index update is in flight.
+///
+/// A write that moves a document from one group to another returns Ok
+/// before the worker applies its index op - the posting list still says
+/// the OLD group. The grouped count must wait for the pending op (the
+/// engine's index-readiness gate) instead of counting the document in the
+/// group it just left.
+#[test]
+fn the_grouped_count_follows_a_write_that_moves_a_document() {
+    let d = dir("pending");
+    let db = open(&d);
+
+    // r0000 moves from t01 to t03. NO quiescence wait.
+    let mut moved = HakoDoc::default();
+    moved.insert("key", Value::String("0000000000".into()));
+    moved.insert("tenant", Value::String("t03".into()));
+    moved.insert("score", Value::Int(0));
+    db.put("records", "r0000", &moved).expect("put");
+
+    let rows = group_count(&db, Query::new("records").group_by("tenant"));
+    assert_eq!(
+        counted(&rows),
+        vec![
+            ("t01".to_string(), 9.0),
+            ("t02".to_string(), 10.0),
+            ("t03".to_string(), 11.0),
+            ("t04".to_string(), 10.0),
+        ],
+        "the moved document must be counted in its NEW group only"
+    );
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The grouping key is part of the plan-cache key: two queries that differ
 /// only by their GROUP BY must not share a plan.
 #[test]
