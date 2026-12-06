@@ -2,6 +2,100 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.25.5 - The stale-index family closes: the postings, the composite scan, the virtual backfill
+
+Five rounds, no change to the FFI/ABI (the generated `hakodb.h` is
+byte-identical), no change to the document format (v5 only), no change to
+the query results.
+
+**The bug fixes** (each one on its own PR, each one with its own
+measurement)
+
+- **The delete path left the virtual-field postings behind** (#441) -
+  `IndexManager::remove_document` removed the posting of the doc's
+  **fields** with `doc.get(field_name)`, but the virtual fields ("id",
+  "_time") are not doc fields: the insert path resolves them from the key
+  and the metadata. The deleted doc kept its posting and the **index-only
+  aggregation** (which counts the posting list without reading the
+  documents) counted a doc that no longer exists. The removal now
+  delegates to the shared `unindex_document` helper, which resolves the
+  virtual fields on both sides.
+- **A patch to an FTS field never re-indexed the document** (#442) - the
+  write path has two patch shapes: the fast path (the patched fields are
+  not indexed -> the doc is patched in place) and the slow path (an
+  indexed field is patched -> the doc is merged and re-indexed). The "is
+  this field indexed?" set was built locally and missed the **FTS** family
+  (and the vector family), so a patch to an FTS field took the fast path:
+  the inverted index never learned the new text and the document became
+  unfindable. The set is now the shared `Hako::indexed_fields_for`.
+- **The sync-apply paths did not carry the old state** (#443) - the
+  index-update op carries the doc's PREVIOUS state so the worker can drop
+  the old postings. The local write path captured it under the shard write
+  lock; the **sync-apply** paths (`cloud_sync.rs`, `sync_core.rs`) did
+  not, so a replicated put that replaced a local doc left the old posting
+  behind. Both paths capture the replaced bytes under the shard write lock
+  now.
+- **The composite index scan returned a stale row** (#444) - the scan
+  **trusts the tree**, so a composite key that still carries the
+  document's OLD value answered a query with a row that moved away. The
+  create-time backfill made the window permanent: it reads the documents
+  through a pointer **snapshot**, so a write that lands while it runs
+  leaves the snapshot pointing at the document's previous bytes, and the
+  backfill inserts the old key - a key that outlives the write. Three
+  parts now: the backfill indexes the **current** state (it re-checks the
+  pointer under the index lock), the index op is queued **inside** the
+  shard write lock (the pending counter is raised before the new document
+  is visible), and the scan verifies the row it returns **while an index
+  update is in flight** (the per-collection counter rides on the plan).
+  The budget counts the **verified** rows, so a stale entry costs a
+  fetch, never a wrong row and never a short page. The paths that answer
+  from the index without reading the row (the covering scan, the
+  index-only aggregation) refuse to answer while an update is in flight.
+- **A secondary index on a virtual field came up empty** (#446) - the
+  create-time backfill filtered the documents with `doc.get(field)`, but
+  the virtual fields are not doc fields, so the filter dropped every
+  document. The filter now lets them through (the shared backfill helper
+  already resolves them the same way the insert path does).
+
+**The test races** (each one on its own PR)
+
+- **#447** - `tests/index_routing.rs::filter_eq_rides_secondary_index_when_ready`
+  waited for the **backfill** to drain, but the planner's readiness gate
+  needs three things (`indexes_ready`, no backfill, no pending index ops).
+  Under the full-suite load the assertion could run while the worker still
+  held pending ops, and the planner took its not-ready fallback. The test
+  now waits for the engine's own contract (`await_quiescent`).
+- **#450** - the two `util::log` tests share the **global** sink and race
+  each other (Cargo runs a binary's tests in parallel). One test now owns
+  the sink end to end.
+
+**The evidence**
+
+- The lane parity, every round: the checksums are identical on both
+  sides, every lane inside the noise (the widest is the write lane, the
+  box's known bimodal lane). The **composite query lane** - the one the
+  #444 round touches - is 1.00x warm and 1.04x cold (a 13% CV: noise),
+  and the **index_build** lane - the one the #446 round touches - is
+  1.00x warm and 1.00x cold.
+- The #444 round: the create-time backfill race on the base returns 4000
+  rows where there are 3999 (the stale key answers); the fix returns
+  3999. An **unconditional** per-row verification was measured and
+  rejected: +59% on the composite lane, so the verification runs only
+  while an index update is actually in flight (one atomic load per row
+  in the steady state).
+- The #446 round: on the base an index on "id" created after the docs
+  comes up **empty** - the count is 0 instead of 1 and the row path
+  returns **no rows** for a document that exists and matches.
+- The full test suite green on every round (607 tests; the known flakes -
+  the cloud-sync room choice, the clock blackhole, the quickwins drop, the
+  traverse edge walk - are pre-existing) and `cargo clippy --all-targets`
+  with zero warnings on every round.
+
+**The one source-level note**: `QueryPlan` (a public struct with
+all-public fields) gains the `index_pending` field. An external
+struct-literal construction of `QueryPlan` must add it; nothing in the
+crate, the FFI or the SDKs constructs one.
+
 ### v0.25.4 - The query gaps close: Between, GROUP BY, the map-style API, the keyed join
 
 Twelve rounds, no breaking change, no change to the document format (v5
