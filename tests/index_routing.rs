@@ -41,17 +41,16 @@ fn seed(db: &Hako, n: usize) {
 }
 
 fn wait_quiescent(db: &Hako) {
-    let t0 = std::time::Instant::now();
-    loop {
-        if db.quiescence_status().index_backfills == 0 {
-            return;
-        }
-        assert!(
-            t0.elapsed() < std::time::Duration::from_secs(60),
-            "backfill never drains"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    // #447: the planner's readiness gate needs THREE things, not one:
+    // `indexes_ready`, no backfill in flight AND no pending index ops
+    // (the seed queues 1000 puts for the worker). The old wait watched
+    // only the backfill counter, so the assertion could run while the
+    // worker still held pending ops - the planner then took its
+    // not-ready fallback (FullCollection) and the test failed.
+    assert!(
+        db.await_quiescent(std::time::Duration::from_secs(60)),
+        "the engine never went quiescent"
+    );
 }
 
 fn tenant_q() -> Query {
