@@ -51,8 +51,11 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    // The sink is GLOBAL state and Cargo runs a binary's tests in parallel:
+    // two tests touching it race (one clears the sink while the other
+    // expects it). One test owns the global sink end to end.
     #[test]
-    fn callback_receives_messages() {
+    fn the_sink_receives_messages_and_nothing_is_silent_by_default() {
         static HIT: AtomicUsize = AtomicUsize::new(0);
         extern "Rust" fn sink(_msg: &str) {
             HIT.fetch_add(1, Ordering::Relaxed);
@@ -62,16 +65,14 @@ mod tests {
         info("world");
         set_sink(None);
         assert_eq!(HIT.load(Ordering::Relaxed), 2);
-    }
 
-    #[test]
-    fn silent_by_default() {
-        // We can't assert "no print to stderr" without capturing it, but we
-        // CAN assert that disabling the sink leaves CALLBACK null and STDERR
-        // off — info() then becomes a no-op.
+        // No sink and stderr off: info() is a no-op. We can't assert "no
+        // print to stderr" without capturing it, but we CAN assert that
+        // disabling the sink leaves CALLBACK null and STDERR off.
         disable_stderr();
         set_sink(None);
         info("should be silent"); // would panic on a test runner that fails
                                    // on stderr noise, but Cargo doesn't.
+        assert_eq!(HIT.load(Ordering::Relaxed), 2);
     }
 }
