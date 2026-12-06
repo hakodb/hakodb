@@ -2296,16 +2296,14 @@ impl Hako {
         // Scan with the shard lock only; it is released before the index
         // lock is taken. The pointer travels with the bytes: the pointer
         // is the "the document changed" signal (#444).
-        let mut data = Vec::new();
-        let mut ptrs = HashMap::new();
+        let mut rows: Vec<(String, Vec<u8>, Pointer)> = Vec::new();
         {
             let storage = shard_arc.read().unwrap();
             // ponytail: same scan-decode-index shape as recovery STEP C
             // (encrypted bytes fail decode and are skipped there too).
-            for (key, ptr) in storage.get_physical_index_snapshot() {
-                if let Ok(Some(bytes)) = storage.read_pointer_internal(&ptr, true) {
-                    ptrs.insert(key.clone(), ptr);
-                    data.push((key, bytes));
+            for (key, ptr) in storage.index.iter() {
+                if let Ok(Some(bytes)) = storage.read_pointer_internal(ptr, true) {
+                    rows.push((key.clone(), bytes, ptr.clone()));
                 }
             }
         }
@@ -2322,14 +2320,15 @@ impl Hako {
             // same lock) - the same shape as #444, #459 and #461.
             {
                 let storage = shard_arc.read().unwrap();
-                data.retain(|(key, _)| match ptrs.get(key) {
-                    Some(ptr) => storage.pointer_is_current(key, ptr),
-                    None => false,
-                });
+                rows.retain(|(key, _, ptr)| storage.pointer_is_current(key, ptr));
             }
             // Borrowed secondary fast path when it covers the
             // whole job (secondary-only collection); otherwise
             // the owned path below (identical entries).
+            let data: Vec<(String, Vec<u8>)> = rows
+                .into_iter()
+                .map(|(doc_id, bytes, _)| (doc_id, bytes))
+                .collect();
             if !IndexingService::backfill_secondary_borrowed(&mut mgr, collection, &data) {
                 let wanted = Self::indexed_fields_for(&mgr, collection);
                 // ponytail: no registered indexes = nothing to fill
