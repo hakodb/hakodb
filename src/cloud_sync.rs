@@ -870,7 +870,7 @@ impl CloudSync {
         db: &Arc<Hako>,
         collection: &str,
         ops: Vec<WalOp>,
-        index_puts: Vec<IndexPut>,
+        mut index_puts: Vec<IndexPut>,
         keys: Vec<Arc<str>>,
     ) {
         let shard_arc = match db.get_shard(collection) {
@@ -888,9 +888,22 @@ impl CloudSync {
             // ponytail (#151): batched sorted-view maintenance, flushed
             // before the shard write lock drops at the end of this block.
             let mut pending_sorted = Vec::new();
+            let mut put_idx = 0usize;
             for op in &ops {
                 match op {
                     WalOp::PutInlined { key, value } => {
+                        // ponytail (#443): capture the replaced document's
+                        // bytes under the shard write lock - the same place
+                        // the local write path does - so the worker can drop
+                        // the old postings. The put and its IndexPut share
+                        // the key; the guard keeps a drifted mapping from
+                        // attaching the wrong state.
+                        if let Some(put) = index_puts.get_mut(put_idx) {
+                            if put.id == *key {
+                                put.old = shard.get_shared(key).ok().flatten();
+                            }
+                        }
+                        put_idx += 1;
                         shard.update_index_entry_deferred(key.clone(), Some(Pointer::Inlined(Arc::new(value.clone()))), &mut pending_sorted);
                     }
                     WalOp::Delete { key, timestamp } => {
@@ -2239,6 +2252,63 @@ mod tests {
             db.get("users", "ok").unwrap().is_some(),
             "legit room traffic must still apply"
         );
+    }
+
+    /// #443: a replicated put that replaces a local document must drop the
+    /// local document's old posting. The index-only count trusts the
+    /// posting list, so a stale entry is a wrong answer.
+    #[test]
+    fn a_replicated_put_drops_the_old_posting() {
+        use crate::query::filter::Operator;
+        use crate::query::query::{AggregateOp, Query};
+        use std::time::Duration;
+
+        fn count(db: &Hako, value: &str) -> f64 {
+            let mut q = Query::new("c").where_filter(
+                "v",
+                Operator::Eq,
+                Value::String(value.to_string()),
+            );
+            q.aggregations = vec![AggregateOp::Count];
+            db.execute_aggregation(q).expect("count")["count"]
+        }
+
+        let (db, _dir) = temp_db("old-posting");
+        db.create_index("c", "v").expect("index");
+        let mut local = HakoDoc::default();
+        local.insert("v", Value::String("local".into()));
+        db.put("c", "k", &local).expect("put");
+        assert!(db.await_quiescent(Duration::from_secs(30)), "quiescence");
+        assert_eq!(count(&db, "local"), 1.0, "the local posting must be there");
+
+        // The replicated put replaces the local document (the wire bytes
+        // carry the newer logical time).
+        let mut remote = HakoDoc::default();
+        remote.insert("v", Value::String("remote".into()));
+        remote._time = i64::MAX;
+        let value = remote.encode();
+        CloudSync::apply_timestamped(
+            &db,
+            "c",
+            vec![WalOp::PutInlined {
+                key: "k".into(),
+                value,
+            }],
+            vec![IndexPut {
+                id: "k".into(),
+                doc: Arc::new(remote),
+                old: None,
+            }],
+            vec![Arc::from("k")],
+        );
+        assert!(db.await_quiescent(Duration::from_secs(30)), "quiescence");
+
+        assert_eq!(
+            count(&db, "local"),
+            0.0,
+            "the replaced document must not keep its old posting"
+        );
+        assert_eq!(count(&db, "remote"), 1.0, "the new posting must be there");
     }
 
     #[test]

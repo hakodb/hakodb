@@ -195,6 +195,12 @@ pub async fn apply_replicated_batch(
     if accepted_ops.is_empty() { return; }
 
     // 2. PHASE 2: PHYSICAL COMMIT (receiver shard).
+    // The replaced document's bytes, captured under the shard write lock
+    // (the same place the local write path does) - the worker needs them
+    // to drop the old postings (#443). One entry per accepted put, in the
+    // same order as the puts in `accepted_ops` (a batch may carry the same
+    // key twice: each put must carry the state it replaced).
+    let mut old_states: Vec<Option<Arc<Vec<u8>>>> = Vec::new();
     {
         let mut shard = shard_arc.write().unwrap();
 
@@ -213,6 +219,11 @@ pub async fn apply_replicated_batch(
                 let has_blob = blob_work_items.iter().any(|b| {
                     if let BlobWork::PutRaw { key: k, .. } = b { k == &key } else { false }
                 });
+
+                // ponytail (#443): capture the previous state BEFORE the
+                // pointer moves (the local write path captures it the same
+                // way).
+                old_states.push(shard.get_shared(&key).ok().flatten());
 
                 if has_blob {
                     shard.update_index_entry_deferred(key, Some(Pointer::BlobPending(Arc::new(doc))), &mut pending_sorted);
@@ -248,6 +259,7 @@ pub async fn apply_replicated_batch(
     db.bump_versions_by_keys(affected_keys);
 
     // 4. PHASE 4: hand to the indexer.
+    let mut put_idx = 0usize;
     let index_docs: Vec<crate::engine::engine::IndexPut> = accepted_ops.iter().filter_map(|op| {
         if let WalOp::PutInlined { key, value } = op {
             // Naked ID from "col:id" form, else the key as-is.
@@ -256,13 +268,15 @@ pub async fn apply_replicated_batch(
                 .unwrap_or_else(|| key.clone());
 
             // Decode and wrap in Arc immediately.
-            // ponytail (#443): the sync-apply path does not carry the
-            // previous state yet, so an overwrite leaves the old posting
-            // behind.
+            // ponytail (#443): the previous state rides along so the worker
+            // can drop the old postings (the local write path captures it
+            // the same way).
+            let old = old_states.get(put_idx).cloned().flatten();
+            put_idx += 1;
             HakoDoc::decode(value).map(|d| crate::engine::engine::IndexPut {
                 id: doc_id,
                 doc: Arc::new(d),
-                old: None,
+                old,
             })
         } else {
             None
@@ -529,6 +543,73 @@ mod tests {
         )
         .await;
         assert!(db.get("c", "k2").expect("get5").is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #443: a replicated put that replaces a local document must drop the
+    /// local document's old posting. The index-only count trusts the
+    /// posting list, so a stale entry is a wrong answer.
+    #[tokio::test]
+    async fn a_replicated_put_drops_the_old_posting() {
+        use crate::config::{DurabilityMode, HakoConfig};
+        use crate::document::value::Value;
+        use crate::query::filter::Operator;
+        use crate::query::query::{AggregateOp, Query};
+        use std::time::Duration;
+
+        fn count(db: &Hako, value: &str) -> f64 {
+            let mut q = Query::new("c").where_filter(
+                "v",
+                Operator::Eq,
+                Value::String(value.to_string()),
+            );
+            q.aggregations = vec![AggregateOp::Count];
+            db.execute_aggregation(q).expect("count")["count"]
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hako-sync-old-posting-{nanos}"));
+        let mut cfg = HakoConfig::default();
+        cfg.durability_mode = DurabilityMode::Manual;
+        let db = std::sync::Arc::new(Hako::open(&dir, cfg).expect("open"));
+
+        fn doc_with_time(v: &str, ts: i64) -> Vec<u8> {
+            let mut d = HakoDoc::default();
+            d.insert("v", Value::String(v.into()));
+            d._time = ts;
+            d.encode()
+        }
+
+        db.create_index("c", "v").expect("index");
+        let mut local = HakoDoc::default();
+        local.insert("v", Value::String("local".into()));
+        db.put_owned("c", "k", local).expect("put");
+        assert!(db.await_quiescent(Duration::from_secs(30)), "quiescence");
+        assert_eq!(count(&db, "local"), 1.0, "the local posting must be there");
+
+        // The remote put replaces the local document.
+        apply_replicated_batch(
+            db.clone(),
+            "c".into(),
+            vec![WalOp::PutInlined {
+                key: "k".into(),
+                value: doc_with_time("remote", i64::MAX),
+            }],
+            Arc::new(Mutex::new(HashMap::new())),
+        )
+        .await;
+        assert!(db.await_quiescent(Duration::from_secs(30)), "quiescence");
+
+        assert_eq!(
+            count(&db, "local"),
+            0.0,
+            "the replaced document must not keep its old posting"
+        );
+        assert_eq!(count(&db, "remote"), 1.0, "the new posting must be there");
 
         std::fs::remove_dir_all(&dir).ok();
     }
