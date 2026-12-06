@@ -286,3 +286,62 @@ fn the_fts_index_drops_the_old_text() {
         "the new text must match"
     );
 }
+
+/// #444: the create-time backfill must index the CURRENT state of a
+/// document.
+///
+/// The backfill reads the documents through a pointer snapshot, so a write
+/// that lands while it runs leaves the snapshot pointing at the document's
+/// PREVIOUS bytes. The backfill then inserts the OLD composite key - and
+/// that key outlives the write (the worker's op ran before it), so the
+/// query answers with a row that moved away.
+#[test]
+fn a_backfill_does_not_index_a_stale_state() {
+    let d = dir("backfill-race");
+    let db = open(&d);
+    // The seed: many docs, so the backfill is still running when the write
+    // lands.
+    let mut batch = Vec::new();
+    for i in 0..4000 {
+        batch.push(hakodb::engine::BatchMutation::Put {
+            collection: "records".into(),
+            doc_id: format!("d{:05}", i),
+            doc: doc_with("mango", i as i64),
+        });
+    }
+    db.write_batch(batch).expect("batch");
+    settle(&db);
+
+    // The composite index: the backfill starts (async).
+    db.create_composite_index(
+        "records",
+        vec![
+            ("name".to_string(), SortDirection::Asc),
+            ("score".to_string(), SortDirection::Asc),
+        ],
+    )
+    .expect("composite");
+
+    // A write lands while the backfill is still running: the doc moves from
+    // "mango" to "apple".
+    db.patch(
+        "records",
+        "d03999",
+        vec![("name".into(), Value::String("apple".into()))],
+    )
+    .expect("patch");
+
+    settle(&db);
+
+    let mango = ids(&db, "name", Operator::Eq, Value::String("mango".into()));
+    assert_eq!(mango.len(), 3999, "the moved doc must not answer twice");
+    assert!(
+        !mango.iter().any(|id| id == "d03999"),
+        "the stale key must not return the row that moved away"
+    );
+    assert_eq!(
+        ids(&db, "name", Operator::Eq, Value::String("apple".into())),
+        vec!["d03999"],
+        "the row must be found under its current value"
+    );
+}

@@ -123,6 +123,15 @@ pub struct QueryPlan {
     /// cannot apply them natively (the driver post-filters), so the TopN
     /// lane refuses such plans and they keep the legacy full path.
     pub has_cursor_bounds: bool,
+    /// #444: the per-collection counter of index updates still in flight
+    /// (the handle, not the value — the scan reads it at scan time).
+    ///
+    /// A non-zero counter means an index update for this collection has not
+    /// been applied yet, so the tree can still carry a row's PREVIOUS value:
+    /// an index-backed scan must verify the row it returns. Zero (the
+    /// common case) means the tree matches the documents, and the scan
+    /// trusts it — the index is the whole point of the lane.
+    pub index_pending: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl ScanType {

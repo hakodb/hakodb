@@ -618,6 +618,9 @@ impl QueryPlanner {
             defer_blobs: query.defer_blobs,
             raw: query.raw,
             has_cursor_bounds,
+            // #444: the engine attaches the pending index-op counter; the
+            // planner itself knows nothing about the write queue.
+            index_pending: None,
         }
     }
 
