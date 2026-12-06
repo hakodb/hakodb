@@ -345,3 +345,74 @@ fn a_backfill_does_not_index_a_stale_state() {
         "the row must be found under its current value"
     );
 }
+
+/// #459: the **secondary** index's create-time backfill must index the
+/// CURRENT state of a document - the same race as the composite one
+/// (#444), in the single-index path.
+///
+/// The backfill reads the documents through a pointer snapshot, so a write
+/// that lands while it runs leaves the snapshot pointing at the document's
+/// PREVIOUS bytes. The backfill then inserts the OLD posting - and that
+/// posting outlives the write (the worker's op ran before it), so the
+/// query answers with a row that moved away.
+#[test]
+fn a_secondary_backfill_does_not_index_a_stale_state() {
+    let d = dir("backfill-race-secondary");
+    let db = open(&d);
+    // The seed: many docs, so the backfill is still running when the write
+    // lands.
+    let mut batch = Vec::new();
+    for i in 0..4000 {
+        batch.push(hakodb::engine::BatchMutation::Put {
+            collection: "records".into(),
+            doc_id: format!("d{:05}", i),
+            doc: doc_with("mango", i as i64),
+        });
+    }
+    db.write_batch(batch).expect("batch");
+    settle(&db);
+
+    // The secondary index: the backfill starts (async).
+    db.create_index("records", "name").expect("index");
+
+    // A batch of writes lands while the backfill is still running: the docs
+    // move from "mango" to "apple". One batch = one landing, and the docs
+    // are spread over the backfill's processing order, so the backfill
+    // reads at least one of them AFTER its write.
+    let moved: Vec<String> = (0..50).map(|i| format!("d{:05}", i * 37)).collect();
+    let mut batch = Vec::new();
+    for id in &moved {
+        batch.push(hakodb::engine::BatchMutation::Put {
+            collection: "records".into(),
+            doc_id: id.clone(),
+            doc: doc_with("apple", 1),
+        });
+    }
+    db.write_batch(batch).expect("batch");
+
+    settle(&db);
+
+    let mango = ids(&db, "name", Operator::Eq, Value::String("mango".into()));
+    assert_eq!(
+        mango.len(),
+        3950,
+        "the moved docs must not answer under the old value"
+    );
+    assert!(
+        !mango.iter().any(|id| moved.contains(id)),
+        "the stale posting must not return the row that moved away"
+    );
+    assert_eq!(
+        count(&db, "name", Value::String("mango".into())),
+        3950.0,
+        "the index-only count must not count the moved docs"
+    );
+    let mut apple = ids(&db, "name", Operator::Eq, Value::String("apple".into()));
+    apple.sort();
+    let mut expected = moved.clone();
+    expected.sort();
+    assert_eq!(
+        apple, expected,
+        "the moved docs must be found under their current value"
+    );
+}
