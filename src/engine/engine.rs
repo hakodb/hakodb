@@ -35,6 +35,38 @@ use std::cell::RefCell;
 
 static RAYON_INIT: Once = Once::new();
 
+/// #462 test hook: the touch path parks here (right before it asks for
+/// the index lock) so the test can look at the shard lock at exactly that
+/// moment. `cfg(test)` only - a release build never sees it. The
+/// collection name keeps the hook out of other tests' way: the list
+/// holds (collection, parked).
+#[cfg(test)]
+pub(crate) static TOUCH_PARK: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+
+/// #462: hold the touch path for `collection` until the test drops it
+/// from the park list.
+#[cfg(test)]
+fn touch_park(collection: &str) {
+    loop {
+        let parked = TOUCH_PARK
+            .lock()
+            .map(|mut park| {
+                for entry in park.iter_mut() {
+                    if entry.0 == collection {
+                        entry.1 = true;
+                        return true;
+                    }
+                }
+                false
+            })
+            .unwrap_or(false);
+        if !parked {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 thread_local! {
     // A reusable buffer for serialization to avoid allocations
     static WRITE_BUFFER: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(64 * 1024));
@@ -2239,42 +2271,81 @@ impl Hako {
         if let Ok(mut touched) = self.index_touched.lock() {
             touched.insert(collection.to_string());
         }
-        if let Ok(storage) = shard_arc.read() {
+        // #462: one lock order everywhere - manager -> storage. The shard
+        // lock is never held while the index lock is taken: the old shape
+        // held the shard READ lock across the scan AND the index WRITE
+        // lock, while the backfills hold the index lock and wait for the
+        // shard lock - an ABBA (the engine hangs).
+        //
+        // The clear runs BEFORE the scan: a write that lands while we
+        // scan queues its index op, and the op carries the current state.
+        // Clearing after the scan would wipe an op the worker applied in
+        // between - the document would vanish from the index.
+        if let Ok(mut mgr) = self.indexes.write() {
+            // Clear-then-fill: the snapshot may hold stale
+            // entries (post-snapshot deletes, or a restart
+            // mid-backfill) â€” refilling over them would leave
+            // ghosts, and there is no per-collection completion
+            // marker to trust instead. Unload/retouch cycles pay
+            // a full rebuild; explicit background load covers the
+            // latency for viewers.
+            if mgr.has_collection(collection) {
+                mgr.clear_collection(collection);
+            }
+        }
+        // Scan with the shard lock only; it is released before the index
+        // lock is taken. The pointer travels with the bytes: the pointer
+        // is the "the document changed" signal (#444).
+        let mut data = Vec::new();
+        let mut ptrs = HashMap::new();
+        {
+            let storage = shard_arc.read().unwrap();
             // ponytail: same scan-decode-index shape as recovery STEP C
             // (encrypted bytes fail decode and are skipped there too).
-            if let Ok(data) = storage.scan_prefix("") {
-                if let Ok(mut mgr) = self.indexes.write() {
-                    // Clear-then-fill: the snapshot may hold stale
-                    // entries (post-snapshot deletes, or a restart
-                    // mid-backfill) â€” refilling over them would leave
-                    // ghosts, and there is no per-collection completion
-                    // marker to trust instead. Unload/retouch cycles pay
-                    // a full rebuild; explicit background load covers the
-                    // latency for viewers.
-                    if mgr.has_collection(collection) {
-                        mgr.clear_collection(collection);
-                    }
-                    // Borrowed secondary fast path when it covers the
-                    // whole job (secondary-only collection); otherwise
-                    // the owned path below (identical entries).
-                    if !IndexingService::backfill_secondary_borrowed(&mut mgr, collection, &data) {
-                        let wanted = Self::indexed_fields_for(&mgr, collection);
-                        // ponytail: no registered indexes = nothing to fill
-                        // (composites ride the dedicated spawner below).
-                        if wanted.is_empty() {
-                            return;
-                        }
-                        for (doc_id, bytes) in &data {
-                            if let Some(doc) = HakoDoc::decode_projected(bytes, &wanted) {
-                                mgr.index_document(collection, doc_id, &doc);
-                            }
-                        }
-                        // Owned refill flowed through the HNSW hook â€” the
-                        // graphs are whole again (borrowed path above never
-                        // runs when vector defs exist, see its guard).
-                        mgr.complete_vector(collection);
+            for (key, ptr) in storage.get_physical_index_snapshot() {
+                if let Ok(Some(bytes)) = storage.read_pointer_internal(&ptr, true) {
+                    ptrs.insert(key.clone(), ptr);
+                    data.push((key, bytes));
+                }
+            }
+        }
+        // The index lock is taken with NO shard lock held.
+        #[cfg(test)]
+        touch_park(collection);
+        if let Ok(mut mgr) = self.indexes.write() {
+            // #444/#461: a document may have been rewritten while we
+            // scanned. Its index op carries the CURRENT state, so the
+            // backfill must not re-insert the old one: a stale posting
+            // outlives the write and answers queries with a row that
+            // moved away. The pointer check runs under the index lock, so
+            // it cannot race the op application (the worker takes the
+            // same lock) - the same shape as #444, #459 and #461.
+            {
+                let storage = shard_arc.read().unwrap();
+                data.retain(|(key, _)| match ptrs.get(key) {
+                    Some(ptr) => storage.pointer_is_current(key, ptr),
+                    None => false,
+                });
+            }
+            // Borrowed secondary fast path when it covers the
+            // whole job (secondary-only collection); otherwise
+            // the owned path below (identical entries).
+            if !IndexingService::backfill_secondary_borrowed(&mut mgr, collection, &data) {
+                let wanted = Self::indexed_fields_for(&mgr, collection);
+                // ponytail: no registered indexes = nothing to fill
+                // (composites ride the dedicated spawner below).
+                if wanted.is_empty() {
+                    return;
+                }
+                for (doc_id, bytes) in &data {
+                    if let Some(doc) = HakoDoc::decode_projected(bytes, &wanted) {
+                        mgr.index_document(collection, doc_id, &doc);
                     }
                 }
+                // Owned refill flowed through the HNSW hook â€” the
+                // graphs are whole again (borrowed path above never
+                // runs when vector defs exist, see its guard).
+                mgr.complete_vector(collection);
             }
         }
         // Durable lean keys for this collection's registered composites
@@ -10706,6 +10777,227 @@ mod columnar_snapshot_tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod lazy_lock_order_tests {
+    use super::*;
+    use crate::config::DurabilityMode;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn dir() -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!("hako-lock-order-{nanos}"));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// True once the touch path parked for `collection`.
+    fn parked(collection: &str) -> bool {
+        TOUCH_PARK
+            .lock()
+            .map(|park| {
+                park.iter()
+                    .any(|(name, at)| name == collection && *at)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Let the parked touch path go.
+    fn release_park(collection: &str) {
+        if let Ok(mut park) = TOUCH_PARK.lock() {
+            park.retain(|(name, _)| name != collection);
+        }
+    }
+
+    /// #462: the touch path must not hold the shard lock while it waits
+    /// for the index lock.
+    ///
+    /// The old shape held the shard READ lock across the scan AND took
+    /// the index WRITE lock under it, while the backfills take the index
+    /// lock and then wait for the shard lock - an ABBA (the engine hangs).
+    ///
+    /// The park hook freezes the touch path right before it asks for the
+    /// index lock: at that moment the shard lock must be FREE.
+    #[test]
+    fn the_touch_path_does_not_hold_the_shard_lock_while_it_waits_for_the_index_lock() {
+        let d = dir();
+        // Phase 1: seed eager (so the reopen has data to touch).
+        {
+            let db = Hako::open(
+                &d,
+                HakoConfig {
+                    durability_mode: DurabilityMode::Manual,
+                    ..Default::default()
+                },
+            )
+            .expect("open");
+            for i in 0..200 {
+                let mut doc = HakoDoc::default();
+                doc.insert("kind", Value::String(format!("k{}", i % 4)));
+                db.put_owned("lockord", &format!("a{i:03}"), doc).expect("seed");
+            }
+            db.create_index("lockord", "kind").expect("secondary");
+            assert!(db.await_quiescent(Duration::from_secs(30)), "quiescence");
+        }
+        // Phase 2: reopen with the collection lazy.
+        let db = Arc::new(
+            Hako::open(
+                &d,
+                HakoConfig {
+                    durability_mode: DurabilityMode::Manual,
+                    lazy_collections: vec!["lockord".to_string()],
+                    ..Default::default()
+                },
+            )
+            .expect("open"),
+        );
+        assert!(db.is_lazy_unloaded("lockord"), "the collection is not lazy");
+
+        // Freeze the touch path right before it asks for the index lock.
+        TOUCH_PARK
+            .lock()
+            .unwrap()
+            .push(("lockord".to_string(), false));
+        let touched = {
+            let db = Arc::clone(&db);
+            std::thread::spawn(move || {
+                db.get("lockord", "a000").expect("touch");
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !parked("lockord") {
+            assert!(
+                Instant::now() < deadline,
+                "the touch path never reached the index lock"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // The shard lock must be FREE: the touch path must not hold it
+        // while it waits for the index lock. `try_write` hands back the
+        // guard when it gets the lock (and drops it right away).
+        let shard = db
+            .try_get_shard("lockord")
+            .expect("the touch path opened the shard");
+        let free = shard.try_write().is_ok();
+        // Release the touch path (the park must not outlive the test).
+        release_park("lockord");
+        touched.join().expect("the touch thread");
+        assert!(
+            free,
+            "the touch path holds the shard lock while it waits for the index lock (the #462 ABBA)"
+        );
+        // The touch path really ran: the index is filled.
+        let enc = crate::index::index_key::encode_scalar(&Value::String("k1".into()));
+        let hits = db
+            .indexes
+            .read()
+            .unwrap()
+            .lookup_secondary("lockord", "kind", &enc)
+            .unwrap_or_default();
+        assert!(hits.iter().any(|id| id.as_ref() == "a001"));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #462: the lock-order fix releases the shard lock before the fill,
+    /// so a write can land between the touch path's scan and its fill.
+    /// The fill must not re-insert the document the write just changed
+    /// (the write's op carries the current state) - and the clear must
+    /// not wipe that op (the clear runs BEFORE the scan).
+    #[test]
+    fn the_touch_path_does_not_index_a_stale_state() {
+        let d = dir();
+        // Phase 1: seed eager.
+        {
+            let db = Hako::open(
+                &d,
+                HakoConfig {
+                    durability_mode: DurabilityMode::Manual,
+                    ..Default::default()
+                },
+            )
+            .expect("open");
+            for i in 0..100 {
+                let mut doc = HakoDoc::default();
+                doc.insert("kind", Value::String("old".into()));
+                db.put_owned("lockord2", &format!("a{i:03}"), doc).expect("seed");
+            }
+            db.create_index("lockord2", "kind").expect("secondary");
+            assert!(db.await_quiescent(Duration::from_secs(30)), "quiescence");
+        }
+        // Phase 2: reopen with the collection lazy.
+        let db = Arc::new(
+            Hako::open(
+                &d,
+                HakoConfig {
+                    durability_mode: DurabilityMode::Manual,
+                    lazy_collections: vec!["lockord2".to_string()],
+                    ..Default::default()
+                },
+            )
+            .expect("open"),
+        );
+        assert!(db.is_lazy_unloaded("lockord2"), "the collection is not lazy");
+
+        // Freeze the touch path between its scan and its fill.
+        TOUCH_PARK
+            .lock()
+            .unwrap()
+            .push(("lockord2".to_string(), false));
+        let touched = {
+            let db = Arc::clone(&db);
+            std::thread::spawn(move || {
+                db.get("lockord2", "a000").expect("touch");
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !parked("lockord2") {
+            assert!(
+                Instant::now() < deadline,
+                "the touch path never reached the index lock"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // The write lands while the touch path is parked: its scan is
+        // done, its fill is not.
+        let mut doc = HakoDoc::default();
+        doc.insert("kind", Value::String("new".into()));
+        db.put_owned("lockord2", "a000", doc).expect("write");
+        // The write's op is applied (the index now carries the NEW value).
+        assert!(db.await_quiescent(Duration::from_secs(30)), "the op did not settle");
+        // Release the touch path: the fill must not re-insert the old one.
+        release_park("lockord2");
+        touched.join().expect("the touch thread");
+        let old = crate::index::index_key::encode_scalar(&Value::String("old".into()));
+        let new = crate::index::index_key::encode_scalar(&Value::String("new".into()));
+        let hits_old = db
+            .indexes
+            .read()
+            .unwrap()
+            .lookup_secondary("lockord2", "kind", &old)
+            .unwrap_or_default();
+        let hits_new = db
+            .indexes
+            .read()
+            .unwrap()
+            .lookup_secondary("lockord2", "kind", &new)
+            .unwrap_or_default();
+        assert!(
+            !hits_old.iter().any(|id| id.as_ref() == "a000"),
+            "the touch path re-inserted the stale value"
+        );
+        assert!(
+            hits_new.iter().any(|id| id.as_ref() == "a000"),
+            "the write's value is not in the index"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 
