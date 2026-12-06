@@ -560,7 +560,14 @@ pub(crate) fn unified_match_projected_doc<'a>(
             .find(|(key, _, _)| *key == name.as_bytes())
             .and_then(|(_, tag, data)| crate::document::hako_doc::decode_value(tag, data));
         if let Some(value) = found {
-            fields.push((crate::document::hako_doc::intern_field(name), value));
+            // #397: `HakoDoc.fields` is sorted by name (`HakoDoc::get` /
+            // `get_path` look a field up with a binary search). The ORDER
+            // BY field belongs at its sorted position - appended, the
+            // lookup missed a field that IS there, every row compared
+            // equal in the executor's final sort and the rows kept the
+            // scan order.
+            let pos = fields.partition_point(|(key, _)| key.as_ref() < name);
+            fields.insert(pos, (crate::document::hako_doc::intern_field(name), value));
         }
     }
     Some(HakoDoc { fields, _time: view._time })
