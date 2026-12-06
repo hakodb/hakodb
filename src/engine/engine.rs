@@ -6876,10 +6876,15 @@ impl Hako {
                 decoded_docs
                     .iter()
                     .map(|(doc_id, doc)| (doc_id.as_str(), doc))
-                    .filter(|(_, doc)| doc.get(&f_name).is_some()),
-                    // .filter(|(id, doc)| {
-                    //     f_name == "id" || f_name == "_time" || doc.get(&f_name).is_some()
-                    // }),
+                    // #446: the virtual fields ("id"/"_time") are NOT doc
+                    // fields - they resolve from the key and the metadata
+                    // (the insert path maps them the same way). The filter
+                    // must let them through: it dropped EVERY document, so
+                    // an index on a virtual field created after the docs
+                    // came up empty.
+                    .filter(|(_, doc)| {
+                        f_name == "id" || f_name == "_time" || doc.get(&f_name).is_some()
+                    }),
             );
             thread::yield_now();
         }
