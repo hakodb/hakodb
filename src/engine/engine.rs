@@ -2681,6 +2681,10 @@ impl Hako {
             // let index_entries = work.index_puts;
 
             let t_apply = Instant::now();
+            // #444: the index-op queue handoff happens INSIDE the shard
+            // write lock (below) - the puts move into the Arc here so the
+            // cache purge after the lock can still walk them.
+            let mut queued_puts: Option<Arc<Vec<IndexPut>>> = None;
             {
                 // ponytail: lock-wait sample â€” time blocked on the shard
                 // write lock (the mixed r/w contention signal).
@@ -2797,6 +2801,30 @@ impl Hako {
                 self.bump_versions_by_keys(work.keys.clone());
                 self.clear_versions_by_keys(&work.deleted, &live_keys);
                 WRITE_STATS.versions_ns.fetch_add(t_ver.elapsed().as_nanos() as u64, Ordering::Relaxed);
+
+                // #444: queue the index update INSIDE the shard write lock.
+                // The pending counter is what tells the planner that the tree
+                // may still carry a document's PREVIOUS value, so it must be
+                // raised BEFORE the new document is visible to a reader.
+                // Queued after the lock, a query could read the new document,
+                // see the counter at zero, trust the index - and get the row
+                // under its OLD value. The channel is unbounded, so the send
+                // never blocks here.
+                if !work.index_puts.is_empty() || !work.index_deletes.is_empty() {
+                    let puts = Arc::new(std::mem::take(&mut work.index_puts));
+                    queued_puts = Some(Arc::clone(&puts));
+                    let t_idx = Instant::now();
+                    // ponytail: in-flight count for quiescence checks. Bump
+                    // before send; the worker drops it after applying. A
+                    // failed send (worker gone) refunds immediately so the
+                    // counter can't wedge the quiescence verdict.
+                    self.enqueue_index_update(
+                        col_name.clone(),
+                        puts,
+                        std::mem::take(&mut work.index_deletes),
+                    );
+                    WRITE_STATS.index_send_ns.fetch_add(t_idx.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
             }
             // apply wall time includes the WAL call above; report net below.
             WRITE_STATS.apply_ns.fetch_add(t_apply.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -2821,7 +2849,12 @@ impl Hako {
                         b.push_str(&col_name);
                         b.push('\0');
                         let prefix = b.len();
-                        for put in &work.index_puts {
+                        // #444: the puts moved into the queue Arc inside the
+                        // write lock - walk them there.
+                        let puts: &[IndexPut] = queued_puts
+                            .as_deref()
+                            .unwrap_or(&work.index_puts);
+                        for put in puts {
                             b.truncate(prefix);
                             b.push_str(&put.id);
                             cache.remove(b.as_str());
@@ -2838,20 +2871,9 @@ impl Hako {
             }
             WRITE_STATS.cache_ns.fetch_add(t_cache.elapsed().as_nanos() as u64, Ordering::Relaxed);
             
-            // Notify Indexer (Worker 1)
-            let t_idx = Instant::now();
-            if !work.index_puts.is_empty() || !work.index_deletes.is_empty() {
-                // ponytail: in-flight count for quiescence checks. Bump
-                // before send; the worker drops it after applying. A failed
-                // send (worker gone) refunds immediately so the counter
-                // can't wedge the quiescence verdict.
-                self.enqueue_index_update(
-                    col_name,
-                    Arc::new(work.index_puts),
-                    work.index_deletes,
-                );
-            }
-            WRITE_STATS.index_send_ns.fetch_add(t_idx.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            // Notify Indexer (Worker 1) - #444: the queue handoff already
+            // happened inside the shard write lock (the pending counter must
+            // be raised before the new document is visible).
             
             // Issue #71/F5: the version bump moved INSIDE the shard write
             // lock (linearization point for the versioned read). No second
@@ -4190,7 +4212,24 @@ impl Hako {
         );
         let mut plan = (*cached).clone();
         Self::rebind_cached_plan(&mut plan, query);
+        // #444: the pending index-op counter of this collection. The scan
+        // reads it at scan time: a non-zero counter means an index update
+        // is still in flight, so the tree can still carry a row's previous
+        // value and the scan must verify the row it returns.
+        plan.index_pending = self.index_pending_counter(&query.collection);
         plan
+    }
+
+    /// The per-collection counter of index updates still in flight (#444).
+    /// `None` when the collection never had an index update queued.
+    fn index_pending_counter(
+        &self,
+        collection: &str,
+    ) -> Option<std::sync::Arc<std::sync::atomic::AtomicUsize>> {
+        self.index_inflight_by_collection
+            .read()
+            .ok()
+            .and_then(|m| m.get(collection).cloned())
     }
 
     pub fn query_with_cancel(
@@ -6907,20 +6946,31 @@ impl Hako {
                     let storage = shard_arc.read().unwrap();
                     for (key, ptr) in chunk {
                         if let Ok(Some(bytes)) = storage.read_pointer_internal(ptr, false) {
-                            resolved_docs.push((key.clone(), bytes));
+                            resolved_docs.push((key.clone(), ptr.clone(), bytes));
                         }
                     }
                 }
                 let mut decoded_docs = Vec::new();
-                for (full_key, bytes) in resolved_docs {
+                for (full_key, ptr, bytes) in resolved_docs {
                     if let Some(doc) = HakoDoc::decode_projected(&bytes, &wanted) {
-                        decoded_docs.push((full_key, doc));
+                        decoded_docs.push((full_key, ptr, doc));
                     }
                 }
                 let mut mgr = idx_mgr.write().unwrap();
+                {
+                    // #444: a document may have been rewritten while the
+                    // backfill was reading it. Its index op carries the
+                    // CURRENT state, so the backfill must not re-insert the
+                    // old one: a stale key outlives the write and answers
+                    // queries with a row that moved away. The pointer check
+                    // runs under the index lock, so it cannot race the op
+                    // application (the worker takes the same lock).
+                    let storage = shard_arc.read().unwrap();
+                    decoded_docs.retain(|(key, ptr, _)| storage.pointer_is_current(key, ptr));
+                }
                 let docs: Vec<(&str, &HakoDoc)> = decoded_docs
                     .iter()
-                    .map(|(id, doc)| (id.as_str(), doc))
+                    .map(|(id, _, doc)| (id.as_str(), doc))
                     .collect();
                 IndexingService::backfill_secondary(&mut mgr, &col_name, docs.iter().copied());
                 IndexingService::backfill_composite(&mut mgr, &col_name, docs.iter().copied());
@@ -8964,7 +9014,7 @@ impl Hako {
                     let storage = shard_arc.read().unwrap();
                     for (key, ptr) in chunk {
                         if let Ok(Some(bytes)) = storage.read_pointer_internal(ptr, false) {
-                            resolved_data.push((key.clone(), bytes));
+                            resolved_data.push((key.clone(), ptr.clone(), bytes));
                         }
                     }
                 }
@@ -8972,8 +9022,20 @@ impl Hako {
                 let mut mgr = idx_mgr.write().unwrap();
                 let mut persist = persist_ptr.lock().unwrap();
 
+                {
+                    // #444: a document may have been rewritten while the
+                    // backfill was reading it - its index op carries the
+                    // CURRENT state, so the backfill must not re-insert the
+                    // old key (a stale key outlives the write and answers
+                    // queries with a row that moved away). The pointer check
+                    // runs under the index lock, so it cannot race the op
+                    // application (the worker takes the same lock).
+                    let storage = shard_arc.read().unwrap();
+                    resolved_data.retain(|(key, ptr, _)| storage.pointer_is_current(key, ptr));
+                }
+
                 if let Some(composite_idx) = mgr.composite.get_mut(index_id) {
-                    for (doc_id, bytes) in resolved_data {
+                    for (doc_id, _, bytes) in resolved_data {
                         if let Some(mut doc) = HakoDoc::decode(&bytes) {
                             let _ = resolve_doc_static(&mut doc, &shard_arc, enc_key.as_deref());
                             composite_idx.index_document(&doc_id, &doc);

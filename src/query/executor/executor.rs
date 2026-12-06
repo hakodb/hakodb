@@ -82,6 +82,100 @@ pub fn covering_read_runs() -> usize {
     COVERING_READS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The live re-check of an index scan that cannot trust the tree (#444).
+///
+/// The index is **eventually consistent**: the worker applies an update
+/// asynchronously, so between the write and the worker's apply the tree
+/// still carries the document's OLD key. A composite key can therefore
+/// point at a row that no longer satisfies the filter - and a scan that
+/// trusts the tree would return it (a wrong row, not just a wasted fetch).
+///
+/// The scan re-checks the row it fetched: a stale entry then costs one
+/// wasted fetch instead of a wrong row. The check runs on the borrowed
+/// bytes (no decode), and the scan's budget counts the **verified** rows,
+/// so the page stays full.
+///
+/// The re-check is **conditional**: it runs only while an index update for
+/// the collection is in flight (the plan's pending counter). That is the
+/// only window in which the tree can disagree with the documents, and it
+/// keeps the index lanes free of the verification cost when nothing is
+/// being written (the measured cost of an unconditional re-check was +59%
+/// on the composite query lane).
+struct LiveCheck<'a> {
+    plan: &'a QueryPlan,
+    /// The prepared matcher - built on the first row that needs it (in the
+    /// steady state no row does, so the scan pays nothing).
+    matcher: std::cell::OnceCell<(
+        QueryPlan,
+        Option<crate::query::match_key::MatchKeys>,
+    )>,
+    storage: &'a StorageEngine,
+    pending: &'a std::sync::atomic::AtomicUsize,
+}
+
+impl<'a> LiveCheck<'a> {
+    /// The checker for a plan whose scan claims to satisfy the filter.
+    /// `None` when the scan does not claim it (the residual lane already
+    /// re-checks) or when the plan carries no filter at all.
+    fn new(plan: &'a QueryPlan, storage: &'a StorageEngine) -> Option<Self> {
+        if !plan.filters_satisfied_by_index || plan.filters.is_empty() {
+            return None;
+        }
+        // #444: only an index update in flight can leave a stale key.
+        let pending = plan.index_pending.as_ref()?;
+        Some(LiveCheck {
+            plan,
+            matcher: std::cell::OnceCell::new(),
+            storage,
+            pending,
+        })
+    }
+
+    /// True when the row still satisfies the plan's filter.
+    fn accepts(&self, doc_id: &str, ptr: &Pointer) -> bool {
+        // #444: the counter is read PER ROW - a write that lands mid-scan
+        // raises it, and the rest of the scan verifies. Zero means the tree
+        // matches the documents (the worker applied every queued update).
+        if self.pending.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return true;
+        }
+        let (optimized, keys) = self.matcher.get_or_init(|| {
+            (
+                crate::query::executor::worker::prepare_optimized_plan(self.plan),
+                crate::query::match_key::MatchKeys::compile_fast_eq(&self.plan.filters),
+            )
+        });
+        let Ok(Some(bytes)) = self.storage.read_pointer_shared(ptr) else {
+            // A row that cannot be read cannot be proven to match: drop it
+            // (the pointer path drops an unreadable row too).
+            return false;
+        };
+        match keys {
+            Some(keys) => crate::query::executor::worker::matches_filters_view_cached(
+                doc_id,
+                &bytes,
+                optimized,
+                keys,
+                false,
+            ),
+            None => crate::query::executor::worker::matches_filters_view(
+                doc_id,
+                &bytes,
+                optimized,
+            ),
+        }
+    }
+}
+
+/// #444: true when an index update for the plan's collection is still in
+/// flight. The tree can then still carry a row's PREVIOUS value: a path that
+/// answers from the tree without reading the row cannot be trusted.
+fn index_update_in_flight(plan: &QueryPlan) -> bool {
+    plan.index_pending
+        .as_ref()
+        .is_some_and(|p| p.load(std::sync::atomic::Ordering::Acquire) != 0)
+}
+
 /// How many queries took the TopN lane (see `execute_topn`).
 pub fn topn_runs() -> usize {
     TOPN_RUNS.load(std::sync::atomic::Ordering::Relaxed)
@@ -599,8 +693,8 @@ impl ParallelQueryExecutor {
             self.execute_single_scan(
                 &storage,
                 indexes,
+                &plan,
                 &plan.scan,
-                &plan.collection,
                 plan.scan_limit,
                 plan.offset,
                 can_push_offset,
@@ -622,8 +716,8 @@ impl ParallelQueryExecutor {
             keys_from_index = self.execute_single_scan(
                 &storage,
                 indexes,
+                &plan,
                 &ScanType::FullCollection,
-                &plan.collection,
                 None,
                 plan.offset,
                 false,
@@ -1056,13 +1150,19 @@ impl ParallelQueryExecutor {
         }
         let orders = &plan.order_by;
         let need_match = !plan.filters.is_empty() || !plan.or_groups.is_empty();
+        // #444: the index is eventually consistent. While an index update is
+        // in flight, the tree can still carry a row's PREVIOUS value, so the
+        // row must be re-checked: the materializing scan does it per row (the
+        // LiveCheck), the fused walk does it here. The counter is read per
+        // row - a write that lands mid-walk flips it.
+        let stale = || index_update_in_flight(plan);
         let trust_scan = plan.filters_satisfied_by_index;
         // Compile once per page. The cached matcher uses thread-local scratch
         // instead of allocating two Vecs per candidate; non-byte-safe shapes
         // keep the generic matcher.
         let match_keys = crate::query::match_key::MatchKeys::compile_fast_eq(&plan.filters);
         let filter_match = |id: &str, bytes: &[u8]| -> bool {
-            if !need_match || trust_scan {
+            if !need_match || (trust_scan && !stale()) {
                 return true;
             }
             match match_keys.as_ref() {
@@ -1444,8 +1544,8 @@ impl ParallelQueryExecutor {
         let found = self.execute_single_scan(
             &storage,
             indexes,
+            &plan,
             &plan.scan,
-            &plan.collection,
             plan.scan_limit,
             plan.offset,
             false,
@@ -2153,7 +2253,12 @@ impl ParallelQueryExecutor {
         // No OR groups and simple Equality filters. A composite range can
         // cover several operations at once; the per-op secondary paths below
         // remain single-operation only.
-        if plan.or_groups.is_empty() {
+        // #444: an index update in flight means the postings/tree can still
+        // carry a row's previous value. The index-only aggregation answers
+        // from the index without reading the rows, so it cannot verify them:
+        // while an update is in flight it must not answer (the sweep path
+        // below reads the documents).
+        if plan.or_groups.is_empty() && !index_update_in_flight(&plan) {
             // Determine if the operation is eligible for RAM-only execution
             let mut filter_ids: Option<hashbrown::HashSet<std::sync::Arc<str>>> = None;
             let mut can_use_fast_path = true;
@@ -2302,8 +2407,8 @@ impl ParallelQueryExecutor {
             self.execute_single_scan(
                 &storage,
                 indexes,
+                &plan,
                 &plan.scan,
-                &plan.collection,
                 plan.scan_limit,
                 None,
                 false,
@@ -2833,8 +2938,8 @@ impl ParallelQueryExecutor {
             self.execute_single_scan(
                 &storage,
                 indexes,
+                &plan,
                 &plan.scan,
-                &plan.collection,
                 plan.scan_limit,
                 plan.offset,
                 can_push_offset,
@@ -3133,8 +3238,8 @@ impl ParallelQueryExecutor {
         &self,
         storage: &StorageEngine,
         indexes: &IndexManager,
+        plan: &QueryPlan,
         scan: &ScanType,
-        collection: &str,
         limit: Option<usize>,
         offset: Option<usize>,
         apply_offset: bool,
@@ -3145,6 +3250,7 @@ impl ParallelQueryExecutor {
         let max_ids = limit
             .map(|l| if apply_offset { l.saturating_sub(skip_in_scan) } else { l })
             .unwrap_or(usize::MAX);
+        let collection = plan.collection.as_str();
 
         match scan {
             ScanType::FullCollection => {
@@ -3268,19 +3374,49 @@ impl ParallelQueryExecutor {
                     // ponytail: bounded walk — the old code materialized the
                     // ENTIRE prefix (e.g. 666 keys for a hot value) and only
                     // then truncated via max_ids below.
-                    let doc_ids = idx.range_scan_limit(&range.start, &range.end, max_ids, *reverse);
-
-                    // ponytail: range_scan_limit already yields rows in scan
-                    // order (ascending, or descending when reverse), so no
-                    // re-reversal — the old code rev'd because it always
-                    // materialized ascending first.
-                    for doc_id in doc_ids.iter() {
-                        if let Some(ptr) = storage.index.get(doc_id.as_ref()) {
-                            if !matches!(ptr, Pointer::Deleted { .. }) {
-                                out.push((doc_id.to_string(), ptr.clone()));
+                    // #444: the tree is eventually consistent, so the walk
+                    // re-checks the row it fetched; the budget counts the
+                    // VERIFIED rows, so a stale key costs a fetch, not a
+                    // wrong row and not a short page.
+                    let live = LiveCheck::new(plan, storage);
+                    let mut push = |doc_id: &Arc<str>| -> bool {
+                        if out.len() >= max_ids {
+                            return false;
+                        }
+                        let Some(ptr) = storage.index.get(doc_id.as_ref()) else {
+                            return true;
+                        };
+                        if matches!(ptr, Pointer::Deleted { .. }) {
+                            return true;
+                        }
+                        if let Some(live) = &live {
+                            if !live.accepts(doc_id.as_ref(), ptr) {
+                                return true;
                             }
                         }
-                        if out.len() >= max_ids { break; }
+                        out.push((doc_id.to_string(), ptr.clone()));
+                        true
+                    };
+                    let iter = idx.tree.range((
+                        std::ops::Bound::Included(range.start),
+                        std::ops::Bound::Included(range.end),
+                    ));
+                    // ponytail: the tree yields the rows in scan order
+                    // (ascending, or descending when reverse), so no
+                    // re-reversal — the old code rev'd because it always
+                    // materialized ascending first.
+                    if *reverse {
+                        for (_, doc_id) in iter.rev() {
+                            if !push(doc_id) {
+                                break;
+                            }
+                        }
+                    } else {
+                        for (_, doc_id) in iter {
+                            if !push(doc_id) {
+                                break;
+                            }
+                        }
                     }
                 }
                 Ok(out)
@@ -3290,31 +3426,53 @@ impl ParallelQueryExecutor {
                 let mut out = Vec::with_capacity(max_ids.min(256));
                 let mut skipped = 0usize;
                 if let Some(idx) = indexes.composite.get(*index_id) {
+                    // #444: the tree is eventually consistent — re-check the
+                    // row; the offset and the budget count the VERIFIED rows.
+                    let live = LiveCheck::new(plan, storage);
+                    let mut push = |doc_id: &Arc<str>| -> bool {
+                        if out.len() >= max_ids {
+                            return false;
+                        }
+                        let Some(ptr) = storage.index.get(doc_id.as_ref()) else {
+                            return true;
+                        };
+                        if matches!(ptr, Pointer::Deleted { .. }) {
+                            return true;
+                        }
+                        if let Some(live) = &live {
+                            if !live.accepts(doc_id.as_ref(), ptr) {
+                                return true;
+                            }
+                        }
+                        // The offset counts the verified rows: a stale key must
+                        // not eat one of the skipped slots.
+                        if skipped < skip_in_scan {
+                            skipped += 1;
+                            return true;
+                        }
+                        out.push((doc_id.to_string(), ptr.clone()));
+                        true
+                    };
                     for (start_bound, end_bound) in ranges {
                         let iter = idx.tree.range((start_bound.clone(), end_bound.clone()));
 
+                        let mut full = false;
                         if *reverse {
                             for (_, doc_id) in iter.rev() {
-                                if skipped < skip_in_scan { skipped += 1; continue; }
-                                if let Some(ptr) = storage.index.get(doc_id.as_ref()) {
-                                    if !matches!(ptr, Pointer::Deleted { .. }) {
-                                        out.push((doc_id.to_string(), ptr.clone()));
-                                    }
+                                if !push(doc_id) {
+                                    full = true;
+                                    break;
                                 }
-                                if out.len() >= max_ids { break; }
                             }
                         } else {
                             for (_, doc_id) in iter {
-                                if skipped < skip_in_scan { skipped += 1; continue; }
-                                if let Some(ptr) = storage.index.get(doc_id.as_ref()) {
-                                    if !matches!(ptr, Pointer::Deleted { .. }) {
-                                        out.push((doc_id.to_string(), ptr.clone()));
-                                    }
+                                if !push(doc_id) {
+                                    full = true;
+                                    break;
                                 }
-                                if out.len() >= max_ids { break; }
                             }
                         }
-                        if out.len() >= max_ids { break; }
+                        if full { break; }
                     }
                 }
                 Ok(out)
@@ -3599,7 +3757,7 @@ impl ParallelQueryExecutor {
                 let mut unique_results = HashMap::new();
                 for sub_scan in scans {
                     // Recursively execute sub-scans (Eq lookups for each item in the "IN" array)
-                    let results = self.execute_single_scan(storage, indexes, sub_scan, collection, None, None, false)?;
+                    let results = self.execute_single_scan(storage, indexes, plan, sub_scan, None, None, false)?;
                     for (id, ptr) in results {
                         unique_results.insert(id, ptr); 
                     }
@@ -3638,6 +3796,14 @@ impl ParallelQueryExecutor {
         skip_in_scan: usize,
         max_ids: usize,
     ) -> Option<Vec<(String, HakoDoc)>> {
+        // #444: an index update in flight means the tree can still carry a
+        // row's previous value. The covering path builds the row from the KEY
+        // and never reads the document, so it cannot verify - it must not
+        // answer from the tree while an update is in flight (the pointer
+        // path verifies the row it returns).
+        if index_update_in_flight(plan) {
+            return None;
+        }
         // Only an index-satisfied, order-satisfied composite scan can be
         // answered from the index: anything the executor still has to
         // verify or sort needs the document.
@@ -3871,6 +4037,7 @@ mod tests {
             defer_blobs: false,
             raw: false,
             has_cursor_bounds: false,
+            index_pending: None,
         }
     }
 
@@ -3925,5 +4092,135 @@ mod tests {
         });
         assert!(!ParallelQueryExecutor::residual_filter_eligible(&plan));
         assert!(!ParallelQueryExecutor::raw_residual_eligible(&plan));
+    }
+
+    /// #444: a stale composite key must not return the row that moved away.
+    ///
+    /// The index is eventually consistent: the worker applies an update
+    /// asynchronously, so between the write and the apply the tree still
+    /// carries the document's OLD key. The scan re-checks the row it returns
+    /// while an update is in flight, so a stale entry costs a fetch instead
+    /// of a wrong row - and the limit counts the VERIFIED rows, so the page
+    /// stays full.
+    #[test]
+    fn a_stale_composite_key_does_not_return_the_row() {
+        use crate::config::{DurabilityMode, HakoConfig};
+        use crate::document::hako_doc::HakoDoc;
+        use crate::document::value::Value;
+        use crate::engine::Hako;
+        use crate::index::composite::definition::SortDirection;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hako-444-stale-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Hako::open(
+            &dir,
+            HakoConfig {
+                durability_mode: DurabilityMode::Manual,
+                ..Default::default()
+            },
+        )
+        .expect("open");
+
+        // Three rows under one composite prefix.
+        for (id, score) in [("r1", 5), ("r2", 6), ("r3", 7)] {
+            let mut doc = HakoDoc::default();
+            doc.insert("name", Value::String("mango".into()));
+            doc.insert("score", Value::Int(score));
+            db.put("records", id, &doc).expect("put");
+        }
+        db.create_composite_index(
+            "records",
+            vec![
+                ("name".to_string(), SortDirection::Asc),
+                ("score".to_string(), SortDirection::Asc),
+            ],
+        )
+        .expect("composite");
+        assert!(db.await_quiescent(Duration::from_secs(30)), "quiescence");
+
+        // r1 moves away: the worker drops its old key.
+        let mut moved = HakoDoc::default();
+        moved.insert("name", Value::String("apple".into()));
+        moved.insert("score", Value::Int(5));
+        db.put("records", "r1", &moved).expect("put");
+        assert!(db.await_quiescent(Duration::from_secs(30)), "quiescence");
+
+        // The stale key lands (the shape the backfill race leaves behind:
+        // the tree points at a document that no longer carries the value).
+        {
+            let mut mgr = db.indexes.write().unwrap();
+            let idx_id = mgr
+                .composite
+                .indexes_for_collection("records")
+                .next()
+                .expect("the composite index")
+                .definition
+                .id;
+            let idx = mgr.composite.get_mut(idx_id).expect("the composite index");
+            let mut old = HakoDoc::default();
+            old.insert("name", Value::String("mango".into()));
+            old.insert("score", Value::Int(5));
+            let values = idx.document_values("r1", &old).expect("the old tuple");
+            let key = crate::index::composite::key_encoder::encode_composite_key(
+                &idx.definition,
+                &values,
+                "r1",
+            );
+            idx.tree.insert(key, Arc::from("r1"));
+        }
+
+        // The scan that finds it: the plan trusts the index (the tree IS the
+        // answer), but an index update is in flight, so the row must be
+        // verified against the document before it is returned.
+        let mut q = Query::new("records");
+        q.filters.push(Filter {
+            field: "name".into(),
+            op: Operator::Eq,
+            value: Value::String("mango".into()),
+        });
+        q.limit = Some(2);
+        let indexes = db.indexes.read().unwrap();
+        let mut plan = crate::query::planner::QueryPlanner::plan(&q, &indexes, 3, 1, true, true);
+        assert!(
+            plan.filters_satisfied_by_index,
+            "the plan must trust the composite scan"
+        );
+        assert_eq!(plan.scan_limit, Some(2), "the limit rides the scan");
+        plan.index_pending = Some(Arc::new(AtomicUsize::new(1)));
+
+        let shard = db.get_shard("records").expect("shard");
+        let storage = shard.read().unwrap();
+        let executor = ParallelQueryExecutor::new(1);
+        let ids: Vec<String> = executor
+            .execute_single_scan(
+                &storage,
+                &indexes,
+                &plan,
+                &plan.scan,
+                plan.scan_limit,
+                plan.offset,
+                false,
+            )
+            .expect("scan")
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["r2".to_string(), "r3".to_string()],
+            "the stale key must not return the row that moved away, and the limit must count the verified rows"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

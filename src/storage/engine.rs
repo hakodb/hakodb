@@ -88,6 +88,60 @@ pub enum StorageMutation {
     Delete { key: String },
 }
 
+/// #444: true when two pointers address the SAME document bytes.
+///
+/// A pointer's bytes are immutable (a write replaces the pointer, it never
+/// mutates the buffer), so pointer identity is the "the document changed"
+/// signal the index backfill needs: the document under a different pointer
+/// was rewritten, and the rewrite's index op carries the current state.
+impl Pointer {
+    pub(crate) fn same_as(&self, other: &Pointer) -> bool {
+        match (self, other) {
+            (
+                Pointer::Segment {
+                    segment_id: s1,
+                    offset: o1,
+                    len: l1,
+                },
+                Pointer::Segment {
+                    segment_id: s2,
+                    offset: o2,
+                    len: l2,
+                },
+            ) => s1 == s2 && o1 == o2 && l1 == l2,
+            (Pointer::Inlined(a), Pointer::Inlined(b)) => Arc::ptr_eq(a, b),
+            (
+                Pointer::Blob {
+                    offset: o1,
+                    len: l1,
+                },
+                Pointer::Blob {
+                    offset: o2,
+                    len: l2,
+                },
+            ) => o1 == o2 && l1 == l2,
+            (Pointer::BlobPending(a), Pointer::BlobPending(b)) => Arc::ptr_eq(a, b),
+            (
+                Pointer::Deleted { timestamp: t1 },
+                Pointer::Deleted { timestamp: t2 },
+            ) => t1 == t2,
+            _ => false,
+        }
+    }
+}
+
+/// #444: true when `ptr` is still the document's current pointer.
+///
+/// The index backfill uses it to drop the documents that were rewritten
+/// while it was reading them: their write carries the current state, so
+/// the backfill must not re-insert the old one (a stale key outlives the
+/// write and answers queries with a row that moved away).
+impl StorageEngine {
+    pub(crate) fn pointer_is_current(&self, key: &str, ptr: &Pointer) -> bool {
+        self.index.get(key).is_some_and(|cur| cur.same_as(ptr))
+    }
+}
+
 struct SegmentMeta {
     // id: u64,
     level: u32,
