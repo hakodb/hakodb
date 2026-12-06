@@ -3345,15 +3345,30 @@ impl ParallelQueryExecutor {
                         
                         // CRITICAL FIX: Direct `get()` on the BTreeMap prevents array allocation
                         if let Some(doc_ids) = index.get_map().get(value) {
+                            // #452: the posting list is eventually consistent -
+                            // re-check the row it returns while an index
+                            // update is in flight (the plan carries the
+                            // per-collection pending counter). The budget
+                            // counts the VERIFIED rows, so a stale posting
+                            // costs a fetch, never a wrong row and never a
+                            // short page.
+                            let live = LiveCheck::new(plan, storage);
                             for doc_id in doc_ids {
                                 let key = Self::make_key(collection, doc_id);
-                                if let Some(ptr) = storage.index.get(&key) {
-                                    if !matches!(ptr, Pointer::Deleted { .. }) {
-                                        out.push((key, ptr.clone()));
-                                        if out.len() >= max_ids {
-                                            break;
-                                        }
+                                let Some(ptr) = storage.index.get(&key) else {
+                                    continue;
+                                };
+                                if matches!(ptr, Pointer::Deleted { .. }) {
+                                    continue;
+                                }
+                                if let Some(live) = &live {
+                                    if !live.accepts(&key, ptr) {
+                                        continue;
                                     }
+                                }
+                                out.push((key, ptr.clone()));
+                                if out.len() >= max_ids {
+                                    break;
                                 }
                             }
                         }
@@ -3522,31 +3537,60 @@ impl ParallelQueryExecutor {
                     if let Some(index) = sec_map.get(field) {
                         let range_iter = index.get_map().range((start.clone(), end.clone()));
 
+                        // #452: the posting list is eventually consistent -
+                        // re-check the row it returns while an index update
+                        // is in flight. The budget counts the VERIFIED rows,
+                        // so a stale posting costs a fetch, never a wrong row
+                        // and never a short page.
+                        //
+                        // The OFFSET skip stays ahead of the storage lookup:
+                        // the pushdown's whole point is to walk the skipped
+                        // prefix without touching the storage (the skipped
+                        // postings are not read, so they cost nothing).
+                        let live = LiveCheck::new(plan, storage);
+                        let mut push = |doc_id: &Arc<str>| -> bool {
+                            if out.len() >= max_ids {
+                                return false;
+                            }
+                            if skipped < skip_in_scan {
+                                skipped += 1;
+                                return true;
+                            }
+                            let Some(ptr) = storage.index.get(doc_id.as_ref()) else {
+                                return true;
+                            };
+                            if matches!(ptr, Pointer::Deleted { .. }) {
+                                return true;
+                            }
+                            if let Some(live) = &live {
+                                if !live.accepts(doc_id.as_ref(), ptr) {
+                                    return true;
+                                }
+                            }
+                            out.push((doc_id.to_string(), ptr.clone()));
+                            true
+                        };
+
+                        let mut full = false;
                         if *reverse {
                             for (_, ids) in range_iter.rev() {
                                 for doc_id in ids.iter().rev() {
-                                    if skipped < skip_in_scan { skipped += 1; continue; }
-                                    if let Some(ptr) = storage.index.get(doc_id.as_ref()) {
-                                        if !matches!(ptr, Pointer::Deleted { .. }) {
-                                            out.push((doc_id.to_string(), ptr.clone()));
-                                            if out.len() >= max_ids { break; }
-                                        }
+                                    if !push(doc_id) {
+                                        full = true;
+                                        break;
                                     }
                                 }
-                                if out.len() >= max_ids { break; }
+                                if full { break; }
                             }
                         } else {
                             for (_, ids) in range_iter {
                                 for doc_id in ids {
-                                    if skipped < skip_in_scan { skipped += 1; continue; }
-                                    if let Some(ptr) = storage.index.get(doc_id.as_ref()) {
-                                        if !matches!(ptr, Pointer::Deleted { .. }) {
-                                            out.push((doc_id.to_string(), ptr.clone()));
-                                            if out.len() >= max_ids { break; }
-                                        }
+                                    if !push(doc_id) {
+                                        full = true;
+                                        break;
                                     }
                                 }
-                                if out.len() >= max_ids { break; }
+                                if full { break; }
                             }
                         }
                     }
@@ -4219,6 +4263,230 @@ mod tests {
             ids,
             vec!["r2".to_string(), "r3".to_string()],
             "the stale key must not return the row that moved away, and the limit must count the verified rows"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #452: a stale secondary posting must not return the row that moved away.
+    ///
+    /// The posting list is eventually consistent: the worker applies an
+    /// update asynchronously, so between the write and the apply the
+    /// posting still carries the document's OLD value. The scan re-checks
+    /// the row it returns while an update is in flight, so a stale posting
+    /// costs a fetch instead of a wrong row - and the limit counts the
+    /// VERIFIED rows, so the page stays full.
+    #[test]
+    fn a_stale_secondary_posting_does_not_return_the_row() {
+        use crate::config::{DurabilityMode, HakoConfig};
+        use crate::document::hako_doc::HakoDoc;
+        use crate::document::value::Value;
+        use crate::engine::Hako;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hako-452-stale-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Hako::open(
+            &dir,
+            HakoConfig {
+                durability_mode: DurabilityMode::Manual,
+                ..Default::default()
+            },
+        )
+        .expect("open");
+
+        // 60 rows under one value: the planner's small-collection heuristic
+        // only rides the index above 50 candidates per worker.
+        for i in 0..60 {
+            let mut doc = HakoDoc::default();
+            doc.insert("name", Value::String("mango".into()));
+            doc.insert("score", Value::Int(i));
+            db.put("records", &format!("r{i:02}"), &doc).expect("put");
+        }
+        db.create_index("records", "name").expect("index");
+        assert!(db.await_quiescent(Duration::from_secs(30)), "quiescence");
+
+        // r00 moves away: the worker drops its old posting.
+        let mut moved = HakoDoc::default();
+        moved.insert("name", Value::String("apple".into()));
+        moved.insert("score", Value::Int(0));
+        db.put("records", "r00", &moved).expect("put");
+        assert!(db.await_quiescent(Duration::from_secs(30)), "quiescence");
+
+        // The stale posting lands (the shape the backfill race leaves
+        // behind: the posting list points at a document that no longer
+        // carries the value).
+        {
+            let mut mgr = db.indexes.write().unwrap();
+            let key = crate::index::index_key::encode_scalar(&Value::String("mango".into()));
+            mgr.secondary
+                .get_mut("records")
+                .and_then(|m| m.get_mut("name"))
+                .expect("the secondary index")
+                .insert(key, "r00".to_string());
+        }
+
+        // The scan that finds it: the plan trusts the index (the posting
+        // list IS the answer), but an index update is in flight, so the row
+        // must be verified against the document before it is returned.
+        let mut q = Query::new("records");
+        q.filters.push(Filter {
+            field: "name".into(),
+            op: Operator::Eq,
+            value: Value::String("mango".into()),
+        });
+        q.limit = Some(2);
+        let indexes = db.indexes.read().unwrap();
+        let mut plan = crate::query::planner::QueryPlanner::plan(&q, &indexes, 60, 1, true, true);
+        assert!(
+            plan.filters_satisfied_by_index,
+            "the plan must trust the secondary scan"
+        );
+        assert!(
+            matches!(plan.scan, ScanType::SecondaryIndex { .. }),
+            "the scan must be the point scan, got {:?}",
+            plan.scan
+        );
+        plan.index_pending = Some(Arc::new(AtomicUsize::new(1)));
+
+        let shard = db.get_shard("records").expect("shard");
+        let storage = shard.read().unwrap();
+        let executor = ParallelQueryExecutor::new(1);
+        let ids: Vec<String> = executor
+            .execute_single_scan(
+                &storage,
+                &indexes,
+                &plan,
+                &plan.scan,
+                plan.scan_limit,
+                plan.offset,
+                false,
+            )
+            .expect("scan")
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["r01".to_string(), "r02".to_string()],
+            "the stale posting must not return the row that moved away, and the limit must count the verified rows"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #452: the same contract for the secondary RANGE scan (the bounds
+    /// come from the filter, so the stale posting names a row that no
+    /// longer satisfies it).
+    #[test]
+    fn a_stale_secondary_range_posting_does_not_return_the_row() {
+        use crate::config::{DurabilityMode, HakoConfig};
+        use crate::document::hako_doc::HakoDoc;
+        use crate::document::value::Value;
+        use crate::engine::Hako;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hako-452-range-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Hako::open(
+            &dir,
+            HakoConfig {
+                durability_mode: DurabilityMode::Manual,
+                ..Default::default()
+            },
+        )
+        .expect("open");
+
+        for i in 0..60 {
+            let mut doc = HakoDoc::default();
+            doc.insert("score", Value::Int(i));
+            db.put("records", &format!("r{i:02}"), &doc).expect("put");
+        }
+        db.create_index("records", "score").expect("index");
+        assert!(db.await_quiescent(Duration::from_secs(30)), "quiescence");
+
+        // r10 drops out of the range: the worker moves its posting.
+        let mut moved = HakoDoc::default();
+        moved.insert("score", Value::Int(5));
+        db.put("records", "r10", &moved).expect("put");
+        assert!(db.await_quiescent(Duration::from_secs(30)), "quiescence");
+
+        // The stale posting lands under the old value.
+        {
+            let mut mgr = db.indexes.write().unwrap();
+            let key = crate::index::index_key::encode_scalar(&Value::Int(10));
+            mgr.secondary
+                .get_mut("records")
+                .and_then(|m| m.get_mut("score"))
+                .expect("the secondary index")
+                .insert(key, "r10".to_string());
+        }
+
+        // `score >= 10 ORDER BY score` rides the secondary range scan, and
+        // the filter is satisfied by the bounds.
+        let mut q = Query::new("records");
+        q.filters.push(Filter {
+            field: "score".into(),
+            op: Operator::Gte,
+            value: Value::Int(10),
+        });
+        q.order_by.push(OrderBy {
+            field: "score".into(),
+            ascending: true,
+        });
+        q.limit = Some(2);
+        let indexes = db.indexes.read().unwrap();
+        let mut plan = crate::query::planner::QueryPlanner::plan(&q, &indexes, 60, 1, true, true);
+        assert!(
+            plan.filters_satisfied_by_index,
+            "the plan must trust the secondary range scan"
+        );
+        assert!(
+            matches!(plan.scan, ScanType::SecondaryIndexRange { .. }),
+            "the scan must be the range scan, got {:?}",
+            plan.scan
+        );
+        plan.index_pending = Some(Arc::new(AtomicUsize::new(1)));
+
+        let shard = db.get_shard("records").expect("shard");
+        let storage = shard.read().unwrap();
+        let executor = ParallelQueryExecutor::new(1);
+        let ids: Vec<String> = executor
+            .execute_single_scan(
+                &storage,
+                &indexes,
+                &plan,
+                &plan.scan,
+                plan.scan_limit,
+                plan.offset,
+                false,
+            )
+            .expect("scan")
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["r11".to_string(), "r12".to_string()],
+            "the stale posting must not return the row that left the range, and the limit must count the verified rows"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
