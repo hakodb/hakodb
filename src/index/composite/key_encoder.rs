@@ -375,16 +375,7 @@ pub fn encode_composite_order(
                         .unwrap_or([0; 4]),
                 ) as usize;
                 let content = data.get(4..4 + len).unwrap_or(&[]);
-                if desc {
-                    // the Desc payload stores the content inverted
-                    let mut owned = content.to_vec();
-                    for b in owned.iter_mut() {
-                        *b = !*b;
-                    }
-                    push_escaped(&mut enc, &owned);
-                } else {
-                    push_escaped(&mut enc, content);
-                }
+                push_escaped(&mut enc, content, desc);
             }
             // Map / Array / Reference / BlobLink: a bare type tag, so the
             // order carries the type only (the payload does too).
@@ -409,7 +400,7 @@ pub fn encode_composite_order(
     if let Some(len_bytes) = payload.get(pos..pos + 2) {
         let len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
         if let Some(doc) = payload.get(pos + 2..pos + 2 + len) {
-            push_escaped(&mut out, doc);
+            push_escaped(&mut out, doc, false);
         }
     }
     out
@@ -440,8 +431,13 @@ fn order_marker(tag: u8) -> u8 {
 /// lexicographic order. A 0x00, a 0xFE and a 0xFF become two-byte
 /// sequences, so the text never carries a 0x00 0x00 pair and the field
 /// terminator stays unambiguous.
-fn push_escaped(out: &mut SmallVec<[u8; 32]>, text: &[u8]) {
-    for &b in text {
+///
+/// A `Desc` field stores its content inverted, so the escape runs on the
+/// TRUE byte (the payload byte inverted back) and the whole field encoding
+/// is inverted afterwards.
+fn push_escaped(out: &mut SmallVec<[u8; 32]>, text: &[u8], desc: bool) {
+    for &raw in text {
+        let b = if desc { !raw } else { raw };
         match b {
             0x00 => out.extend_from_slice(&[0x00, 0x01]),
             0xFE => out.extend_from_slice(&[0xFE, 0x00]),
