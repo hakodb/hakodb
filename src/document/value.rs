@@ -315,6 +315,24 @@ pub fn prune_value(value: &Value, paths: &[Vec<&str>]) -> Value {
     }
 }
 
+/// The value a dotted path names inside a Map value (Map-only descent,
+/// fail-closed on a miss) - the same shape as
+/// [`crate::document::hako_doc::HakoDoc::get_path`], for a value that is
+/// already decoded.
+pub(crate) fn value_at_path<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut cur = value;
+    for seg in path.split('.') {
+        if seg.is_empty() {
+            return None;
+        }
+        cur = match cur {
+            Value::Map(m) => m.iter().find(|(k, _)| k.as_ref() == seg).map(|(_, v)| v)?,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
 /// How a projection selects one top-level field.
 enum Projection<'a> {
     /// The projection names the field outright: the value is kept as-is.

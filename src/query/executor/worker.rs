@@ -517,7 +517,11 @@ fn decode_projected_fields<'a>(
     // the same fail-soft shape a corrupt value has.
     for (key_bytes, tag, data) in view.iter_raw() {
         let wanted = prefixes.iter().any(|p| name_bytes_eq(key_bytes, p.as_bytes()))
-            || plan.order_by.iter().any(|o| name_bytes_eq(key_bytes, o.field.as_bytes()));
+            // #467: a dotted ORDER BY names a nested value, so the row needs
+            // its TOP-LEVEL field (`profile` for `profile.nick`).
+            || plan.order_by.iter().any(|o| {
+                name_bytes_eq(key_bytes, order_field_prefix(o.field.as_str()).as_bytes())
+            });
         if !wanted {
             continue;
         }
@@ -551,13 +555,34 @@ pub(crate) fn unified_match_projected_doc<'a>(
     fields.retain(|(key, _)| key.as_ref() != "_time");
     for order in &plan.order_by {
         let name = order.field.as_str();
-        if name == "id" || name == "_time" || fields.iter().any(|(key, _)| key.as_ref() == name) {
+        if name == "id" || name == "_time" {
+            continue;
+        }
+        // #467: a dotted ORDER BY names a NESTED value. The row carries the
+        // top-level field (`profile`), not the path (`profile.nick`), so the
+        // sort's `doc.get_path(name)` found nothing and every row compared
+        // equal - the rows kept the scan order. The top-level field has to
+        // be in the row WHOLE: a projection that pruned it to other
+        // subpaths does not carry the ORDER BY value either.
+        let top = order_field_prefix(name);
+        let have = if top.len() == name.len() {
+            fields.iter().any(|(key, _)| key.as_ref() == name)
+        } else {
+            fields
+                .iter()
+                .find(|(key, _)| key.as_ref() == top)
+                .and_then(|(_, value)| {
+                    crate::document::value::value_at_path(value, &name[top.len() + 1..])
+                })
+                .is_some()
+        };
+        if have {
             continue;
         }
         // The field is not in the projection: pull it from the body.
         let found = view
             .iter_raw()
-            .find(|(key, _, _)| *key == name.as_bytes())
+            .find(|(key, _, _)| *key == top.as_bytes())
             .and_then(|(_, tag, data)| crate::document::hako_doc::decode_value(tag, data));
         if let Some(value) = found {
             // #397: `HakoDoc.fields` is sorted by name (`HakoDoc::get` /
@@ -566,11 +591,23 @@ pub(crate) fn unified_match_projected_doc<'a>(
             // lookup missed a field that IS there, every row compared
             // equal in the executor's final sort and the rows kept the
             // scan order.
-            let pos = fields.partition_point(|(key, _)| key.as_ref() < name);
-            fields.insert(pos, (crate::document::hako_doc::intern_field(name), value));
+            if let Some(pos) = fields.iter().position(|(key, _)| key.as_ref() == top) {
+                // The field is there, but pruned to the projection's
+                // subpaths: replace it with the whole body value.
+                fields[pos].1 = value;
+            } else {
+                let pos = fields.partition_point(|(key, _)| key.as_ref() < top);
+                fields.insert(pos, (crate::document::hako_doc::intern_field(top), value));
+            }
         }
     }
     Some(HakoDoc { fields, _time: view._time })
+}
+
+/// The top-level field an ORDER BY path needs in the row: the path's first
+/// segment (`profile.nick` -> `profile`). A plain field is its own.
+fn order_field_prefix(field: &str) -> &str {
+    field.split('.').next().unwrap_or(field)
 }
 
 /// Internal helper to check ID and Timestamp without scanning document body.
