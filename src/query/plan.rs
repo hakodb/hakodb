@@ -1,7 +1,7 @@
 use crate::document::value::Value;
+use crate::index::composite::key_encoder::OrderKey;
 use crate::index::index_key::IndexKey;
 use crate::index::vector::Metric;
-use smallvec::SmallVec;
 use std::ops::Bound;
 
 use super::filter::{Filter, Operator};
@@ -37,7 +37,7 @@ pub enum ScanType {
     #[allow(clippy::type_complexity)]
     CompositeIndexRange {
         index_id: u32,
-        ranges: Vec<(Bound<SmallVec<[u8; 32]>>, Bound<SmallVec<[u8; 32]>>)>,
+        ranges: Vec<(Bound<OrderKey>, Bound<OrderKey>)>,
         reverse: bool,
     },
     SecondaryIndexRange {
@@ -88,8 +88,8 @@ pub enum ScanType {
     },
     // UPDATED: CursorIndex now defines a strict range
     CursorIndex {
-        start: Bound<SmallVec<[u8; 32]>>,
-        end: Bound<SmallVec<[u8; 32]>>,
+        start: Bound<OrderKey>,
+        end: Bound<OrderKey>,
         index_id: u32,
         reverse: bool,
     },

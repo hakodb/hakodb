@@ -101,7 +101,10 @@ impl UniqueLedger {
     pub fn load_from_tree(
         &self,
         index_id: u32,
-        tree: &std::collections::BTreeMap<ClaimPrefix, Arc<str>>,
+        tree: &std::collections::BTreeMap<
+            crate::index::composite::key_encoder::CompositeKey,
+            Arc<str>,
+        >,
     ) -> Result<usize, HakoError> {
         // Tree keys = prefix + doc-id-tail per the key-encoder layout;
         // the tail rides the last (2 + len) bytes.
@@ -113,6 +116,7 @@ impl UniqueLedger {
             // [doc-id-len u16][doc-id bytes]. The value carries the
             // doc id, so the tail is exactly (2 + id.len()) bytes —
             // verify the self-check bytes before trusting the slice.
+            let key = key.as_bytes();
             let n = key.len();
             let idl = doc_id.len();
             if n < idl + 4

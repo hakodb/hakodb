@@ -1,5 +1,7 @@
 use crate::document::value::Value;
 use smallvec::SmallVec;
+use std::borrow::Borrow;
+use std::cmp::Ordering;
 
 use super::definition::{CompositeIndexDefinition, SortDirection};
 
@@ -217,6 +219,244 @@ fn decode_value_bytes(tag: u8, data: &[u8], direction: &SortDirection) -> Option
             Some(Value::Timestamp(i64::from_be_bytes(raw)))
         }
         _ => None,
+    }
+}
+
+/// A composite tree key: the PERSISTED payload plus the value-order bytes
+/// (hakodb#473).
+///
+/// The payload is not order-preserving - the strings are length-first and
+/// the Int / Timestamp values are two's-complement - so the tree used to
+/// walk in the ENCODED order while the planner claimed the walk satisfies
+/// the ORDER BY (and a range across zero panicked). The tree compares the
+/// ORDER bytes instead: one memcmp, and it IS the value order.
+///
+/// The PERSISTED bytes do not change: the payload is the same byte string
+/// the encoder writes and the order bytes ride along unserialized, so a
+/// snapshot written by the old build loads (and writes back) unchanged.
+#[derive(Clone, Debug)]
+pub struct CompositeKey {
+    /// The encoded tuple + the doc-id tail: the persisted payload.
+    pub bytes: SmallVec<[u8; 32]>,
+    /// The value in an order-preserving byte order (not persisted).
+    pub order: OrderKey,
+}
+
+/// The comparison domain of a composite key: the order bytes. The range
+/// bounds borrow it, so the tree can be walked with them.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OrderKey(pub SmallVec<[u8; 32]>);
+
+impl CompositeKey {
+    /// The key for a payload: the order bytes are derived from it.
+    pub fn new(def: &CompositeIndexDefinition, bytes: SmallVec<[u8; 32]>) -> Self {
+        let order = OrderKey(encode_composite_order(def, &bytes));
+        CompositeKey { bytes, order }
+    }
+
+    /// The encoded tuple: the persisted payload.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Borrow<OrderKey> for CompositeKey {
+    fn borrow(&self) -> &OrderKey {
+        &self.order
+    }
+}
+
+impl PartialEq for CompositeKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.order == other.order
+    }
+}
+
+impl Eq for CompositeKey {}
+
+impl PartialOrd for CompositeKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CompositeKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // The ORDER bytes: one memcmp, and it IS the value order.
+        self.order.cmp(&other.order)
+    }
+}
+
+/// The persisted bytes are the payload alone - the order bytes ride along
+/// unserialized, so the snapshot format does not change.
+impl serde::Serialize for CompositeKey {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.bytes.serialize(serializer)
+    }
+}
+
+/// The value-order bytes of a composite payload (hakodb#473).
+///
+/// The order bytes are the same tuple in an order-preserving byte order,
+/// so the memcmp over them is the value comparison:
+///
+/// - the type marker comes first (the types sort the way
+///   `Value::type_weight` sorts them),
+/// - `Int` / `Timestamp`: the sign bit flipped,
+/// - `Float`: the IEEE total order,
+/// - `String` / `Binary`: the content, escaped (NOT the length first),
+/// - every field ends with a terminator, so a field is self-delimiting:
+///   the tuple bytes of two different tuples are never a prefix of each
+///   other, so the keys of one tuple stay adjacent in the tree (the unique
+///   ledger's duplicate detection needs that) and a prefix range selects
+///   exactly its own tuples,
+/// - a `Desc` field: the WHOLE field encoding is inverted, so the
+///   ascending walk is the descending value order (the terminator inverts
+///   to 0xFF 0xFF, the highest possible, so the inversion really reverses
+///   the order).
+///
+/// The ASC order bytes never carry a 0xFF, so the `prefix + 0xFF` open end
+/// still covers every key with that prefix.
+pub fn encode_composite_order(
+    def: &CompositeIndexDefinition,
+    payload: &[u8],
+) -> SmallVec<[u8; 32]> {
+    let mut out: SmallVec<[u8; 32]> = SmallVec::new();
+    let mut pos = 4; // the index id
+    for field in &def.fields {
+        let Some(&tag) = payload.get(pos) else { break };
+        let Some(end) = order_span(payload, pos, tag) else {
+            // A malformed payload: the raw tail behind a 0xFF marker, so the
+            // malformed keys sort last and stay distinguishable.
+            out.push(0xFF);
+            out.extend_from_slice(&payload[pos..]);
+            return out;
+        };
+        let desc = matches!(field.direction, SortDirection::Desc);
+        let data = &payload[pos + 1..end];
+        // The ASC field encoding: the type marker, the value in the value
+        // domain, the field terminator.
+        let mut enc: SmallVec<[u8; 32]> = SmallVec::new();
+        enc.push(order_marker(tag));
+        match tag {
+            0 => {}
+            1 => enc.push(data.first().copied().unwrap_or(0)),
+            2 | 6 => {
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(data);
+                if desc {
+                    // the Desc payload stores the bytes inverted
+                    for b in raw.iter_mut() {
+                        *b = !*b;
+                    }
+                }
+                // The sign flip: the memcmp over the big-endian bytes is the
+                // signed order.
+                raw[0] ^= 0x80;
+                enc.extend_from_slice(&raw);
+            }
+            3 => {
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(data);
+                if desc {
+                    for b in raw.iter_mut() {
+                        *b = !*b;
+                    }
+                }
+                let bits = u64::from_be_bytes(raw);
+                enc.extend_from_slice(&crate::index::index_key::total_order_bits(bits).to_be_bytes());
+            }
+            4 | 5 => {
+                // the content (NOT the length prefix - that is what put the
+                // strings in the length-first order)
+                let len = u32::from_be_bytes(
+                    data.get(0..4)
+                        .and_then(|s| s.try_into().ok())
+                        .unwrap_or([0; 4]),
+                ) as usize;
+                let content = data.get(4..4 + len).unwrap_or(&[]);
+                if desc {
+                    // the Desc payload stores the content inverted
+                    let mut owned = content.to_vec();
+                    for b in owned.iter_mut() {
+                        *b = !*b;
+                    }
+                    push_escaped(&mut enc, &owned);
+                } else {
+                    push_escaped(&mut enc, content);
+                }
+            }
+            // Map / Array / Reference / BlobLink: a bare type tag, so the
+            // order carries the type only (the payload does too).
+            _ => {}
+        }
+        // The field terminator.
+        enc.push(0);
+        enc.push(0);
+        if desc {
+            // The whole field inverted: the ascending walk is the descending
+            // value order.
+            for b in enc.iter_mut() {
+                *b = !*b;
+            }
+        }
+        out.extend_from_slice(&enc);
+        pos = end;
+    }
+    // The doc-id tail (the length-prefixed doc id): the escaped doc id, so
+    // the docs with the same tuple order by their id - the tiebreaker the
+    // scan path uses.
+    if let Some(len_bytes) = payload.get(pos..pos + 2) {
+        let len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
+        if let Some(doc) = payload.get(pos + 2..pos + 2 + len) {
+            push_escaped(&mut out, doc);
+        }
+    }
+    out
+}
+
+/// The type markers, in the VALUE order (`Value::type_weight`): the bytes
+/// compare the types the way the scan path sorts them. The markers stay
+/// below 0xFF, so the `prefix + 0xFF` open end covers every key with that
+/// prefix.
+fn order_marker(tag: u8) -> u8 {
+    match tag {
+        0 => 1,  // Null (the ServerTimestamp folds into it)
+        1 => 2,  // Bool
+        2 => 3,  // Int
+        3 => 4,  // Float
+        6 => 5,  // Timestamp
+        4 => 6,  // String
+        5 => 7,  // Binary
+        11 => 8, // BlobLink
+        10 => 9, // Reference
+        9 => 10, // Array
+        8 => 11, // Map
+        _ => 12,  // an unknown tag sorts last
+    }
+}
+
+/// The escaped text: the memcmp over two escaped texts is their
+/// lexicographic order. A 0x00, a 0xFE and a 0xFF become two-byte
+/// sequences, so the text never carries a 0x00 0x00 pair and the field
+/// terminator stays unambiguous.
+fn push_escaped(out: &mut SmallVec<[u8; 32]>, text: &[u8]) {
+    for &b in text {
+        match b {
+            0x00 => out.extend_from_slice(&[0x00, 0x01]),
+            0xFE => out.extend_from_slice(&[0xFE, 0x00]),
+            0xFF => out.extend_from_slice(&[0xFE, 0x01]),
+            _ => out.push(b),
+        }
+    }
+}
+
+/// The width of one encoded value inside a composite payload. The bare
+/// type tags (Map / Array / Reference / BlobLink) carry no payload.
+fn order_span(key: &[u8], pos: usize, tag: u8) -> Option<usize> {
+    match tag {
+        8..=11 => value_span(key, pos, 0),
+        _ => value_span(key, pos, tag),
     }
 }
 
