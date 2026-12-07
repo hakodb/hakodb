@@ -475,6 +475,25 @@ fn top_keys(view: &HakoDocView, orders: &[OrderBy]) -> Vec<TopKey> {
         .collect()
 }
 
+/// The ORDER BY value of a projected row (#467): the flat field, or the
+/// nested value under a dotted path. The row carries the top-level field
+/// (`profile`), so a dotted path descends into it - Map-only, like
+/// `HakoDoc::get_path`.
+fn projected_order_value<'a>(
+    fields: &'a [(String, Value)],
+    path: &str,
+) -> Option<&'a Value> {
+    let (top, rest) = match path.split_once('.') {
+        Some((top, rest)) => (top, Some(rest)),
+        None => (path, None),
+    };
+    let value = fields.iter().find(|(k, _)| k.as_str() == top).map(|(_, v)| v)?;
+    match rest {
+        Some(rest) => crate::document::value::value_at_path(value, rest),
+        None => Some(value),
+    }
+}
+
 /// The per-query setup of a covering read (hakodb#388).
 struct CoveringScan<'a> {
     def: &'a crate::index::composite::definition::CompositeIndexDefinition,
@@ -3099,8 +3118,8 @@ impl ParallelQueryExecutor {
                         // placeholder - so the projected path sorted by id
                         // while the decoded path sorted by time.
                         _ => {
-                            let av = fields_a.iter().find(|(k, _)| k == &order.field).map(|(_, v)| v);
-                            let bv = fields_b.iter().find(|(k, _)| k == &order.field).map(|(_, v)| v);
+                            let av = projected_order_value(fields_a, &order.field);
+                            let bv = projected_order_value(fields_b, &order.field);
                             av.cmp(&bv)
                         }
                     };

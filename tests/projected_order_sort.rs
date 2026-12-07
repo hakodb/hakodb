@@ -143,3 +143,145 @@ fn projected_query_keeps_the_order_of_one_field_outside_the_projection() {
         "the projection changed the order: {projected:?} vs {plain:?}"
     );
 }
+
+// --- issue #467: a DOTTED ORDER BY ------------------------------------
+//
+// The ORDER BY names a nested value (`profile.nick`), not a body field.
+// The projected decode looked the field up by its literal name, so the
+// row carried no `profile` at all, the sort's `get_path("profile.nick")`
+// read `None` for every row, every row compared equal and the rows kept
+// the scan order.
+
+/// The nested values that decide the order - not in the insertion order.
+const NICKS: [&str; 12] = [
+    "b0", "b2", "b4", "b6", "b8", "b10", "a001", "a003", "a005", "a007", "a009", "a011",
+];
+
+fn open_nested() -> Hako {
+    let dir = temp_dir();
+    let mut cfg = HakoConfig::default();
+    cfg.durability_mode = DurabilityMode::Manual;
+    let db = Hako::open(&dir, cfg).expect("open");
+    let mut batch = Vec::new();
+    for (i, nick) in NICKS.iter().enumerate() {
+        let mut doc = HakoDoc::default();
+        doc.insert("key", Value::Int(1));
+        doc.insert("name", Value::String(format!("n{i:02}")));
+        doc.insert("zone", Value::String(format!("z{i:02}")));
+        doc.insert(
+            "profile",
+            Value::Map(vec![
+                ("nick".into(), Value::String((*nick).into())),
+                ("other".into(), Value::Int(i as i64)),
+            ]),
+        );
+        batch.push(BatchMutation::Put {
+            collection: "records".into(),
+            doc_id: format!("d{i:02}"),
+            doc,
+        });
+    }
+    db.write_batch(batch).expect("seed");
+    // A secondary index on "key": the scan rides it, so it does not
+    // satisfy the order on "profile.nick".
+    db.create_index("records", "key").expect("secondary");
+    db
+}
+
+/// The ids in the order the nicks sort in.
+fn ids_by_nick() -> Vec<String> {
+    let mut pairs: Vec<(&str, String)> = NICKS
+        .iter()
+        .enumerate()
+        .map(|(i, nick)| (*nick, format!("d{i:02}")))
+        .collect();
+    pairs.sort_by(|a, b| a.0.cmp(b.0));
+    pairs.into_iter().map(|(_, id)| id).collect()
+}
+
+#[test]
+fn projected_query_keeps_the_order_of_a_dotted_order_by() {
+    let db = open_nested();
+
+    let order = |projection: bool| {
+        let mut q = Query::new("records")
+            .where_filter("key", Operator::Gt, Value::Int(0))
+            .order_by("profile.nick", true);
+        if projection {
+            q = q.select_fields(vec!["name".into()]);
+        }
+        ids_in_order(&db, q)
+    };
+
+    let plain = order(false);
+    let projected = order(true);
+    assert_eq!(plain.len(), NICKS.len());
+    assert_eq!(plain, ids_by_nick(), "the plain query is not sorted");
+    assert_eq!(
+        projected, plain,
+        "the projection changed the order: {projected:?} vs {plain:?}"
+    );
+}
+
+#[test]
+fn projected_query_keeps_the_order_of_a_dotted_order_by_without_an_index() {
+    let db = open_nested();
+
+    // A filter no index serves: the matcher decodes the projection (the
+    // other projected path).
+    let order = |projection: bool| {
+        let mut q = Query::new("records")
+            .where_filter("zone", Operator::Ne, Value::String("none".into()))
+            .order_by("profile.nick", true);
+        if projection {
+            q = q.select_fields(vec!["name".into()]);
+        }
+        ids_in_order(&db, q)
+    };
+
+    let plain = order(false);
+    let projected = order(true);
+    assert_eq!(plain.len(), NICKS.len());
+    assert_eq!(plain, ids_by_nick(), "the plain query is not sorted");
+    assert_eq!(
+        projected, plain,
+        "the projection changed the order: {projected:?} vs {plain:?}"
+    );
+}
+
+#[test]
+fn projected_query_keeps_the_order_when_the_projection_prunes_the_order_by_subtree() {
+    let db = open_nested();
+
+    // The projection names the same top-level field, but another subpath:
+    // the ORDER BY subtree is pruned away by the projection.
+    let q = Query::new("records")
+        .where_filter("key", Operator::Gt, Value::Int(0))
+        .order_by("profile.nick", true)
+        .select_fields(vec!["profile.other".into()]);
+    let projected = ids_in_order(&db, q);
+    assert_eq!(
+        projected,
+        ids_by_nick(),
+        "the projection changed the order: {projected:?}"
+    );
+}
+
+#[test]
+fn projected_ffi_query_keeps_the_order_of_a_dotted_order_by() {
+    let db = open_nested();
+
+    let query = Query::new("records")
+        .where_filter("key", Operator::Gt, Value::Int(0))
+        .order_by("profile.nick", true);
+    let rows = db
+        .query_projected_zero_copy(query, &["name".into()])
+        .expect("projected query");
+    let ids: Vec<String> = rows.into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids.len(), NICKS.len());
+    assert_eq!(
+        ids,
+        ids_by_nick(),
+        "the FFI projected path changed the order: {ids:?}"
+    );
+}
