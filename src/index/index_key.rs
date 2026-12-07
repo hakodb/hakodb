@@ -1,10 +1,217 @@
 use crate::document::value::Value;
+use smallvec::SmallVec;
 use std::cell::RefCell;
+use std::cmp::Ordering;
 
 thread_local! {
     /// Reused encode buffer for index maintenance (`index_document` encodes
     /// every indexed field per write). Borrowed per field, never escapes.
     pub static ENC_SCRATCH: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(128));
+}
+
+/// A secondary-index key: the encoded value plus the ORDER bytes.
+///
+/// The map that holds the postings compares the keys with a memcmp over
+/// the ORDER bytes - the same cost as the old raw-byte comparison - and
+/// the order is the VALUE order (#472). The raw encoding is not
+/// order-preserving (the two's-complement Ints put the negatives after
+/// the positives, the Strings are length-first), so a range pushdown and
+/// an ORDER BY that rode the index answered with the wrong rows - and a
+/// range across zero panicked.
+///
+/// The PERSISTED bytes are unchanged: the payload is the same byte string
+/// the encoder writes, and the order bytes ride along unserialized.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(transparent)]
+pub struct IndexKey {
+    /// The encoded value: the persisted payload.
+    bytes: SmallVec<[u8; 32]>,
+    /// The value in an order-preserving byte order (not persisted).
+    #[serde(skip)]
+    order: SmallVec<[u8; 32]>,
+}
+
+impl IndexKey {
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        IndexKey {
+            bytes: SmallVec::from_slice(bytes),
+            order: order_bytes(bytes),
+        }
+    }
+
+    /// The encoded value: the persisted payload.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl From<Vec<u8>> for IndexKey {
+    fn from(v: Vec<u8>) -> Self {
+        let order = order_bytes(&v);
+        IndexKey {
+            bytes: SmallVec::from_vec(v),
+            order,
+        }
+    }
+}
+
+impl From<&[u8]> for IndexKey {
+    fn from(v: &[u8]) -> Self {
+        IndexKey::from_bytes(v)
+    }
+}
+
+/// The load path rebuilds the order bytes: they are not persisted.
+impl<'de> serde::Deserialize<'de> for IndexKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let bytes = SmallVec::<[u8; 32]>::deserialize(deserializer)?;
+        Ok(IndexKey::from_bytes(&bytes))
+    }
+}
+
+impl PartialEq for IndexKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for IndexKey {}
+
+impl PartialOrd for IndexKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for IndexKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // The ORDER bytes: one memcmp, and it IS the value order.
+        self.order.cmp(&other.order)
+    }
+}
+
+/// The order bytes of an encoded value: the value in an order-preserving
+/// byte order, so a memcmp over them is the value comparison.
+///
+/// - `Int` / `Timestamp`: the sign bit flipped (the memcmp is the signed
+///   order),
+/// - `Float`: the IEEE total order,
+/// - `String` / `Binary`: the content (not the length first),
+/// - `Reference`: (collection, doc id), escaped so the memcmp is the
+///   tuple order,
+/// - the rest: the raw payload (already in the value order).
+///
+/// A malformed key (a truncated payload) or an unknown tag gets the raw
+/// bytes behind a 0xFF marker, so the order stays a strict total order:
+/// the marker sorts the malformed keys after the well-formed ones, and
+/// among themselves by their raw bytes.
+fn order_bytes(raw: &[u8]) -> SmallVec<[u8; 32]> {
+    let mut out = SmallVec::new();
+    let Some(&tag) = raw.first() else {
+        // No tag at all: the raw bytes (an empty key sorts first).
+        out.extend_from_slice(raw);
+        return out;
+    };
+    match tag {
+        // Null / Bool / Map / Array / BlobLink: the payload is already in
+        // the value order.
+        0 | 1 | 8 | 9 | 11 => {
+            out.push(tag);
+            out.extend_from_slice(&raw[1..]);
+        }
+        // Int / Timestamp: the sign bit flipped.
+        2 | 6 => match raw.get(1..9) {
+            Some(p) => {
+                out.push(tag);
+                out.push(p[0] ^ 0x80);
+                out.extend_from_slice(&p[1..]);
+            }
+            None => malformed_order(raw, &mut out),
+        },
+        // Float: the IEEE total order.
+        3 => match raw.get(1..9) {
+            Some(p) => {
+                let bits = u64::from_be_bytes(p.try_into().expect("8 bytes"));
+                out.push(tag);
+                out.extend_from_slice(&total_order_bits(bits).to_be_bytes());
+            }
+            None => malformed_order(raw, &mut out),
+        },
+        // String / Binary: the content, not the length first.
+        4 | 5 => {
+            let len = u32::from_be_bytes(
+                raw.get(1..5)
+                    .and_then(|s| s.try_into().ok())
+                    .unwrap_or([0; 4]),
+            ) as usize;
+            match raw.get(5..5 + len) {
+                Some(content) => {
+                    out.push(tag);
+                    out.extend_from_slice(content);
+                }
+                None => malformed_order(raw, &mut out),
+            }
+        }
+        // Reference: (collection, doc id).
+        10 => match ref_parts(&raw[1..]) {
+            Some((col, doc)) => {
+                out.push(tag);
+                push_escaped(&mut out, col);
+                push_escaped(&mut out, doc);
+            }
+            None => malformed_order(raw, &mut out),
+        },
+        // Unknown tag: the raw bytes behind the marker.
+        _ => malformed_order(raw, &mut out),
+    }
+    out
+}
+
+/// The raw bytes behind the 0xFF marker: the malformed keys sort after
+/// the well-formed ones, and among themselves by their raw bytes.
+fn malformed_order(raw: &[u8], out: &mut SmallVec<[u8; 32]>) {
+    out.push(0xFF);
+    out.extend_from_slice(raw);
+}
+
+/// The IEEE total order as a byte string: the `f64::total_cmp` transform
+/// (the negative values are mirrored) with the sign bit flipped, so the
+/// unsigned (byte) comparison is the signed one.
+fn total_order_bits(bits: u64) -> u64 {
+    let mut v = bits as i64;
+    v ^= (((v >> 63) as u64) >> 1) as i64;
+    (v as u64) ^ (1 << 63)
+}
+
+/// The (collection, doc id) of a Reference payload.
+fn ref_parts(payload: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut pos = 0;
+    let col_len = *payload.get(pos)? as usize;
+    pos += 1;
+    let col = payload.get(pos..pos + col_len)?;
+    pos += col_len;
+    let doc_len = *payload.get(pos)? as usize;
+    pos += 1;
+    let doc = payload.get(pos..pos + doc_len)?;
+    Some((col, doc))
+}
+
+/// The escaped text: a 0x00 becomes 0x00 0xFF, the end is 0x00 0x00. The
+/// memcmp over two escaped texts is their lexicographic order.
+fn push_escaped(out: &mut SmallVec<[u8; 32]>, text: &[u8]) {
+    for &b in text {
+        if b == 0 {
+            out.push(0);
+            out.push(0xFF);
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(0);
+    out.push(0);
 }
 
 pub fn encode_scalar(value: &Value) -> Vec<u8> {
@@ -322,6 +529,81 @@ mod tests {
         assert_equiv(0x47, b"12");
         // Unknown tag falls back.
         assert_equiv(0xFF, b"zzz");
+    }
+
+    /// The order bytes are the VALUE order (#472): the memcmp over them
+    /// is the comparison a caller expects, whatever the encoding did.
+    #[test]
+    fn the_order_bytes_are_the_value_order() {
+        let key = |v: Value| IndexKey::from_bytes(&encode_scalar(&v));
+
+        // The Int: signed (the raw bytes put the negatives last).
+        assert!(key(Value::Int(-10)) < key(Value::Int(-1)));
+        assert!(key(Value::Int(-1)) < key(Value::Int(0)));
+        assert!(key(Value::Int(0)) < key(Value::Int(1)));
+        // The Timestamp: signed, like the Int.
+        assert!(key(Value::Timestamp(-1)) < key(Value::Timestamp(1)));
+        // The Float: the IEEE total order (the NaNs included).
+        assert!(key(Value::Float(-1.5)) < key(Value::Float(-0.0)));
+        assert!(key(Value::Float(-0.0)) < key(Value::Float(0.0)));
+        assert!(key(Value::Float(0.0)) < key(Value::Float(1.5)));
+        assert!(key(Value::Float(f64::from_bits(0xfff8000000000000)))
+            < key(Value::Float(f64::NAN)));
+        assert!(key(Value::Float(f64::NAN))
+            < key(Value::Float(f64::from_bits(0x7ff8000000000001))));
+        // The String: by content, not by length first.
+        assert!(key(Value::String("a".into())) < key(Value::String("aa".into())));
+        assert!(key(Value::String("aa".into())) < key(Value::String("b".into())));
+        assert!(key(Value::String("b".into())) < key(Value::String("z".into())));
+        assert!(key(Value::String("aa".into())) < key(Value::String("z".into())));
+        // The Binary: by content, too.
+        assert!(key(Value::Binary(vec![1])) < key(Value::Binary(vec![1, 0])));
+        assert!(key(Value::Binary(vec![1, 0])) < key(Value::Binary(vec![2])));
+        // The Reference: (collection, doc id).
+        let r = |c: &str, d: &str| {
+            key(Value::Reference {
+                collection: c.into(),
+                doc_id: d.into(),
+            })
+        };
+        assert!(r("a", "z") < r("aa", "a"));
+        assert!(r("aa", "a") < r("b", "a"));
+        assert!(r("c", "a") < r("c", "b"));
+        // The type tag still groups the types.
+        assert!(key(Value::Null) < key(Value::Bool(false)));
+        assert!(key(Value::Bool(true)) < key(Value::Int(0)));
+        assert!(key(Value::Int(0)) < key(Value::Float(0.0)));
+        assert!(key(Value::Float(0.0)) < key(Value::String(String::new())));
+        // The BlobLink: (offset, len).
+        assert!(key(Value::BlobLink { offset: 1, len: 0 })
+            < key(Value::BlobLink { offset: 2, len: 0 }));
+    }
+
+    /// The persisted bytes are the OLD ones: the payload is the same byte
+    /// string the encoder writes, so a snapshot written by the old build
+    /// loads (and writes back) unchanged.
+    #[test]
+    fn the_persisted_bytes_are_unchanged() {
+        let raw = encode_scalar(&Value::String("mango".into()));
+        let key = IndexKey::from_bytes(&raw);
+        // The serialized key is the raw payload (serde writes the newtype
+        // field as its inner value).
+        let bytes = bincode::serialize(&key).expect("serialize");
+        let old: Vec<u8> = bincode::serialize(&raw).expect("serialize the raw");
+        assert_eq!(bytes, old, "the persisted key bytes must not change");
+        // And the load path rebuilds the order bytes.
+        let back: IndexKey = bincode::deserialize(&bytes).expect("deserialize");
+        assert_eq!(back, key);
+        assert_eq!(back.as_bytes(), raw.as_slice());
+    }
+
+    /// A malformed key (a truncated payload) must not break the order:
+    /// it sorts after the well-formed keys, and the map still holds it.
+    #[test]
+    fn a_malformed_key_sorts_last() {
+        let good = IndexKey::from_bytes(&encode_scalar(&Value::Int(1)));
+        let bad = IndexKey::from_bytes(&[2u8, 0, 0]);
+        assert!(good < bad, "a malformed key sorts after the well-formed ones");
     }
 
     /// The key decoder is the mirror of the key encoder: every scalar shape

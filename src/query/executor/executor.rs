@@ -581,6 +581,36 @@ impl ParallelQueryExecutor {
         }
     }
 
+    /// True when a secondary index range matches no key.
+    ///
+    /// The bounds are compared in the VALUE domain (#472), so an inverted
+    /// range (a filter that cannot match: `x >= 10 AND x <= -10`) reaches
+    /// the map as `start > end` - which panics the BTreeMap. The range
+    /// matches no row, so it is answered as the empty range. The
+    /// `start_at(v)` + `end_before(v)` pair is the same shape (the map
+    /// rejects an inclusive start against an exclusive end of the same
+    /// value).
+    fn secondary_range_is_empty(
+        start: &std::ops::Bound<crate::index::index_key::IndexKey>,
+        end: &std::ops::Bound<crate::index::index_key::IndexKey>,
+    ) -> bool {
+        let (std::ops::Bound::Included(s) | std::ops::Bound::Excluded(s), std::ops::Bound::Included(e) | std::ops::Bound::Excluded(e)) =
+            (start, end)
+        else {
+            return false;
+        };
+        match s.cmp(e) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Equal => {
+                matches!(
+                    (start, end),
+                    (std::ops::Bound::Included(_), std::ops::Bound::Excluded(_))
+                )
+            }
+            std::cmp::Ordering::Less => false,
+        }
+    }
+
     pub fn execute(
         &self,
         storage_arc: Arc<RwLock<StorageEngine>>,
@@ -1732,6 +1762,10 @@ impl ParallelQueryExecutor {
             ScanType::SecondaryIndexRange { field, start, end, reverse } => {
                 if let Some(sec_map) = indexes.secondary.get(collection) {
                     if let Some(index) = sec_map.get(field) {
+                        // An inverted range (a filter that cannot match:
+                        // `x >= 10 AND x <= -10`) would panic the map, and
+                        // it matches no row (#472).
+                        if !Self::secondary_range_is_empty(start, end) {
                         let range_iter = index.get_map().range((start.clone(), end.clone()));
                         if *reverse {
                             for (_, ids) in range_iter.rev() {
@@ -1751,6 +1785,7 @@ impl ParallelQueryExecutor {
                                     }
                                 }
                             }
+                        }
                         }
                     }
                 }
@@ -2343,7 +2378,7 @@ impl ParallelQueryExecutor {
                                 let is_avg = matches!(op, AggregateOp::Avg(_));
 
                                 for (val_bytes, doc_ids) in index.get_map() {
-                                    if let Some(val) = decode_scalar_as_f64(val_bytes) {
+                                    if let Some(val) = decode_scalar_as_f64(val_bytes.as_bytes()) {
                                         let match_count = if let Some(ref allowed_ids) = filter_ids
                                         {
                                             doc_ids
@@ -2396,7 +2431,7 @@ impl ParallelQueryExecutor {
                                     if match_count == 0 {
                                         continue;
                                     }
-                                    if let Some(val) = decode_scalar_as_f64(val_bytes) {
+                                    if let Some(val) = decode_scalar_as_f64(val_bytes.as_bytes()) {
                                         best = Some(match best {
                                             Some(b) if is_min => b.min(val),
                                             Some(b) => b.max(val),
@@ -2646,7 +2681,7 @@ impl ParallelQueryExecutor {
         // The groups: the index's posting lists.
         let mut groups: Vec<(crate::document::value::Value, f64)> = Vec::new();
         for (key, ids) in index.get_map() {
-            let Some(value) = crate::index::index_key::decode_scalar(key) else {
+            let Some(value) = crate::index::index_key::decode_scalar(key.as_bytes()) else {
                 continue;
             };
             groups.push((value, ids.len() as f64));
@@ -3554,6 +3589,10 @@ impl ParallelQueryExecutor {
                 let mut skipped = 0usize;
                 if let Some(sec_map) = indexes.secondary.get(collection) {
                     if let Some(index) = sec_map.get(field) {
+                        // An inverted range (a filter that cannot match:
+                        // `x >= 10 AND x <= -10`) would panic the map, and
+                        // it matches no row (#472).
+                        if !Self::secondary_range_is_empty(start, end) {
                         let range_iter = index.get_map().range((start.clone(), end.clone()));
 
                         // #452: the posting list is eventually consistent -
@@ -3611,6 +3650,7 @@ impl ParallelQueryExecutor {
                                 }
                                 if full { break; }
                             }
+                        }
                         }
                     }
                 }
@@ -4346,7 +4386,8 @@ mod tests {
         // carries the value).
         {
             let mut mgr = db.indexes.write().unwrap();
-            let key = crate::index::index_key::encode_scalar(&Value::String("mango".into()));
+            let key = crate::index::index_key::IndexKey::from(
+                crate::index::index_key::encode_scalar(&Value::String("mango".into())));
             mgr.secondary
                 .get_mut("records")
                 .and_then(|m| m.get_mut("name"))
@@ -4451,7 +4492,8 @@ mod tests {
         // The stale posting lands under the old value.
         {
             let mut mgr = db.indexes.write().unwrap();
-            let key = crate::index::index_key::encode_scalar(&Value::Int(10));
+            let key = crate::index::index_key::IndexKey::from(
+                crate::index::index_key::encode_scalar(&Value::Int(10)));
             mgr.secondary
                 .get_mut("records")
                 .and_then(|m| m.get_mut("score"))

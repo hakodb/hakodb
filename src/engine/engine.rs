@@ -4289,7 +4289,8 @@ impl Hako {
                 {
                     continue;
                 }
-                let key = crate::index::index_key::encode_scalar(&filter.value);
+                let key = crate::index::index_key::IndexKey::from(
+                    crate::index::index_key::encode_scalar(&filter.value));
                 match filter.op {
                     crate::query::filter::Operator::Eq => {
                         start = Bound::Included(key.clone());
