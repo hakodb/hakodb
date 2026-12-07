@@ -338,12 +338,13 @@ pub fn encode_composite_order(
         let desc = matches!(field.direction, SortDirection::Desc);
         let data = &payload[pos + 1..end];
         // The ASC field encoding: the type marker, the value in the value
-        // domain, the field terminator.
-        let mut enc: SmallVec<[u8; 32]> = SmallVec::new();
-        enc.push(order_marker(tag));
+        // domain, the field terminator. It is written straight into the
+        // output (the `Desc` inversion runs over it in place).
+        let start = out.len();
+        out.push(order_marker(tag));
         match tag {
             0 => {}
-            1 => enc.push(data.first().copied().unwrap_or(0)),
+            1 => out.push(data.first().copied().unwrap_or(0)),
             2 | 6 => {
                 let mut raw = [0u8; 8];
                 raw.copy_from_slice(data);
@@ -356,7 +357,7 @@ pub fn encode_composite_order(
                 // The sign flip: the memcmp over the big-endian bytes is the
                 // signed order.
                 raw[0] ^= 0x80;
-                enc.extend_from_slice(&raw);
+                out.extend_from_slice(&raw);
             }
             3 => {
                 let mut raw = [0u8; 8];
@@ -367,7 +368,7 @@ pub fn encode_composite_order(
                     }
                 }
                 let bits = u64::from_be_bytes(raw);
-                enc.extend_from_slice(&crate::index::index_key::total_order_bits(bits).to_be_bytes());
+                out.extend_from_slice(&crate::index::index_key::total_order_bits(bits).to_be_bytes());
             }
             4 | 5 => {
                 // the content (NOT the length prefix - that is what put the
@@ -378,23 +379,22 @@ pub fn encode_composite_order(
                         .unwrap_or([0; 4]),
                 ) as usize;
                 let content = data.get(4..4 + len).unwrap_or(&[]);
-                push_escaped(&mut enc, content, desc);
+                push_escaped(&mut out, content, desc);
             }
             // Map / Array / Reference / BlobLink: a bare type tag, so the
             // order carries the type only (the payload does too).
             _ => {}
         }
         // The field terminator.
-        enc.push(0);
-        enc.push(0);
+        out.push(0);
+        out.push(0);
         if desc {
             // The whole field inverted: the ascending walk is the descending
             // value order.
-            for b in enc.iter_mut() {
+            for b in out[start..].iter_mut() {
                 *b = !*b;
             }
         }
-        out.extend_from_slice(&enc);
         pos = end;
     }
     // The doc-id tail (the length-prefixed doc id): the escaped doc id, so
@@ -443,6 +443,30 @@ fn order_marker(tag: u8) -> u8 {
 /// TRUE byte (the payload byte inverted back) and the whole field encoding
 /// is inverted afterwards.
 fn push_escaped(out: &mut SmallVec<[u8; 32]>, text: &[u8], desc: bool) {
+    // The common case: no byte needs escaping -> one copy (the per-byte
+    // loop below costs a capacity check per byte).
+    //
+    // The bytes that need escaping: the ASC map {0x00, 0xFE, 0xFF}; the
+    // DESC map {0x00, 0x01, 0xFF} (the byte is inverted first, so the
+    // escape sees the true byte).
+    let clean = if desc {
+        text.iter().all(|&b| b != 0x00 && b != 0x01 && b != 0xFF)
+    } else {
+        text.iter().all(|&b| b != 0x00 && b != 0xFE && b != 0xFF)
+    };
+    if clean {
+        if desc {
+            // The escape of the true byte IS the true byte, so the field
+            // inversion (at the end) turns it into the raw bytes again.
+            out.reserve(text.len());
+            for &b in text {
+                out.push(!b);
+            }
+        } else {
+            out.extend_from_slice(text);
+        }
+        return;
+    }
     for &raw in text {
         let b = if desc { !raw } else { raw };
         match b {
