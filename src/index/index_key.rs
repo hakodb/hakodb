@@ -180,7 +180,7 @@ fn malformed_order(raw: &[u8], out: &mut SmallVec<[u8; 32]>) {
 /// The IEEE total order as a byte string: the `f64::total_cmp` transform
 /// (the negative values are mirrored) with the sign bit flipped, so the
 /// unsigned (byte) comparison is the signed one.
-fn total_order_bits(bits: u64) -> u64 {
+pub(crate) fn total_order_bits(bits: u64) -> u64 {
     let mut v = bits as i64;
     v ^= (((v >> 63) as u64) >> 1) as i64;
     (v as u64) ^ (1 << 63)

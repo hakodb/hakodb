@@ -3,12 +3,12 @@ use super::plan::{QueryPlan, ScanType};
 use super::query::Query;
 use crate::document::value::Value;
 use crate::index::composite::definition::SortDirection;
+use crate::index::composite::key_encoder::OrderKey;
 use crate::index::composite::range_builder::build_cursor_range;
 use crate::index::composite::range_builder::{
     build_prefix_key, build_prefix_open_end, build_value_key, key_with_upper_sentinel,
 };
 use crate::index::manager::IndexManager;
-use smallvec::SmallVec;
 use std::ops::Bound; // Required for range definitions
 
 pub struct QueryPlanner;
@@ -342,11 +342,11 @@ impl QueryPlanner {
                     // guard keeps the two equal: the tree holds one entry
                     // per document exactly when no document misses a field.
                     //
-                    // One ORDER BY field only: the composite's byte order is
-                    // the ENCODED order (a string is length-first), which
-                    // matches the secondary index's order for one field but
-                    // not the value order of a multi-field sort — the
-                    // secondary path sorts by value, the composite does not.
+                    // One ORDER BY field only: this path builds the bounds
+                    // for the composite's LEADING field alone (the P4 path
+                    // builds the tuple bounds for an eq prefix + a range
+                    // field). The composite's tree order IS the value order
+                    // (#473), so the walk answers in the ORDER BY's order.
                     let leading_range = if matches_all
                         && query.order_by.len() == 1
                         && !query.filters.is_empty()
@@ -938,16 +938,16 @@ impl QueryPlanner {
     }
 
     /// The composite bounds for range predicates on the composite's LEADING
-    /// field (`WHERE key > ? ORDER BY key`). The encoded-key domain is the
-    /// one the secondary index range uses, so the walk selects the same
-    /// values — the row set does not change.
+    /// field (`WHERE key > ? ORDER BY key`). The bounds are in the ORDER
+    /// domain (the value order), so the walk selects the same values — the
+    /// row set does not change.
     #[allow(clippy::type_complexity)]
     fn composite_leading_range(
         def: &CompositeIndexDefinition,
         query: &Query,
-    ) -> Option<Vec<(Bound<SmallVec<[u8; 32]>>, Bound<SmallVec<[u8; 32]>>)>> {
-        let mut lower: Option<Bound<SmallVec<[u8; 32]>>> = None;
-        let mut upper: Option<Bound<SmallVec<[u8; 32]>>> = None;
+    ) -> Option<Vec<(Bound<OrderKey>, Bound<OrderKey>)>> {
+        let mut lower: Option<Bound<OrderKey>> = None;
+        let mut upper: Option<Bound<OrderKey>> = None;
         for f in &query.filters {
             if f.field != def.fields[0].field {
                 return None;
@@ -1093,28 +1093,49 @@ impl QueryPlanner {
             let eq_prefix_key = build_prefix_key(&idx.definition, &eq_prefix);
             let eq_prefix_end = build_prefix_open_end(&eq_prefix_key);
 
+            // A `Desc` field walks the tree in the DESCENDING value order, so
+            // its range bounds are mirrored: the values ABOVE the bound are
+            // the SMALLER ones (#473).
+            let range_desc = idx
+                .definition
+                .fields
+                .get(eq_prefix.len())
+                .is_some_and(|f| f.direction == SortDirection::Desc);
+
             let ranges = if matched_ranges.is_empty() {
                 vec![(Bound::Included(eq_prefix_key), Bound::Included(eq_prefix_end))]
             } else if matched_ranges.len() == 1 {
                 let f = matched_ranges[0];
                 let value_key = build_value_key(&idx.definition, &eq_prefix, &f.value)?;
                 let value_key_end = key_with_upper_sentinel(&value_key);
-                match f.op {
-                    Operator::Gt => vec![(
-                        Bound::Excluded(value_key_end),
-                        Bound::Included(eq_prefix_end),
-                    )],
-                    Operator::Gte => {
+                match (f.op, range_desc) {
+                    (Operator::Gt, false) => {
+                        vec![(Bound::Excluded(value_key_end), Bound::Included(eq_prefix_end))]
+                    }
+                    (Operator::Gte, false) => {
                         vec![(Bound::Included(value_key), Bound::Included(eq_prefix_end))]
                     }
-                    Operator::Lt => {
+                    (Operator::Lt, false) => {
                         vec![(Bound::Included(eq_prefix_key), Bound::Excluded(value_key))]
                     }
-                    Operator::Lte => vec![(
-                        Bound::Included(eq_prefix_key),
-                        Bound::Included(value_key_end),
-                    )],
-                    Operator::Ne => vec![
+                    (Operator::Lte, false) => {
+                        vec![(Bound::Included(eq_prefix_key), Bound::Included(value_key_end))]
+                    }
+                    // The Desc field: the value order is the reverse of the
+                    // tree order, so the bounds swap sides.
+                    (Operator::Gt, true) => {
+                        vec![(Bound::Included(eq_prefix_key), Bound::Excluded(value_key))]
+                    }
+                    (Operator::Gte, true) => {
+                        vec![(Bound::Included(eq_prefix_key), Bound::Included(value_key_end))]
+                    }
+                    (Operator::Lt, true) => {
+                        vec![(Bound::Excluded(value_key_end), Bound::Included(eq_prefix_end))]
+                    }
+                    (Operator::Lte, true) => {
+                        vec![(Bound::Included(value_key), Bound::Included(eq_prefix_end))]
+                    }
+                    (Operator::Ne, _) => vec![
                         (Bound::Included(eq_prefix_key), Bound::Excluded(value_key.clone())),
                         (Bound::Excluded(value_key_end), Bound::Included(eq_prefix_end)),
                     ],
@@ -1127,11 +1148,15 @@ impl QueryPlanner {
                 for f in &matched_ranges {
                     let value_key = build_value_key(&idx.definition, &eq_prefix, &f.value)?;
                     let value_key_end = key_with_upper_sentinel(&value_key);
-                    match f.op {
-                        Operator::Gte => lower = Some(Bound::Included(value_key)),
-                        Operator::Gt => lower = Some(Bound::Excluded(value_key_end)),
-                        Operator::Lte => upper = Some(Bound::Included(value_key_end)),
-                        Operator::Lt => upper = Some(Bound::Excluded(value_key)),
+                    match (f.op, range_desc) {
+                        (Operator::Gte, false) => lower = Some(Bound::Included(value_key)),
+                        (Operator::Gt, false) => lower = Some(Bound::Excluded(value_key_end)),
+                        (Operator::Lte, false) => upper = Some(Bound::Included(value_key_end)),
+                        (Operator::Lt, false) => upper = Some(Bound::Excluded(value_key)),
+                        (Operator::Gte, true) => upper = Some(Bound::Included(value_key_end)),
+                        (Operator::Gt, true) => upper = Some(Bound::Excluded(value_key)),
+                        (Operator::Lte, true) => lower = Some(Bound::Included(value_key)),
+                        (Operator::Lt, true) => lower = Some(Bound::Excluded(value_key_end)),
                         _ => supported = false,
                     }
                 }

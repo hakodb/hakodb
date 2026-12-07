@@ -53,10 +53,18 @@ pub fn replay_log(path: &str, manager: &mut CompositeIndexManager) -> std::io::R
         if let Some(index) = manager.get_mut(index_id) {
             match op[0] {
                 INSERT => {
-                    index.tree.insert(key.into(), Arc::from(doc_id));
+                    let key = crate::index::composite::key_encoder::CompositeKey::new(
+                        &index.definition,
+                        key.into(),
+                    );
+                    index.tree.insert(key, Arc::from(doc_id));
                 }
                 DELETE => {
-                    index.tree.remove(&key[..]);
+                    let key = crate::index::composite::key_encoder::CompositeKey::new(
+                        &index.definition,
+                        key.into(),
+                    );
+                    index.tree.remove(&key);
                 }
                 _ => {}
             }

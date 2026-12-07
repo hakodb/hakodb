@@ -36,8 +36,11 @@ impl IndexStorage {
 
     pub fn delete(&mut self, index_id: u32, key: Vec<u8>, doc: String) -> std::io::Result<()> {
         if let Some(index) = self.manager.get_mut(index_id) {
-            // index.tree.remove(&key);
-            index.tree.remove(&key[..]);
+            let tree_key = crate::index::composite::key_encoder::CompositeKey::new(
+                &index.definition,
+                key.clone().into(),
+            );
+            index.tree.remove(&tree_key);
         }
         self.log.append(DELETE, index_id, &key, &doc)
     }

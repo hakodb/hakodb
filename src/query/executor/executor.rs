@@ -583,16 +583,16 @@ impl ParallelQueryExecutor {
 
     /// True when a secondary index range matches no key.
     ///
-    /// The bounds are compared in the VALUE domain (#472), so an inverted
-    /// range (a filter that cannot match: `x >= 10 AND x <= -10`) reaches
-    /// the map as `start > end` - which panics the BTreeMap. The range
-    /// matches no row, so it is answered as the empty range. The
-    /// `start_at(v)` + `end_before(v)` pair is the same shape (the map
-    /// rejects an inclusive start against an exclusive end of the same
-    /// value).
-    fn secondary_range_is_empty(
-        start: &std::ops::Bound<crate::index::index_key::IndexKey>,
-        end: &std::ops::Bound<crate::index::index_key::IndexKey>,
+    /// The bounds are compared in the VALUE domain (#472 for the secondary
+    /// index, #473 for the composite), so an inverted range (a filter that
+    /// cannot match: `x >= 10 AND x <= -10`) reaches the map as
+    /// `start > end` - which panics the BTreeMap. The range matches no
+    /// row, so it is answered as the empty range. The `start_at(v)` +
+    /// `end_before(v)` pair is the same shape (the map rejects an inclusive
+    /// start against an exclusive end of the same value).
+    fn range_is_empty<T: Ord>(
+        start: &std::ops::Bound<T>,
+        end: &std::ops::Bound<T>,
     ) -> bool {
         let (std::ops::Bound::Included(s) | std::ops::Bound::Excluded(s), std::ops::Bound::Included(e) | std::ops::Bound::Excluded(e)) =
             (start, end)
@@ -1765,7 +1765,7 @@ impl ParallelQueryExecutor {
                         // An inverted range (a filter that cannot match:
                         // `x >= 10 AND x <= -10`) would panic the map, and
                         // it matches no row (#472).
-                        if !Self::secondary_range_is_empty(start, end) {
+                        if !Self::range_is_empty(start, end) {
                         let range_iter = index.get_map().range((start.clone(), end.clone()));
                         if *reverse {
                             for (_, ids) in range_iter.rev() {
@@ -1821,6 +1821,11 @@ impl ParallelQueryExecutor {
             ScanType::CompositeIndexRange { index_id, ranges, reverse } => {
                 if let Some(idx) = indexes.composite.get(*index_id) {
                     for (start_bound, end_bound) in ranges {
+                        // An inverted range (a filter that cannot match)
+                        // would panic the map, and it matches no row (#473).
+                        if Self::range_is_empty(start_bound, end_bound) {
+                            continue;
+                        }
                         let iter = idx.tree.range((start_bound.clone(), end_bound.clone()));
                         if *reverse {
                             for (_, doc_id) in iter.rev() {
@@ -2247,7 +2252,7 @@ impl ParallelQueryExecutor {
                 for (target, entries) in targets.iter().zip(&planned) {
                     let Some(num) = decode_composite_numeric(
                         &idx.definition,
-                        key,
+                        key.as_bytes(),
                         prefix_len,
                         target,
                     ) else {
@@ -3523,6 +3528,11 @@ impl ParallelQueryExecutor {
                         true
                     };
                     for (start_bound, end_bound) in ranges {
+                        // An inverted range (a filter that cannot match)
+                        // would panic the map, and it matches no row (#473).
+                        if Self::range_is_empty(start_bound, end_bound) {
+                            continue;
+                        }
                         let iter = idx.tree.range((start_bound.clone(), end_bound.clone()));
 
                         let mut full = false;
@@ -3592,7 +3602,7 @@ impl ParallelQueryExecutor {
                         // An inverted range (a filter that cannot match:
                         // `x >= 10 AND x <= -10`) would panic the map, and
                         // it matches no row (#472).
-                        if !Self::secondary_range_is_empty(start, end) {
+                        if !Self::range_is_empty(start, end) {
                         let range_iter = index.get_map().range((start.clone(), end.clone()));
 
                         // #452: the posting list is eventually consistent -
@@ -3991,6 +4001,11 @@ impl ParallelQueryExecutor {
         let mut values: Vec<Value> = Vec::with_capacity(cover.wanted.len());
         let mut skipped = 0usize;
         for (start_bound, end_bound) in ranges {
+            // An inverted range (a filter that cannot match) would panic the
+            // map, and it matches no row (#473).
+            if Self::range_is_empty(start_bound, end_bound) {
+                continue;
+            }
             let iter = idx.tree.range((start_bound.clone(), end_bound.clone()));
             if *reverse {
                 for (key, doc_id) in iter.rev() {
@@ -3999,7 +4014,7 @@ impl ParallelQueryExecutor {
                         continue;
                     }
                     Self::covering_row(
-                        &storage, plan, &cover, key, doc_id, &mut values, &mut out,
+                        &storage, plan, &cover, key.as_bytes(), doc_id, &mut values, &mut out,
                     );
                     if out.len() >= max_ids {
                         break;
@@ -4012,7 +4027,7 @@ impl ParallelQueryExecutor {
                         continue;
                     }
                     Self::covering_row(
-                        &storage, plan, &cover, key, doc_id, &mut values, &mut out,
+                        &storage, plan, &cover, key.as_bytes(), doc_id, &mut values, &mut out,
                     );
                     if out.len() >= max_ids {
                         break;
@@ -4279,7 +4294,10 @@ mod tests {
                 &values,
                 "r1",
             );
-            idx.tree.insert(key, Arc::from("r1"));
+            idx.tree.insert(
+                crate::index::composite::key_encoder::CompositeKey::new(&idx.definition, key),
+                Arc::from("r1"),
+            );
         }
 
         // The scan that finds it: the plan trusts the index (the tree IS the

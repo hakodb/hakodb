@@ -6,13 +6,43 @@ use crate::document::hako_doc::HakoDoc;
 use crate::document::value::Value;
 
 use super::definition::CompositeIndexDefinition;
-use super::key_encoder::encode_composite_key;
+use super::key_encoder::{encode_composite_key, CompositeKey, OrderKey};
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct CompositeIndex {
     pub definition: CompositeIndexDefinition,
     // pub tree: BTreeMap<Vec<u8>, String>,
-    pub tree: BTreeMap<SmallVec<[u8; 32]>, Arc<str>>,
+    pub tree: BTreeMap<CompositeKey, Arc<str>>,
+}
+
+/// The load path rebuilds the order bytes: they are not persisted. The
+/// wire format is unchanged - the tree keys are the old payload bytes.
+impl<'de> serde::Deserialize<'de> for CompositeIndex {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        struct Raw {
+            definition: CompositeIndexDefinition,
+            tree: BTreeMap<SmallVec<[u8; 32]>, Arc<str>>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let tree = raw
+            .tree
+            .into_iter()
+            .map(|(bytes, doc_id)| {
+                (
+                    CompositeKey::new(&raw.definition, bytes),
+                    doc_id,
+                )
+            })
+            .collect();
+        Ok(CompositeIndex {
+            definition: raw.definition,
+            tree,
+        })
+    }
 }
 
 impl CompositeIndex {
@@ -54,10 +84,9 @@ impl CompositeIndex {
         }
         if let Some(values) = self.document_values(doc_id, doc) {
             // Use the doc_id exactly as provided
-            self.tree.insert(
-                encode_composite_key(&self.definition, &values, doc_id),
-                Arc::from(doc_id),
-            );
+            let bytes = encode_composite_key(&self.definition, &values, doc_id);
+            self.tree
+                .insert(CompositeKey::new(&self.definition, bytes), Arc::from(doc_id));
         }
     }
 
@@ -72,8 +101,11 @@ impl CompositeIndex {
                     return None;
                 }
                 self.document_values(doc_id, doc).map(|values| {
-                    let key = encode_composite_key(&self.definition, &values, doc_id);
-                    (key, Arc::from(doc_id))
+                    let bytes = encode_composite_key(&self.definition, &values, doc_id);
+                    (
+                        CompositeKey::new(&self.definition, bytes),
+                        Arc::from(doc_id),
+                    )
                 })
             })
             .collect::<Vec<_>>();
@@ -86,8 +118,9 @@ impl CompositeIndex {
             return;
         }
         if let Some(values) = self.document_values(doc_id, doc) {
+            let bytes = encode_composite_key(&self.definition, &values, doc_id);
             self.tree
-                .remove(&encode_composite_key(&self.definition, &values, doc_id));
+                .remove(&CompositeKey::new(&self.definition, bytes));
         }
     }
 
@@ -100,20 +133,15 @@ impl CompositeIndex {
                 continue;
             }
             if let Some(values) = self.document_values(doc_id, doc) {
-                let key = encode_composite_key(&self.definition, &values, doc_id);
-                self.tree.remove(&key);
+                let bytes = encode_composite_key(&self.definition, &values, doc_id);
+                self.tree.remove(&CompositeKey::new(&self.definition, bytes));
             }
         }
     }
 
-    pub fn range_scan(
-        &self,
-        start: &SmallVec<[u8; 32]>,
-        end: &SmallVec<[u8; 32]>,
-    ) -> Vec<Arc<str>> {
-
+    pub fn range_scan(&self, start: &OrderKey, end: &OrderKey) -> Vec<Arc<str>> {
         self.tree
-            .range::<SmallVec<[u8; 32]>, _>(start..=end)
+            .range::<OrderKey, _>(start.clone()..=end.clone())
             .map(|(_, doc_id)| doc_id.clone())
             .collect()
     }
@@ -125,24 +153,125 @@ impl CompositeIndex {
     /// every key in the range.
     pub fn range_scan_limit(
         &self,
-        start: &SmallVec<[u8; 32]>,
-        end: &SmallVec<[u8; 32]>,
+        start: &OrderKey,
+        end: &OrderKey,
         limit: usize,
         reverse: bool,
     ) -> Vec<Arc<str>> {
         if reverse {
             self.tree
-                .range::<SmallVec<[u8; 32]>, _>(start..=end)
+                .range::<OrderKey, _>(start.clone()..=end.clone())
                 .rev()
                 .take(limit)
                 .map(|(_, doc_id)| doc_id.clone())
                 .collect()
         } else {
             self.tree
-                .range::<SmallVec<[u8; 32]>, _>(start..=end)
+                .range::<OrderKey, _>(start.clone()..=end.clone())
                 .take(limit)
                 .map(|(_, doc_id)| doc_id.clone())
                 .collect()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::composite::definition::{CompositeField, SortDirection};
+
+    fn def() -> CompositeIndexDefinition {
+        CompositeIndexDefinition {
+            id: 7,
+            collection: "c".into(),
+            fields: vec![CompositeField {
+                field: "cat".into(),
+                direction: SortDirection::Asc,
+            }],
+            unique: false,
+            sparse: true,
+            filter: None,
+        }
+    }
+
+    fn index_with(names: &[&str]) -> CompositeIndex {
+        let definition = def();
+        let mut idx = CompositeIndex::new(definition.clone());
+        for name in names {
+            let bytes = encode_composite_key(
+                &definition,
+                &[Value::String((*name).to_string())],
+                "doc",
+            );
+            idx.tree
+                .insert(CompositeKey::new(&definition, bytes), Arc::from("doc"));
+        }
+        idx
+    }
+
+    /// The wire format must not change: the order bytes ride along
+    /// unserialized, so a snapshot written by the old build loads (and
+    /// writes back) byte for byte.
+    #[test]
+    fn the_persisted_bytes_are_unchanged() {
+        /// The OLD shape: the tree keys were the payload bytes alone.
+        #[derive(serde::Serialize)]
+        struct Old {
+            definition: CompositeIndexDefinition,
+            tree: BTreeMap<SmallVec<[u8; 32]>, Arc<str>>,
+        }
+        let idx = index_with(&["a"]);
+        let old = Old {
+            definition: idx.definition.clone(),
+            tree: idx
+                .tree
+                .iter()
+                .map(|(k, v)| (k.bytes.clone(), v.clone()))
+                .collect(),
+        };
+        assert_eq!(
+            bincode::serialize(&idx).expect("serialize"),
+            bincode::serialize(&old).expect("serialize"),
+            "the composite snapshot format must not change"
+        );
+    }
+
+    /// The load path rebuilds the order bytes: they are not persisted, so a
+    /// restored tree must still walk in the VALUE order.
+    #[test]
+    fn a_restored_tree_walks_in_the_value_order() {
+        let idx = index_with(&["b", "aa", "z", "a"]);
+        let bytes = bincode::serialize(&idx).expect("serialize");
+        let restored: CompositeIndex = bincode::deserialize(&bytes).expect("deserialize");
+        // The tree is walked in the order bytes' order: "a" < "aa" < "b" <
+        // "z" (the value order). The payload bytes sort them length-first
+        // ("a", "b", "z", "aa").
+        let names: Vec<String> = restored
+            .tree
+            .keys()
+            .map(|key| {
+                let mut out = Vec::new();
+                assert!(
+                    crate::index::composite::key_encoder::decode_composite_values(
+                        &restored.definition,
+                        key.as_bytes(),
+                        &[0],
+                        &mut out,
+                    ),
+                    "the payload must still decode"
+                );
+                format!("{:?}", out[0])
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "String(\"a\")".to_string(),
+                "String(\"aa\")".to_string(),
+                "String(\"b\")".to_string(),
+                "String(\"z\")".to_string(),
+            ],
+            "the restored tree must walk in the value order"
+        );
     }
 }
