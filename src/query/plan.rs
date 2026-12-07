@@ -1,4 +1,5 @@
 use crate::document::value::Value;
+use crate::index::index_key::IndexKey;
 use crate::index::vector::Metric;
 use smallvec::SmallVec;
 use std::ops::Bound;
@@ -41,13 +42,13 @@ pub enum ScanType {
     },
     SecondaryIndexRange {
         field: String,
-        start: Bound<Vec<u8>>,
-        end: Bound<Vec<u8>>,
+        start: Bound<IndexKey>,
+        end: Bound<IndexKey>,
         reverse: bool,
     },
     SecondaryIndex {
         field: String,
-        value: Vec<u8>,
+        value: IndexKey,
     },
     UnionIndex {
         scans: Vec<ScanType>,

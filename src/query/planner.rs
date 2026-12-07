@@ -14,6 +14,7 @@ use std::ops::Bound; // Required for range definitions
 pub struct QueryPlanner;
 
 use crate::index::composite::definition::CompositeIndexDefinition;
+use crate::index::index_key::IndexKey;
 
 impl QueryPlanner {
     /// Filtered (partial) composite-index consistency gate (hakodb#71):
@@ -290,12 +291,13 @@ impl QueryPlanner {
                     if !ambiguous {
                         if let Some(sec_map) = indexes.secondary.get(&query.collection) {
                             if let Some(sec) = sec_map.get(&f.field) {
-                                let val_bytes = crate::index::index_key::encode_scalar(&f.value);
-                                let posting = sec.get_map().get(&val_bytes).map(|s| s.len()).unwrap_or(0);
+                                let val_key = IndexKey::from(
+                                    crate::index::index_key::encode_scalar(&f.value));
+                                let posting = sec.get_map().get(&val_key).map(|s| s.len()).unwrap_or(0);
                                 if posting > 0 {
                                     return Self::make_plan(
                                         query,
-                                        ScanType::SecondaryIndex { field: f.field.clone(), value: val_bytes },
+                                        ScanType::SecondaryIndex { field: f.field.clone(), value: val_key },
                                         None, // no scan truncation: executor TOPN needs the full page
                                         false, // order satisfied by TopN sort, not the scan
                                         true,  // Eq filter pinned by the index key
@@ -413,13 +415,13 @@ impl QueryPlanner {
                     // present (they are explicit user pagination).
                     let (filter_start, filter_end) = Self::secondary_filter_bounds(query, &first_order.field);
                     let start = match (&query.start_at, &query.start_after) {
-                        (Some(v), _) if !v.is_empty() => Bound::Included(crate::index::index_key::encode_scalar(&v[0])),
-                        (_, Some(v)) if !v.is_empty() => Bound::Excluded(crate::index::index_key::encode_scalar(&v[0])),
+                        (Some(v), _) if !v.is_empty() => Bound::Included(IndexKey::from(crate::index::index_key::encode_scalar(&v[0]))),
+                        (_, Some(v)) if !v.is_empty() => Bound::Excluded(IndexKey::from(crate::index::index_key::encode_scalar(&v[0]))),
                         _ => filter_start,
                     };
                     let end = match (&query.end_at, &query.end_before) {
-                        (Some(v), _) if !v.is_empty() => Bound::Included(crate::index::index_key::encode_scalar(&v[0])),
-                        (_, Some(v)) if !v.is_empty() => Bound::Excluded(crate::index::index_key::encode_scalar(&v[0])),
+                        (Some(v), _) if !v.is_empty() => Bound::Included(IndexKey::from(crate::index::index_key::encode_scalar(&v[0]))),
+                        (_, Some(v)) if !v.is_empty() => Bound::Excluded(IndexKey::from(crate::index::index_key::encode_scalar(&v[0]))),
                         _ => filter_end,
                     };
 
@@ -492,7 +494,7 @@ impl QueryPlanner {
         if use_index_heuristic {
             // (posting_len, filter_idx, encoded value) â€” index, not &Filter,
             // so the build below stays a plain move.
-            let mut best: Option<(usize, usize, Vec<u8>)> = None;
+            let mut best: Option<(usize, usize, IndexKey)> = None;
             for (fi, filter) in query.filters.iter().enumerate() {
                 if matches!(filter.op, Operator::Eq) {
                     if let Some(sec_map) = indexes.secondary.get(&query.collection) {
@@ -529,16 +531,17 @@ impl QueryPlanner {
                                 }
                                 continue;
                             }
-                            let val_bytes = crate::index::index_key::encode_scalar(&filter.value);
-                            let len = sec.get_map().get(&val_bytes).map(|s| s.len()).unwrap_or(0);
+                            let val_key = IndexKey::from(
+                                crate::index::index_key::encode_scalar(&filter.value));
+                            let len = sec.get_map().get(&val_key).map(|s| s.len()).unwrap_or(0);
                             if best.as_ref().is_none_or(|(l, _, _)| len < *l) {
-                                best = Some((len, fi, val_bytes));
+                                best = Some((len, fi, val_key));
                             }
                         }
                     }
                 }
             }
-            if let Some((_, fi, val_bytes)) = best {
+            if let Some((_, fi, val_key)) = best {
                 let filter = &query.filters[fi];
                                 // CRITICAL FIX: Mark filters satisfied if this is the ONLY filter
                                 let filters_satisfied = query.filters.len() == 1 && query.or_groups.is_empty();
@@ -553,7 +556,7 @@ impl QueryPlanner {
 
                                 return Self::make_plan(
                                     query, 
-                                    ScanType::SecondaryIndex { field: filter.field.clone(), value: val_bytes }, 
+                                    ScanType::SecondaryIndex { field: filter.field.clone(), value: val_key },
                                     safe_limit, 
                                     false, 
                                     filters_satisfied
@@ -826,7 +829,8 @@ impl QueryPlanner {
                     if sec_map.contains_key(field) {
                         sub_scans.push(ScanType::SecondaryIndex {
                             field: field.to_string(),
-                            value: crate::index::index_key::encode_scalar(alt_val),
+                            value: IndexKey::from(
+                                crate::index::index_key::encode_scalar(alt_val)),
                         });
                     }
                 }
@@ -848,17 +852,20 @@ impl QueryPlanner {
     /// #250: encoded index bounds implied by equality/range filters on a
     /// single field. Used to push `score >= a AND score <= b` into the
     /// secondary index range instead of scanning every key.
+    ///
+    /// The bounds are encoded values, but the index compares them by VALUE
+    /// (#472), so the range selects exactly the rows the filter selects.
     fn secondary_filter_bounds(
         query: &Query,
         field: &str,
-    ) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
+    ) -> (Bound<IndexKey>, Bound<IndexKey>) {
         let mut start = Bound::Unbounded;
         let mut end = Bound::Unbounded;
         for f in &query.filters {
             if f.field != field || query.or_groups.iter().any(|g| g.iter().any(|x| x.field == field)) {
                 continue;
             }
-            let key = crate::index::index_key::encode_scalar(&f.value);
+            let key = IndexKey::from(crate::index::index_key::encode_scalar(&f.value));
             match f.op {
                 Operator::Eq => {
                     start = Bound::Included(key.clone());

@@ -84,7 +84,9 @@ impl IndexingService {
 
                     if let Some(val) = val_opt {
                         index.insert(
-                            crate::index::index_key::encode_scalar(&val),
+                            crate::index::index_key::IndexKey::from(
+                                crate::index::index_key::encode_scalar(&val),
+                            ),
                             doc_id.to_string(),
                         );
                     }
