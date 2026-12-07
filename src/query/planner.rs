@@ -342,11 +342,11 @@ impl QueryPlanner {
                     // guard keeps the two equal: the tree holds one entry
                     // per document exactly when no document misses a field.
                     //
-                    // One ORDER BY field only: the composite's byte order is
-                    // the ENCODED order (a string is length-first), which
-                    // matches the secondary index's order for one field but
-                    // not the value order of a multi-field sort — the
-                    // secondary path sorts by value, the composite does not.
+                    // One ORDER BY field only: this path builds the bounds
+                    // for the composite's LEADING field alone (the P4 path
+                    // builds the tuple bounds for an eq prefix + a range
+                    // field). The composite's tree order IS the value order
+                    // (#473), so the walk answers in the ORDER BY's order.
                     let leading_range = if matches_all
                         && query.order_by.len() == 1
                         && !query.filters.is_empty()
