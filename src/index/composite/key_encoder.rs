@@ -301,7 +301,10 @@ impl serde::Serialize for CompositeKey {
 /// so the memcmp over them is the value comparison:
 ///
 /// - the type marker comes first (the types sort the way
-///   `Value::type_weight` sorts them),
+///   `Value::type_weight` sorts them - except that an `Int` and a `Float`
+///   keep their own marker: the same limit as the secondary index (#472),
+///   a field with mixed Int and Float values sorts by type first, not
+///   numerically),
 /// - `Int` / `Timestamp`: the sign bit flipped,
 /// - `Float`: the IEEE total order,
 /// - `String` / `Binary`: the content, escaped (NOT the length first),
@@ -410,6 +413,10 @@ pub fn encode_composite_order(
 /// compare the types the way the scan path sorts them. The markers stay
 /// below 0xFF, so the `prefix + 0xFF` open end covers every key with that
 /// prefix.
+///
+/// The `Int` and the `Float` keep their own marker (the same limit as the
+/// secondary index, #472): a field with mixed Int and Float values sorts
+/// by type first, not numerically.
 fn order_marker(tag: u8) -> u8 {
     match tag {
         0 => 1,  // Null (the ServerTimestamp folds into it)
