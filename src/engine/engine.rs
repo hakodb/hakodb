@@ -67,6 +67,38 @@ fn touch_park(collection: &str) {
     }
 }
 
+/// #470 test hook: the vector backfill parks here (right after it reads a
+/// chunk's bytes and before it upserts them) so the test can land a write
+/// in between. `cfg(test)` only - a release build never sees it. The list
+/// holds (collection, doc id, parked): the backfill parks on the chunk
+/// that carries the named document.
+#[cfg(test)]
+pub(crate) static VECTOR_BACKFILL_PARK: Mutex<Vec<(String, String, bool)>> = Mutex::new(Vec::new());
+
+/// #470: hold the vector backfill for `collection` at the chunk that
+/// carries `doc_id` until the test drops it from the park list.
+#[cfg(test)]
+fn vector_backfill_park(collection: &str, chunk: &[(String, Vec<u8>, Pointer)]) {
+    loop {
+        let parked = VECTOR_BACKFILL_PARK
+            .lock()
+            .map(|mut park| {
+                for entry in park.iter_mut() {
+                    if entry.0 == collection && chunk.iter().any(|(id, _, _)| id == &entry.1) {
+                        entry.2 = true;
+                        return true;
+                    }
+                }
+                false
+            })
+            .unwrap_or(false);
+        if !parked {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 thread_local! {
     // A reusable buffer for serialization to avoid allocations
     static WRITE_BUFFER: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(64 * 1024));
@@ -7474,12 +7506,32 @@ impl Hako {
                             continue;
                         }
                         if let Ok(Some(bytes)) = storage.read_pointer_internal(ptr, false) {
-                            resolved_docs.push((key.clone(), bytes));
+                            // #470: the pointer travels with the bytes - it
+                            // is the "the document changed" signal (#444).
+                            resolved_docs.push((key.clone(), bytes, ptr.clone()));
                         }
                     }
                 }
+                // #470 test hook: park between the read and the upsert.
+                #[cfg(test)]
+                vector_backfill_park(&col_name, &resolved_docs);
                 let mut mgr = idx_mgr.write().unwrap();
-                for (doc_id, bytes) in resolved_docs {
+                {
+                    // #470: a document may have been rewritten while we read
+                    // it. The write's index op carries the CURRENT embedding
+                    // and the HNSW upsert OVERWRITES the node's vector, so a
+                    // stale upsert would overwrite the fresh one - and the
+                    // vector family has NO unput hook to clean it up (the
+                    // posting families have one, #438). Drop the stale
+                    // documents instead: their write carries the current
+                    // state. The check runs under the index lock, so it
+                    // cannot race the op application (the worker takes the
+                    // same lock) - the same shape as #444, #459 and #461.
+                    // Lock order: manager -> storage (#462).
+                    let storage = shard_arc.read().unwrap();
+                    resolved_docs.retain(|(key, _, ptr)| storage.pointer_is_current(key, ptr));
+                }
+                for (doc_id, bytes, _) in resolved_docs {
                     if let Some(mut doc) = HakoDoc::decode_projected(&bytes, &wanted) {
                         let _ = resolve_doc_static(&mut doc, &shard_arc, enc_key.as_deref());
                         mgr.index_vector(&col_name, &doc_id, &doc);
@@ -10994,6 +11046,164 @@ mod lazy_lock_order_tests {
         assert!(
             hits_new.iter().any(|id| id.as_ref() == "a000"),
             "the write's value is not in the index"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod vector_backfill_tests {
+    use super::*;
+    use crate::config::DurabilityMode;
+    use crate::index::vector::{encode_f32s, Metric};
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn dir() -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!("hako-vector-backfill-{nanos}"));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// True once the vector backfill parked for `collection` at `doc_id`.
+    fn parked(collection: &str, doc_id: &str) -> bool {
+        VECTOR_BACKFILL_PARK
+            .lock()
+            .map(|park| {
+                park.iter()
+                    .any(|(c, d, at)| c == collection && d == doc_id && *at)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Let the parked vector backfill go.
+    fn release_park(collection: &str, doc_id: &str) {
+        if let Ok(mut park) = VECTOR_BACKFILL_PARK.lock() {
+            park.retain(|(c, d, _)| !(c == collection && d == doc_id));
+        }
+    }
+
+    /// #470: the vector backfill must not overwrite a fresh embedding with
+    /// the stale one it read through its pointer snapshot.
+    ///
+    /// The HNSW upsert OVERWRITES the node's vector, and the vector family
+    /// has no unput hook - so a stale upsert that lands after the write's
+    /// index op is final: the graph routes with an embedding the document
+    /// no longer has.
+    ///
+    /// The park hook freezes the backfill right after it reads the bytes
+    /// and before it upserts them: at that moment the write lands and its
+    /// op is applied, so the graph holds the NEW embedding. The backfill
+    /// must not put the OLD one back.
+    #[test]
+    fn the_vector_backfill_does_not_overwrite_a_fresh_embedding() {
+        let d = dir();
+        let db = Arc::new(
+            Hako::open(
+                &d,
+                HakoConfig {
+                    durability_mode: DurabilityMode::Manual,
+                    ..Default::default()
+                },
+            )
+            .expect("open"),
+        );
+        // Seed: "d00" carries the OLD embedding [0, 1]; the others sit
+        // between the two vectors, so the stale one is never the nearest.
+        let mut batch = Vec::new();
+        for i in 0..20 {
+            let mut doc = HakoDoc::default();
+            let emb = if i == 0 {
+                vec![0.0f32, 1.0]
+            } else {
+                vec![0.2 + 0.01 * i as f32, 0.98]
+            };
+            doc.insert("emb", Value::Binary(encode_f32s(&emb)));
+            batch.push(crate::engine::BatchMutation::Put {
+                collection: "vecs".into(),
+                doc_id: format!("d{i:02}"),
+                doc,
+            });
+        }
+        db.write_batch(batch).expect("seed");
+
+        // Freeze the backfill right after it reads the bytes and before it
+        // upserts them.
+        VECTOR_BACKFILL_PARK
+            .lock()
+            .unwrap()
+            .push(("vecs".to_string(), "d00".to_string(), false));
+        db.create_vector_index("vecs", "emb", 2, Metric::Cosine)
+            .expect("vector index");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !parked("vecs", "d00") {
+            assert!(
+                Instant::now() < deadline,
+                "the vector backfill never parked"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // The write lands while the backfill is parked: its bytes are read,
+        // its upsert is not.
+        let mut doc = HakoDoc::default();
+        doc.insert("emb", Value::Binary(encode_f32s(&[1.0, 0.0])));
+        db.put_owned("vecs", "d00", doc).expect("write");
+        // The write's index op is applied (the graph now carries the NEW
+        // embedding).
+        let pending = {
+            let mut map = db.index_inflight_by_collection.write().unwrap();
+            Arc::clone(
+                map.entry("vecs".to_string())
+                    .or_insert_with(|| Arc::new(std::sync::atomic::AtomicUsize::new(0))),
+            )
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while pending.load(Ordering::Acquire) != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the write's index op did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Release the backfill: its upsert must not put the stale
+        // embedding back.
+        release_park("vecs", "d00");
+        assert!(
+            db.await_quiescent(Duration::from_secs(60)),
+            "the vector backfill did not settle"
+        );
+
+        // The graph must hold the CURRENT embedding: a search with the new
+        // vector ranks the document first.
+        let hits: Vec<(f64, String)> = {
+            let mgr = db.indexes.read().unwrap();
+            let graph = mgr
+                .hnsw
+                .get("vecs")
+                .and_then(|m| m.get("emb"))
+                .expect("the vector graph");
+            graph
+                .search(&[1.0, 0.0], 64)
+                .into_iter()
+                .map(|(dist, idx)| (dist, graph.id_of(idx).to_string()))
+                .collect()
+        };
+        assert!(!hits.is_empty(), "the vector graph is empty");
+        assert_eq!(
+            hits[0].1, "d00",
+            "the graph still routes with the stale embedding: {hits:?}"
+        );
+        assert!(
+            hits[0].0 < 0.1,
+            "the graph's distance is not the current embedding's: {hits:?}"
         );
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
