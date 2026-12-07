@@ -408,7 +408,33 @@ impl QueryPlanner {
 
             // Secondary Index Range Fallback
             if let Some(sec_map) = indexes.secondary.get(&query.collection) {
-                if sec_map.contains_key(&first_order.field) {
+                if let Some(index) = sec_map.get(&first_order.field) {
+                    // #476: the secondary index holds only the documents
+                    // that CARRY the field. The scan keeps the documents
+                    // without it (they sort FIRST - `None` is below
+                    // `Some`), so an unbounded walk answers a DIFFERENT
+                    // row set: it silently drops them.
+                    //
+                    // The walk may serve as the row set only when
+                    //   - the index covers every document (the postings
+                    //     hold one entry per document exactly when no
+                    //     document misses the field), or
+                    //   - the query itself rejects the documents without
+                    //     the field: a filter on the field (the scan
+                    //     requires the field to be present - fail-closed
+                    //     for every operator), or
+                    //   - the cursor bounds exclude them (the cursor
+                    //     window rides the index; the scan path has no
+                    //     cursor of its own).
+                    //
+                    // Otherwise the scan answers the same rows, so the
+                    // plan falls through to it.
+                    let covers_all = index.doc_count() == collection_rows;
+                    let rejects_missing = query
+                        .filters
+                        .iter()
+                        .any(|f| f.field == first_order.field);
+                    if covers_all || rejects_missing || Self::has_cursor_bounds(query) {
                     // #250 follow-up: derive index bounds from filter
                     // ranges on the order field (e.g. `score BETWEEN a AND b
                     // ORDER BY score`). Existing cursor bounds still win if
@@ -447,6 +473,7 @@ impl QueryPlanner {
                         order_satisfied,
                         filters_empty
                     );
+                    }
                 }
             }
         }
@@ -583,6 +610,15 @@ impl QueryPlanner {
         Self::make_plan(query, ScanType::FullCollection, fc_limit, false, no_filters)
     }
 
+    /// True when the query carries an explicit cursor window. The bounds
+    /// ride into the index scans (the range walks); the scan path has no
+    /// cursor of its own - the gateway post-filters them.
+    fn has_cursor_bounds(query: &Query) -> bool {
+        [&query.start_at, &query.start_after, &query.end_at, &query.end_before]
+            .iter()
+            .any(|b| matches!(b, Some(v) if !v.is_empty()))
+    }
+
     /// Helper to build the plan object.
     /// Now takes 'order_satisfied' as an argument.
     fn make_plan(
@@ -596,9 +632,7 @@ impl QueryPlanner {
         let actual_order_satisfied = query.order_by.is_empty() || order_satisfied;
         // Cursor bounds ride into bounded index scans (SortedKeys, ranges);
         // anything else leaves them to post-filtering (see has_cursor_bounds).
-        let has_cursor_bounds = [&query.start_at, &query.start_after, &query.end_at, &query.end_before]
-            .iter()
-            .any(|b| matches!(b, Some(v) if !v.is_empty()));
+        let has_cursor_bounds = Self::has_cursor_bounds(query);
 
         // hakodb#71 F3: elemMatch clauses are matcher passes — every
         // candidate row must be decoded and element-checked, so no scan

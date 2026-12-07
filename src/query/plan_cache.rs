@@ -121,28 +121,52 @@ impl PlanCache {
     /// write that adds a document without the indexed field breaks that
     /// premise — the cached plan would silently drop the document. Re-check
     /// it on a hit, or re-plan.
+    ///
+    /// The secondary index has the same premise (#476): it holds only the
+    /// documents that CARRY the field, so its walk answers the collection's
+    /// row set only while it covers every document (or the query rejects
+    /// the documents without the field).
     fn plan_still_valid(
         plan: &QueryPlan,
         indexes: &IndexManager,
         collection_rows: usize,
     ) -> bool {
-        let crate::query::plan::ScanType::CompositeIndexRange { index_id, .. } = &plan.scan
-        else {
-            return true;
-        };
-        // Only the cursor shape (a filter plus an order the composite
-        // satisfies) uses the composite's row set as the answer's row set;
-        // the other composite plans filter on the composite's own field, so
-        // a missing document is excluded by the filter anyway.
-        if !plan.order_by_satisfied
-            || !plan.filters_satisfied_by_index
-            || plan.filters.is_empty()
-        {
-            return true;
-        }
-        match indexes.composite.get(*index_id) {
-            Some(idx) => idx.tree.len() == collection_rows,
-            None => true,
+        match &plan.scan {
+            crate::query::plan::ScanType::SecondaryIndexRange { field, .. } => {
+                // The cursor window rides the index (the scan path has no
+                // cursor of its own) and a filter on the field rejects the
+                // documents without it (the scan requires the field to be
+                // present) - both keep the premise whatever the index
+                // covers.
+                if plan.has_cursor_bounds || plan.filters.iter().any(|f| f.field == *field) {
+                    return true;
+                }
+                match indexes
+                    .secondary
+                    .get(&plan.collection)
+                    .and_then(|m| m.get(field))
+                {
+                    Some(index) => index.doc_count() == collection_rows,
+                    None => true,
+                }
+            }
+            crate::query::plan::ScanType::CompositeIndexRange { index_id, .. } => {
+                // Only the cursor shape (a filter plus an order the composite
+                // satisfies) uses the composite's row set as the answer's row set;
+                // the other composite plans filter on the composite's own field, so
+                // a missing document is excluded by the filter anyway.
+                if !plan.order_by_satisfied
+                    || !plan.filters_satisfied_by_index
+                    || plan.filters.is_empty()
+                {
+                    return true;
+                }
+                match indexes.composite.get(*index_id) {
+                    Some(idx) => idx.tree.len() == collection_rows,
+                    None => true,
+                }
+            }
+            _ => true,
         }
     }
 }
@@ -468,5 +492,51 @@ mod tests {
         let q2 = Query::new("bench").aggregate(AggregateOp::Sum("age".into()));
         let p2 = cache.get_or_compute(&q2, &idx, 1000, 4, true, true);
         assert!(!Arc::ptr_eq(&p1, &p2));
+    }
+
+    /// #476: the secondary index holds only the documents that CARRY the
+    /// field, so its walk answers the collection's row set only while it
+    /// covers every document. A document without the field breaks that
+    /// premise - the cached plan would silently drop it.
+    #[test]
+    fn a_secondary_order_by_plan_expires_when_the_index_stops_covering() {
+        let cache = PlanCache::default();
+        let mut idx = IndexManager::default();
+        idx.create_secondary_index("bench", "score");
+        let mut doc = crate::document::hako_doc::HakoDoc::default();
+        doc.insert("score", Value::Int(1));
+        idx.index_document("bench", "d1", &doc);
+        idx.index_document("bench", "d2", &doc);
+
+        let mut q = Query::new("bench");
+        q.order_by.push(OrderBy {
+            field: "score".into(),
+            ascending: true,
+        });
+
+        let p1 = cache.get_or_compute(&q, &idx, 2, 4, true, true);
+        assert!(
+            matches!(
+                p1.scan,
+                crate::query::plan::ScanType::SecondaryIndexRange { .. }
+            ),
+            "the index serves the ORDER BY while it covers the collection"
+        );
+        assert!(Arc::ptr_eq(
+            &p1,
+            &cache.get_or_compute(&q, &idx, 2, 4, true, true)
+        ));
+
+        // A third document without the field: the index no longer covers
+        // the collection, so the cached plan must not be reused.
+        let p2 = cache.get_or_compute(&q, &idx, 3, 4, true, true);
+        assert!(
+            !Arc::ptr_eq(&p1, &p2),
+            "the cached plan must expire when the index stops covering"
+        );
+        assert!(
+            matches!(p2.scan, crate::query::plan::ScanType::FullCollection),
+            "the scan answers the collection's row set"
+        );
     }
 }
