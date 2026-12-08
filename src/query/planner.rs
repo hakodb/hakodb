@@ -299,13 +299,17 @@ impl QueryPlanner {
                 && query.order_by.len() == 1
             {
                 if let Some(scan) = Self::id_order_sortedkeys(query) {
-                    return Self::make_plan(
+                    let mut plan = Self::make_plan(
                         query,
                         scan,
                         query.limit,
                         true,
                         true,
                     );
+                    // #482: the walk carries the bounds - the window must
+                    // not be applied twice.
+                    plan.cursor_window = None;
+                    return plan;
                 }
                 // Unsupported anchor shape: fall through to the composite
                 // loop below (end bounds / exotic values).
@@ -452,13 +456,17 @@ impl QueryPlanner {
                             query.limit.map(|l| l + query.offset.unwrap_or(0))
                         } else { None };
 
-                        return Self::make_plan(
+                        let mut plan = Self::make_plan(
                             query, 
                             ScanType::CompositeIndexRange { index_id: idx.definition.id, ranges, reverse: reverse_scan }, 
                             safe_limit, 
                             true, // order_satisfied
                             filters_empty
                         );
+                        // #482: the walk carries the bounds - the window
+                        // must not be applied twice.
+                        plan.cursor_window = None;
+                        return plan;
                     }
                 }
             }
@@ -523,13 +531,17 @@ impl QueryPlanner {
                         query.limit.map(|l| l + query.offset.unwrap_or(0))
                     } else { None };
 
-                    return Self::make_plan(
+                    let mut plan = Self::make_plan(
                         query,
                         ScanType::SecondaryIndexRange { field: first_order.field.clone(), start, end, reverse: !first_order.ascending },
                         safe_limit,
                         order_satisfied,
                         filters_empty
                     );
+                    // #482: the walk carries the bounds - the window must
+                    // not be applied twice.
+                    plan.cursor_window = None;
+                    return plan;
                     }
                 }
             }
@@ -671,12 +683,33 @@ impl QueryPlanner {
     }
 
     /// True when the query carries an explicit cursor window. The bounds
-    /// ride into the index scans (the range walks); the scan path has no
-    /// cursor of its own - the gateway post-filters them.
+    /// ride into the index scans (the range walks); the scan path applies
+    /// them itself (see `cursor_window`).
     fn has_cursor_bounds(query: &Query) -> bool {
         [&query.start_at, &query.start_after, &query.end_at, &query.end_before]
             .iter()
             .any(|b| matches!(b, Some(v) if !v.is_empty()))
+    }
+
+    /// #482: the cursor window the scan must apply itself. The window
+    /// lives in the ORDER BY key space: without an ORDER BY there is
+    /// nothing to compare (the cursor stays ignored, as before).
+    ///
+    /// The paths that bake the bounds into their walk clear it again - the
+    /// window must not be applied twice.
+    fn cursor_window(query: &Query) -> Option<crate::query::cursor::CursorWindow> {
+        use crate::query::cursor::CursorWindow;
+        if query.order_by.is_empty() {
+            return None;
+        }
+        let start_at = query.start_at.clone().filter(|v| !v.is_empty());
+        let start_after = query.start_after.clone().filter(|v| !v.is_empty());
+        let end_at = query.end_at.clone().filter(|v| !v.is_empty());
+        let end_before = query.end_before.clone().filter(|v| !v.is_empty());
+        if start_at.is_none() && start_after.is_none() && end_at.is_none() && end_before.is_none() {
+            return None;
+        }
+        Some(CursorWindow { start_at, start_after, end_at, end_before })
     }
 
     /// Helper to build the plan object.
@@ -715,6 +748,8 @@ impl QueryPlanner {
             defer_blobs: query.defer_blobs,
             raw: query.raw,
             has_cursor_bounds,
+            // #482: the scan path applies the window itself.
+            cursor_window: Self::cursor_window(query),
             // #444: the engine attaches the pending index-op counter; the
             // planner itself knows nothing about the write queue.
             index_pending: None,
