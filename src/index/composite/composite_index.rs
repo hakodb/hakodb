@@ -13,6 +13,21 @@ pub struct CompositeIndex {
     pub definition: CompositeIndexDefinition,
     // pub tree: BTreeMap<Vec<u8>, String>,
     pub tree: BTreeMap<CompositeKey, Arc<str>>,
+    /// The number of documents the index holds an entry for (#477). The
+    /// tree holds only the documents that carry EVERY indexed field, so
+    /// this count is what tells the planner whether the index covers the
+    /// whole collection - without it an index-served query drops the
+    /// documents that lack a field.
+    ///
+    /// It is the #476 secondary-index pattern: a derived count, kept in
+    /// step by the index's own writes, NOT persisted (the snapshot carries
+    /// the tree alone, byte for byte as before) and rebuilt by the load
+    /// path. A stale key the index itself writes (the key a document
+    /// carried before it moved) counts as a document, so the count can be
+    /// too HIGH there - the planner then falls back to the scan, which is
+    /// the safe direction.
+    #[serde(skip)]
+    doc_count: usize,
 }
 
 /// The load path rebuilds the order bytes: they are not persisted. The
@@ -28,7 +43,7 @@ impl<'de> serde::Deserialize<'de> for CompositeIndex {
             tree: BTreeMap<SmallVec<[u8; 32]>, Arc<str>>,
         }
         let raw = Raw::deserialize(deserializer)?;
-        let tree = raw
+        let tree: BTreeMap<CompositeKey, Arc<str>> = raw
             .tree
             .into_iter()
             .map(|(bytes, doc_id)| {
@@ -40,6 +55,7 @@ impl<'de> serde::Deserialize<'de> for CompositeIndex {
             .collect();
         Ok(CompositeIndex {
             definition: raw.definition,
+            doc_count: tree.len(),
             tree,
         })
     }
@@ -50,12 +66,21 @@ impl CompositeIndex {
         Self {
             definition,
             tree: BTreeMap::new(),
+            doc_count: 0,
         }
+    }
+
+    /// The number of documents the index holds an entry for (#477): the
+    /// index holds one entry per document that carries every indexed
+    /// field, so the count is the index's row count.
+    pub fn doc_count(&self) -> usize {
+        self.doc_count
     }
 
     /// Drop all entries, keep the definition (stale-snapshot rescan).
     pub fn clear(&mut self) {
         self.tree.clear();
+        self.doc_count = 0;
     }
 
     /// Tuple values for this index (delegates to the definition's
@@ -85,8 +110,13 @@ impl CompositeIndex {
         if let Some(values) = self.document_values(doc_id, doc) {
             // Use the doc_id exactly as provided
             let bytes = encode_composite_key(&self.definition, &values, doc_id);
-            self.tree
-                .insert(CompositeKey::new(&self.definition, bytes), Arc::from(doc_id));
+            let added = self
+                .tree
+                .insert(CompositeKey::new(&self.definition, bytes), Arc::from(doc_id))
+                .is_none();
+            if added {
+                self.doc_count += 1;
+            }
         }
     }
 
@@ -110,7 +140,10 @@ impl CompositeIndex {
             })
             .collect::<Vec<_>>();
 
+        let before = self.tree.len();
         self.tree.extend(new_entries);
+        // The entries that were already there keep their document.
+        self.doc_count += self.tree.len() - before;
     }
 
     pub fn remove_document(&mut self, doc_id: &str, doc: &HakoDoc) {
@@ -119,8 +152,13 @@ impl CompositeIndex {
         }
         if let Some(values) = self.document_values(doc_id, doc) {
             let bytes = encode_composite_key(&self.definition, &values, doc_id);
-            self.tree
-                .remove(&CompositeKey::new(&self.definition, bytes));
+            if self
+                .tree
+                .remove(&CompositeKey::new(&self.definition, bytes))
+                .is_some()
+            {
+                self.doc_count -= 1;
+            }
         }
     }
 
@@ -134,8 +172,29 @@ impl CompositeIndex {
             }
             if let Some(values) = self.document_values(doc_id, doc) {
                 let bytes = encode_composite_key(&self.definition, &values, doc_id);
-                self.tree.remove(&CompositeKey::new(&self.definition, bytes));
+                if self
+                    .tree
+                    .remove(&CompositeKey::new(&self.definition, bytes))
+                    .is_some()
+                {
+                    self.doc_count -= 1;
+                }
             }
+        }
+    }
+
+    /// Insert a raw tree entry (the index-log replay, #477): the derived
+    /// document count follows the tree.
+    pub fn insert_entry(&mut self, key: CompositeKey, doc_id: Arc<str>) {
+        if self.tree.insert(key, doc_id).is_none() {
+            self.doc_count += 1;
+        }
+    }
+
+    /// Remove a raw tree entry (the index-log replay, #477).
+    pub fn remove_entry(&mut self, key: &CompositeKey) {
+        if self.tree.remove(key).is_some() {
+            self.doc_count -= 1;
         }
     }
 
@@ -273,5 +332,40 @@ mod tests {
             ],
             "the restored tree must walk in the value order"
         );
+    }
+
+    /// #477: the derived document count follows the index's own writes, and
+    /// the load path rebuilds it (it is not persisted).
+    #[test]
+    fn the_document_count_follows_the_writes() {
+        use crate::document::hako_doc::HakoDoc;
+
+        let definition = def();
+        let mut idx = CompositeIndex::new(definition.clone());
+        assert_eq!(idx.doc_count(), 0);
+
+        let mut doc = HakoDoc::default();
+        doc.insert("cat", Value::String("a".into()));
+        idx.index_document("d1", &doc);
+        idx.index_document("d2", &doc);
+        assert_eq!(idx.doc_count(), 2, "two documents are indexed");
+
+        // The same document again: the entry is replaced, not added.
+        idx.index_document("d1", &doc);
+        assert_eq!(idx.doc_count(), 2, "the same document counts once");
+
+        // A document without the indexed field is not indexed at all.
+        let mut bare = HakoDoc::default();
+        bare.insert("other", Value::Int(1));
+        idx.index_document("d3", &bare);
+        assert_eq!(idx.doc_count(), 2, "a document without the field is skipped");
+
+        idx.remove_document("d1", &doc);
+        assert_eq!(idx.doc_count(), 1, "the removed document is gone");
+
+        // The load path rebuilds the count: it is not persisted.
+        let bytes = bincode::serialize(&idx).expect("serialize");
+        let restored: CompositeIndex = bincode::deserialize(&bytes).expect("deserialize");
+        assert_eq!(restored.doc_count(), 1, "the load path rebuilds the count");
     }
 }

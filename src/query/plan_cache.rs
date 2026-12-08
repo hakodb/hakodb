@@ -190,7 +190,7 @@ impl PlanCache {
         let Some(idx) = indexes.composite.get(index_id) else {
             return true;
         };
-        if plan.has_cursor_bounds || idx.tree.len() == collection_rows {
+        if plan.has_cursor_bounds || idx.doc_count() == collection_rows {
             return true;
         }
         idx.definition

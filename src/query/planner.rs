@@ -60,7 +60,7 @@ impl QueryPlanner {
     /// hand its row set to the executor as the answer's row set.
     fn composite_serves_row_set(
         def: &CompositeIndexDefinition,
-        tree_len: usize,
+        doc_count: usize,
         collection_rows: usize,
         query: &Query,
     ) -> bool {
@@ -69,7 +69,7 @@ impl QueryPlanner {
         // so the index must serve it. The documents without every indexed
         // field are then outside the window (they sort first). Upgrade when
         // the scan path learns the cursor bounds.
-        if tree_len == collection_rows || Self::has_cursor_bounds(query) {
+        if doc_count == collection_rows || Self::has_cursor_bounds(query) {
             return true;
         }
         def.fields
@@ -393,7 +393,7 @@ impl QueryPlanner {
                         && query.end_at.is_none()
                         && query.end_before.is_none()
                         && idx.definition.fields[0].direction == SortDirection::Asc
-                        && idx.tree.len() == collection_rows
+                        && idx.doc_count() == collection_rows
                     {
                         Self::composite_leading_range(&idx.definition, query)
                     } else {
@@ -411,7 +411,7 @@ impl QueryPlanner {
                         && (query.filters.is_empty() || leading_range.is_some())
                         && Self::composite_serves_row_set(
                             &idx.definition,
-                            idx.tree.len(),
+                            idx.doc_count(),
                             collection_rows,
                             query,
                         )
@@ -908,7 +908,7 @@ impl QueryPlanner {
                 // the query itself.
                 if !Self::composite_serves_row_set(
                     &idx.definition,
-                    idx.tree.len(),
+                    idx.doc_count(),
                     collection_rows,
                     _query,
                 ) {
@@ -1174,7 +1174,7 @@ impl QueryPlanner {
             // field) are excluded by the query itself.
             if !Self::composite_serves_row_set(
                 &idx.definition,
-                idx.tree.len(),
+                idx.doc_count(),
                 collection_rows,
                 query,
             ) {
@@ -1330,7 +1330,7 @@ impl QueryPlanner {
                 // the query itself.
                 if !Self::composite_serves_row_set(
                     &idx.definition,
-                    idx.tree.len(),
+                    idx.doc_count(),
                     collection_rows,
                     query,
                 ) {
@@ -1431,15 +1431,30 @@ mod tests {
     use super::*;
     use crate::index::composite::definition::{CompositeIndexDefinition, SortDirection};
 
+    /// The bench manager: a secondary index on `tenant` and a composite
+    /// `(tenant, score)`.
+    ///
+    /// #477: the planner hands the composite's walk to the executor as the
+    /// answer's row set only while the tree holds EVERY document of the
+    /// collection. The plans below claim 1000 rows, so the tree carries
+    /// 1000 entries - an empty tree would answer nothing at all.
     fn bench_manager() -> IndexManager {
+        use crate::document::hako_doc::HakoDoc;
         let mut m = IndexManager::default();
         m.create_secondary_index("bench", "tenant");
-        m.create_index(
+        let id = m.create_index(
             CompositeIndexDefinition::new("bench").with_fields(vec![
                 ("tenant".to_string(), SortDirection::Asc),
                 ("score".to_string(), SortDirection::Desc),
             ]),
         );
+        let idx = m.composite.get_mut(id).expect("the composite index");
+        for i in 0..1000 {
+            let mut doc = HakoDoc::default();
+            doc.insert("tenant", Value::String(format!("tenant-{}", i % 8)));
+            doc.insert("score", Value::Int(i as i64));
+            idx.index_document(&format!("d{i:04}"), &doc);
+        }
         m
     }
 

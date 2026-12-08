@@ -40,7 +40,7 @@ impl IndexStorage {
                 &index.definition,
                 key.clone().into(),
             );
-            index.tree.remove(&tree_key);
+            index.remove_entry(&tree_key);
         }
         self.log.append(DELETE, index_id, &key, &doc)
     }
