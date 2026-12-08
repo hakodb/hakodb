@@ -422,13 +422,22 @@ impl QueryPlanner {
                                 (r, true)
                             }
                             None => {
+                                // #480: the cursor tuple is a POINT in the
+                                // order; the documents that share it (the
+                                // tie group) follow the tuple's key, so a
+                                // bound without the sentinel keeps them.
+                                // The sentinel (`tuple + 0xFF`) lands
+                                // strictly between the tie group and the
+                                // next tuple: an exclusive bound skips the
+                                // group, an inclusive one keeps it - the
+                                // rule the secondary index path follows.
                                 let start = match (&query.start_at, &query.start_after) {
                                     (Some(v), _) => Bound::Included(build_cursor_range(&idx.definition, v, false)),
-                                    (_, Some(v)) => Bound::Excluded(build_cursor_range(&idx.definition, v, false)),
+                                    (_, Some(v)) => Bound::Excluded(build_cursor_range(&idx.definition, v, true)),
                                     _ => Bound::Unbounded,
                                 };
                                 let end = match (&query.end_at, &query.end_before) {
-                                    (Some(v), _) => Bound::Included(build_cursor_range(&idx.definition, v, false)),
+                                    (Some(v), _) => Bound::Included(build_cursor_range(&idx.definition, v, true)),
                                     (_, Some(v)) => Bound::Excluded(build_cursor_range(&idx.definition, v, false)),
                                     _ => Bound::Unbounded,
                                 };
