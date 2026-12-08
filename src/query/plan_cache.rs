@@ -150,24 +150,53 @@ impl PlanCache {
                     None => true,
                 }
             }
-            crate::query::plan::ScanType::CompositeIndexRange { index_id, .. } => {
-                // Only the cursor shape (a filter plus an order the composite
-                // satisfies) uses the composite's row set as the answer's row set;
-                // the other composite plans filter on the composite's own field, so
-                // a missing document is excluded by the filter anyway.
-                if !plan.order_by_satisfied
-                    || !plan.filters_satisfied_by_index
-                    || plan.filters.is_empty()
-                {
-                    return true;
-                }
-                match indexes.composite.get(*index_id) {
-                    Some(idx) => idx.tree.len() == collection_rows,
-                    None => true,
-                }
+            crate::query::plan::ScanType::CompositeIndex { index_id, .. }
+            | crate::query::plan::ScanType::CompositeIndexRange { index_id, .. } => {
+                // #477: the composite tree holds only the documents that
+                // carry EVERY indexed field. The walk's row set is the
+                // answer's row set only while the documents it drops are
+                // excluded by the query itself: the tree covers every
+                // document, or every composite field has an AND filter (a
+                // document that lacks one fails that filter). The cursor
+                // window rides the index (the scan has no cursor).
+                Self::composite_serves_row_set(plan, indexes, *index_id, collection_rows)
+            }
+            crate::query::plan::ScanType::UnionIndex { scans } => {
+                // The union's row set is the union of its scans' row sets.
+                scans.iter().all(|s| match s {
+                    crate::query::plan::ScanType::CompositeIndex { index_id, .. } => {
+                        Self::composite_serves_row_set(plan, indexes, *index_id, collection_rows)
+                    }
+                    _ => true,
+                })
             }
             _ => true,
         }
+    }
+
+    /// #477: the composite tree holds only the documents that carry EVERY
+    /// indexed field, so a walk over it answers the collection's row set
+    /// only while the documents it drops are excluded by the query itself:
+    /// the tree covers every document, or every composite field has an AND
+    /// filter (a document that lacks one fails that filter - the scan is
+    /// fail-closed). The cursor window rides the index (the scan path has
+    /// no cursor of its own).
+    fn composite_serves_row_set(
+        plan: &QueryPlan,
+        indexes: &IndexManager,
+        index_id: u32,
+        collection_rows: usize,
+    ) -> bool {
+        let Some(idx) = indexes.composite.get(index_id) else {
+            return true;
+        };
+        if plan.has_cursor_bounds || idx.tree.len() == collection_rows {
+            return true;
+        }
+        idx.definition
+            .fields
+            .iter()
+            .all(|f| plan.filters.iter().any(|qf| qf.field == f.field))
     }
 }
 

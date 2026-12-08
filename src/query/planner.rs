@@ -45,6 +45,38 @@ impl QueryPlanner {
         })
     }
 
+    /// #477: the composite tree holds only the documents that carry EVERY
+    /// indexed field, so its walk answers the collection's row set only
+    /// while the documents it drops are excluded by the query itself:
+    ///
+    ///   - the tree covers every document (nothing is dropped), or
+    ///   - every composite field has an AND filter - a document that lacks
+    ///     one fails that filter (the scan is fail-closed for every
+    ///     operator), or
+    ///   - the cursor window rides the index (the scan path has no cursor
+    ///     of its own).
+    ///
+    /// Otherwise the walk is only a CANDIDATE source: the plan must not
+    /// hand its row set to the executor as the answer's row set.
+    fn composite_serves_row_set(
+        def: &CompositeIndexDefinition,
+        tree_len: usize,
+        collection_rows: usize,
+        query: &Query,
+    ) -> bool {
+        // shortcut: the cursor window rides the index even when the tree does
+        // not cover the collection - the scan path has no cursor of its own,
+        // so the index must serve it. The documents without every indexed
+        // field are then outside the window (they sort first). Upgrade when
+        // the scan path learns the cursor bounds.
+        if tree_len == collection_rows || Self::has_cursor_bounds(query) {
+            return true;
+        }
+        def.fields
+            .iter()
+            .all(|f| query.filters.iter().any(|qf| qf.field == f.field))
+    }
+
     pub fn plan(
         query: &Query,        indexes: &IndexManager,
         collection_rows: usize,
@@ -213,7 +245,9 @@ impl QueryPlanner {
                 .is_some_and(|m| m.contains_key(&query.filters[0].field))
             && !matches!(&query.filters[0].value, Value::String(s) if s.parse::<i64>().is_ok());
         if !yield_to_secondary {
-        if let Some((eq_scan, satisfied, filters_done)) = Self::try_plan_composite_eq(query, indexes) {
+        if let Some((eq_scan, satisfied, filters_done)) =
+            Self::try_plan_composite_eq(query, indexes, collection_rows)
+        {
             // ponytail: include offset like every P3/P6 path does â€” bare
             // `limit` under-collected when offset > 0 (scan grabs `limit`,
             // executor then skips `offset`).
@@ -236,7 +270,9 @@ impl QueryPlanner {
         // must win over P3's "order index only" choice. This is the exact
         // shape of `tenant = ? AND score >= ? ORDER BY score`.
         if use_index_heuristic && query.or_groups.is_empty() {
-            if let Some((range_scan, order_ok)) = Self::try_composite_prefix_order(query, indexes) {
+            if let Some((range_scan, order_ok)) =
+                Self::try_composite_prefix_order(query, indexes, collection_rows)
+            {
                 let safe_limit = if order_ok {
                     query.limit.map(|l| l + query.offset.unwrap_or(0))
                 } else { None };
@@ -367,7 +403,19 @@ impl QueryPlanner {
                     // With filters, an unbounded order-index walk would verify
                     // every row. Let P4 build a bounded composite range first;
                     // this block keeps the pure/cursor pagination case.
-                    if matches_all && (query.filters.is_empty() || leading_range.is_some()) {
+                    //
+                    // #477: the walk's row set is the answer's row set only
+                    // while the documents the tree drops (the ones without
+                    // every indexed field) are excluded by the query itself.
+                    if matches_all
+                        && (query.filters.is_empty() || leading_range.is_some())
+                        && Self::composite_serves_row_set(
+                            &idx.definition,
+                            idx.tree.len(),
+                            collection_rows,
+                            query,
+                        )
+                    {
                         let (ranges, filters_empty) = match leading_range {
                             Some(r) => {
                                 // The range bounds pin the predicate exactly.
@@ -484,7 +532,9 @@ impl QueryPlanner {
         // yielded with a WORSE plan (full prefix materialization, no limit
         // pushdown, per-doc filter re-verify). P6 takes them instead.
         if use_index_heuristic && !yield_to_secondary {
-            if let Some(range_scan) = Self::try_plan_composite_range(query, indexes, None) {
+            if let Some(range_scan) =
+                Self::try_plan_composite_range(query, indexes, collection_rows, None)
+            {
                 let filters_done =
                     Self::composite_scan_filters_satisfied(query, &range_scan, indexes);
                 return Self::make_plan(
@@ -499,7 +549,7 @@ impl QueryPlanner {
 
         // 5. PRIORITY 5: Union/OR/IN Logic
         if !query.or_groups.is_empty() || query.filters.iter().any(|f| matches!(f.op, Operator::In)) {
-            if let Some(union_scan) = Self::try_plan_union(query, indexes) {
+            if let Some(union_scan) = Self::try_plan_union(query, indexes, collection_rows) {
                 return Self::make_plan(
                     query,
                     union_scan,
@@ -548,6 +598,7 @@ impl QueryPlanner {
                                     &filter.value,
                                     indexes,
                                     query,
+                                    collection_rows,
                                 ) {
                                     // Union (or composite-first single):
                                     // verify downstream, no limit pushdown
@@ -732,7 +783,11 @@ impl QueryPlanner {
         Some(ScanType::SortedKeys { start_key, start_exclusive, reverse: !first_order.ascending })
     }
 
-    fn try_plan_union(query: &Query, indexes: &IndexManager) -> Option<ScanType> {
+    fn try_plan_union(
+        query: &Query,
+        indexes: &IndexManager,
+        collection_rows: usize,
+    ) -> Option<ScanType> {
         let mut scans = Vec::new();
         for filter in &query.filters {
             if matches!(filter.op, Operator::In) {
@@ -746,6 +801,7 @@ impl QueryPlanner {
                             v,
                             indexes,
                             query,
+                            collection_rows,
                         )?;
                         scans.push(scan);
                     }
@@ -762,7 +818,8 @@ impl QueryPlanner {
                         &f.field,
                         &f.value,
                         indexes,
-                        query
+                        query,
+                        collection_rows,
                     )?);
                 } else {
                     // Complex OR groups (multiple filters in one OR) still fallback to Full Scan
@@ -831,6 +888,7 @@ impl QueryPlanner {
         val: &Value,
         indexes: &IndexManager,
         _query: &Query,
+        collection_rows: usize,
     ) -> Option<ScanType> {
         // Cross-type alternatives (Int/String/Float closure â€” see
         // numeric_alternatives): the stored side may encode the number
@@ -843,6 +901,17 @@ impl QueryPlanner {
             // Look for Composite Index first
             for idx in indexes.indexes_for_collection(col) {
                 if !Self::composite_def_usable(&idx.definition, _query) {
+                    continue;
+                }
+                // #477: the prefix walk's row set is the answer's row set
+                // only while the documents the tree drops are excluded by
+                // the query itself.
+                if !Self::composite_serves_row_set(
+                    &idx.definition,
+                    idx.tree.len(),
+                    collection_rows,
+                    _query,
+                ) {
                     continue;
                 }
                 if idx.definition.fields.first().is_some_and(|f| f.field == field) {
@@ -920,6 +989,7 @@ impl QueryPlanner {
     fn try_composite_prefix_order(
         query: &Query,
         indexes: &IndexManager,
+        collection_rows: usize,
     ) -> Option<(ScanType, bool)> {
         let first_order = query.order_by.first()?;
         if query.filters.len() < 2 || !query.or_groups.is_empty() { return None; }
@@ -963,6 +1033,7 @@ impl QueryPlanner {
             if let Some(scan) = Self::try_plan_composite_range(
                 &range_query,
                 indexes,
+                collection_rows,
                 Some(idx.definition.id),
             ) {
                 return Some((scan, order_ok));
@@ -1065,6 +1136,7 @@ impl QueryPlanner {
     fn try_plan_composite_range(
         query: &Query,
         indexes: &IndexManager,
+        collection_rows: usize,
         preferred_id: Option<u32>,
     ) -> Option<ScanType> {
 
@@ -1095,6 +1167,17 @@ impl QueryPlanner {
                 continue;
             }
             if !Self::composite_def_usable(&idx.definition, query) {
+                continue;
+            }
+            // #477: the walk's row set is the answer's row set only while
+            // the documents the tree drops (the ones without every indexed
+            // field) are excluded by the query itself.
+            if !Self::composite_serves_row_set(
+                &idx.definition,
+                idx.tree.len(),
+                collection_rows,
+                query,
+            ) {
                 continue;
             }
             let mut eq_prefix = Vec::new();
@@ -1213,7 +1296,11 @@ impl QueryPlanner {
         None
     }
 
-    fn try_plan_composite_eq(query: &Query, indexes: &IndexManager) -> Option<(ScanType, bool, bool)> {
+    fn try_plan_composite_eq(
+        query: &Query,
+        indexes: &IndexManager,
+        collection_rows: usize,
+    ) -> Option<(ScanType, bool, bool)> {
         let is_point_lookup = |f: &crate::query::filter::Filter| {
             matches!(f.op, Operator::Eq) || 
             (matches!(f.op, Operator::In) && matches!(&f.value, Value::Array(a) if a.len() == 1))
@@ -1236,6 +1323,17 @@ impl QueryPlanner {
         for alt_val in alternatives {
             for idx in indexes.indexes_for_collection(&query.collection) {
                 if !Self::composite_def_usable(&idx.definition, query) {
+                    continue;
+                }
+                // #477: the prefix walk's row set is the answer's row set
+                // only while the documents the tree drops are excluded by
+                // the query itself.
+                if !Self::composite_serves_row_set(
+                    &idx.definition,
+                    idx.tree.len(),
+                    collection_rows,
+                    query,
+                ) {
                     continue;
                 }
                 let mut matched_fields = Vec::new();
