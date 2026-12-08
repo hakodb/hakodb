@@ -124,6 +124,12 @@ pub struct QueryPlan {
     /// cannot apply them natively (the driver post-filters), so the TopN
     /// lane refuses such plans and they keep the legacy full path.
     pub has_cursor_bounds: bool,
+    /// #482: the cursor window THIS scan does not carry natively. The
+    /// executor applies it after the sort and before the offset/limit.
+    /// The index paths that bake the bounds into their walk (`SortedKeys`,
+    /// `SecondaryIndexRange`, `CompositeIndexRange`) leave it None - the
+    /// window must not be applied twice.
+    pub cursor_window: Option<crate::query::cursor::CursorWindow>,
     /// #444: the per-collection counter of index updates still in flight
     /// (the handle, not the value — the scan reads it at scan time).
     ///

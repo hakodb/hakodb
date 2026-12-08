@@ -1,5 +1,6 @@
 pub mod composite_matcher;
 pub mod composite_planner;
+pub mod cursor;
 pub mod executor;
 pub mod field_stats;
 pub mod filter;

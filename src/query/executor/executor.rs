@@ -640,6 +640,12 @@ impl ParallelQueryExecutor {
     ) -> Result<Vec<(String, RowRef)>> {
         let _inflight = InflightGuard::take();
         Self::check_cancel(cancel)?;
+        // #482: a plan that applies the cursor window itself cannot
+        // truncate the scan early: the window can exclude an arbitrary
+        // prefix of the scan's rows (the page would come up short).
+        if plan.cursor_window.is_some() {
+            plan.scan_limit = None;
+        }
         // Fused residual-filter page path.
         //
         // Eligible only when the scan is the whole ordered stream (no page was
@@ -959,6 +965,19 @@ impl ParallelQueryExecutor {
 
             // 6. PHASE 6: FINAL SORTING & SLICING
             Self::check_cancel(cancel)?;
+            // #482: the cursor window, applied before the sort: the window
+            // lives in the ORDER BY key space, so the rows it drops are the
+            // same whether it runs before or after the sort.
+            if let Some(window) = &plan.cursor_window {
+                window.apply(&plan.order_by, &mut results, |field, id, row| {
+                    let doc = row.doc();
+                    match field {
+                        "id" => crate::document::value::Value::String(id.clone()),
+                        "_time" => crate::document::value::Value::Int(doc._time),
+                        _ => doc.get_path(field).cloned().unwrap_or(crate::document::value::Value::Null),
+                    }
+                });
+            }
             if !plan.order_by_satisfied && !plan.order_by.is_empty() {
                 results.sort_by(|(id_a, row_a), (id_b, row_b)| {
                     let (doc_a, doc_b) = (row_a.doc(), row_b.doc());
@@ -1131,6 +1150,17 @@ impl ParallelQueryExecutor {
 
         // 6. PHASE 6: FINAL SORTING & SLICING
         Self::check_cancel(cancel)?;
+        // #482: the cursor window, applied before the sort (the window
+        // lives in the ORDER BY key space).
+        if let Some(window) = &plan.cursor_window {
+            window.apply(&plan.order_by, &mut results, |field, id, doc| {
+                match field {
+                    "id" => crate::document::value::Value::String(id.clone()),
+                    "_time" => crate::document::value::Value::Int(doc._time),
+                    _ => doc.get_path(field).cloned().unwrap_or(crate::document::value::Value::Null),
+                }
+            });
+        }
         // Manual sort if the Index couldn't satisfy the order_by clause
         if !plan.order_by_satisfied && !plan.order_by.is_empty() {
             results.sort_by(|(id_a, doc_a), (id_b, doc_b)| {
@@ -1521,9 +1551,15 @@ impl ParallelQueryExecutor {
         &self,
         storage_arc: Arc<RwLock<StorageEngine>>,
         indexes: &IndexManager,
-        plan: QueryPlan,
+        mut plan: QueryPlan,
     ) -> Result<Vec<(String, Arc<Vec<u8>>)>> {
         let _inflight = InflightGuard::take();
+        // #482: a plan that applies the cursor window itself cannot
+        // truncate the scan early: the window can exclude an arbitrary
+        // prefix of the scan's rows (the page would come up short).
+        if plan.cursor_window.is_some() {
+            plan.scan_limit = None;
+        }
 
         // Residual byte egress: the decoded fused lane established that a
         // byte-safe predicate can be decided on the borrowed encoding. This
@@ -1608,6 +1644,29 @@ impl ParallelQueryExecutor {
             if let Some(bytes) = storage.read_pointer_shared(&ptr)? {
                 out.push((id, bytes));
             }
+        }
+
+        // #482: the cursor window, applied before the offset/limit. The raw
+        // lane cannot sort, so the scan's order IS the ORDER BY order (the
+        // gate above refuses an unsatisfied one) - the window is a plain
+        // range over the rows. The ORDER BY values come from the borrowed
+        // encoding (no document is built).
+        if let Some(window) = &plan.cursor_window {
+            let order_by = &plan.order_by;
+            out.retain(|(id, bytes)| {
+                let view = crate::document::hako_doc::DocView::new(bytes.clone());
+                window.keeps(order_by, |field| match field {
+                    "id" => crate::document::value::Value::String(id.clone()),
+                    "_time" => view
+                        .as_ref()
+                        .map(|v| crate::document::value::Value::Int(v.time()))
+                        .unwrap_or(crate::document::value::Value::Null),
+                    _ => view
+                        .as_ref()
+                        .and_then(|v| v.get_path(field))
+                        .unwrap_or(crate::document::value::Value::Null),
+                })
+            });
         }
 
         // Phase-6-style truncation for scans that didn't pre-apply it
@@ -2111,6 +2170,18 @@ impl ParallelQueryExecutor {
                     });
                 }
             }
+        }
+        // #482: the cursor window, applied before the offset/limit. The
+        // scan's order IS the ORDER BY order here, so the window is a
+        // plain range over the rows.
+        if let Some(window) = &plan.cursor_window {
+            window.apply(&plan.order_by, &mut results, |field, id, doc| {
+                match field {
+                    "id" => crate::document::value::Value::String(id.clone()),
+                    "_time" => crate::document::value::Value::Int(doc._time),
+                    _ => doc.get_path(field).cloned().unwrap_or(crate::document::value::Value::Null),
+                }
+            });
         }
         let offset_to_apply_later = match plan.scan {
             ScanType::SortedKeys { .. } => 0,
@@ -2843,6 +2914,12 @@ impl ParallelQueryExecutor {
     ) -> Result<Vec<(String, Vec<(String, Value)>)>> {
         let _inflight = InflightGuard::take();
         Self::check_cancel(cancel)?;
+        // #482: a plan that applies the cursor window itself cannot
+        // truncate the scan early: the window can exclude an arbitrary
+        // prefix of the scan's rows (the page would come up short).
+        if plan.cursor_window.is_some() {
+            plan.scan_limit = None;
+        }
         // issue #413: a zero limit asks for no rows at all. The decoded and
         // raw lanes answer that with an empty page; this lane used to push
         // its first winner before it checked the limit, so it answered with
@@ -3051,7 +3128,10 @@ impl ParallelQueryExecutor {
             docs_to_process.drain(0..skip);
             offset_to_apply_later = 0;
         }
-        if plan.order_by_satisfied && plan.filters_satisfied_by_index {
+        if plan.order_by_satisfied && plan.filters_satisfied_by_index && plan.cursor_window.is_none() {
+            // #482: a plan that applies the cursor window itself must keep
+            // every candidate: the window can exclude an arbitrary prefix
+            // of them (the page would come up short).
             if let Some(limit) = plan.limit { docs_to_process.truncate(limit); }
         }
         let doc_count = docs_to_process.len();
@@ -3145,6 +3225,19 @@ impl ParallelQueryExecutor {
             for handle in handles { results.extend(handle.join().unwrap_or_default()); }
         }
 
+        // #482: the cursor window, applied before the sort (the window
+        // lives in the ORDER BY key space). The ORDER BY fields ride the
+        // projection (see the note above), so the row carries them.
+        if let Some(window) = &plan.cursor_window {
+            window.apply(&plan.order_by, &mut results, |field, id, fields| {
+                match field {
+                    "id" => crate::document::value::Value::String(id.clone()),
+                    _ => projected_order_value(fields, field)
+                        .cloned()
+                        .unwrap_or(crate::document::value::Value::Null),
+                }
+            });
+        }
         if !plan.order_by_satisfied && !plan.order_by.is_empty() {
             results.sort_by(|(id_a, fields_a), (id_b, fields_b)| {
                 for order in &plan.order_by {
@@ -4155,6 +4248,7 @@ mod tests {
             defer_blobs: false,
             raw: false,
             has_cursor_bounds: false,
+            cursor_window: None,
             index_pending: None,
         }
     }
