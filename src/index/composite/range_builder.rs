@@ -2,7 +2,7 @@ use crate::document::value::Value;
 use smallvec::SmallVec;
 
 use super::definition::CompositeIndexDefinition;
-use super::key_encoder::{encode_composite_key, encode_composite_order, OrderKey};
+use super::key_encoder::{encode_composite_order, OrderKey};
 
 /// A composite range: the bounds in the ORDER domain (the value order), so
 /// the walk selects the rows the filter selects.
@@ -71,7 +71,15 @@ pub fn build_cursor_range(
     cursor_values: &[Value],
     is_after: bool,
 ) -> OrderKey {
-    let payload = encode_composite_key(def, cursor_values, "");
+    // #481: the cursor tuple can cover only a PREFIX of the composite's
+    // fields (the ORDER BY may be shorter than the index). The payload must
+    // NOT carry the doc-id tail: `encode_composite_order` walks the
+    // definition's fields, so it would read the tail's length byte as the
+    // next field's tag and encode the missing fields as NULL - a key no
+    // tree key can have, so the bound would compare in the wrong place
+    // (the NULL marker sorts before every real value, so the prefix's whole
+    // group stayed inside the window).
+    let payload = build_prefix_payload(def, cursor_values);
     let mut order = encode_composite_order(def, &payload);
     if is_after {
         order.push(0xFF);

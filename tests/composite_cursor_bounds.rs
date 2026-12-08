@@ -212,6 +212,47 @@ fn the_descending_composite_answers_the_same_window() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The ORDER BY may cover only the composite's LEADING fields. The cursor
+/// bound must then be the PREFIX's window - the same rows the one-field
+/// composite and the secondary index answer (#481).
+#[test]
+fn the_cursor_bound_on_a_prefix_of_the_composite() {
+    let (dir, db) = open_db("prefix");
+    seed(&db, "prefix");
+    seed(&db, "whole");
+    seed(&db, "secondary");
+    db.create_composite_index(
+        "prefix",
+        vec![
+            ("cat".to_string(), SortDirection::Asc),
+            ("name".to_string(), SortDirection::Asc),
+        ],
+    )
+    .expect("composite");
+    db.create_composite_index("whole", vec![("cat".to_string(), SortDirection::Asc)])
+        .expect("composite");
+    db.create_index("secondary", "cat").expect("secondary");
+    assert!(db.await_quiescent(Duration::from_secs(60)), "quiescent");
+
+    let anchor = vec![Value::String("c0".into())];
+    let page = |collection: &str| {
+        let mut q = Query::new(collection).order_by("cat", true).limit(N + 8);
+        q.start_after = Some(anchor.clone());
+        ids(&db, q)
+    };
+
+    let prefix_rows = page("prefix");
+    let whole_rows = page("whole");
+    let secondary_rows = page("secondary");
+    assert_eq!(prefix_rows, whole_rows, "the prefix bound is the one-field bound");
+    assert_eq!(prefix_rows, secondary_rows, "the prefix bound is the secondary bound");
+    // The window really skips the cursor's group (a quarter of the rows).
+    assert_eq!(prefix_rows.len(), N - N / 4, "the c0 group is skipped");
+    assert!(!prefix_rows.contains(&"d00".to_string()), "the group is skipped");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The composite and the secondary index answer the same window: the cursor
 /// contract does not depend on WHICH index serves the order.
 #[test]
