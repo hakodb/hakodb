@@ -116,6 +116,8 @@ fn the_scan_path_applies_the_window() {
     assert_eq!(after, expected, "the window starts after the anchor");
     assert_eq!(after.len(), N - 1, "the anchor does not repeat");
     assert_ne!(after.first(), full.first(), "the page is not the first page");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The index must not change the answer: the same window on an indexed
