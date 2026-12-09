@@ -2,6 +2,152 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.25.6 - The index speaks the value order and the cursor speaks the whole key space
+
+Twenty-two rounds, no change to the FFI/ABI (the generated `hakodb.h` is
+byte-identical), no change to the document format (v5 only), no change to
+the query results.
+
+**The index family** (each one on its own PR, each one with its own
+measurement)
+
+- **The secondary index's key order was the encoded order, not the value
+  order** (#472) - the posting list was keyed by the **encoded** value, so
+  an ORDER BY over a secondary index returned the rows in the encoded
+  order (`"10"` before `"9"`) and a range across zero **panicked**. The
+  postings are now keyed by the value.
+- **The composite index's key order was the encoded order, not the value
+  order** (#473) - the same shape on the composite tree: an ORDER BY over
+  a composite index returned the encoded order and a leading range over
+  the negative numbers **panicked**. The keys are now ordered by value.
+- **An index-served ORDER BY dropped the documents that lack the ordered
+  field** (#476) - the secondary index only carries the documents that
+  **have** the field, so the index-served ORDER BY answered a page that
+  was **missing** the documents without it. The scan now adds them.
+- **The same drop, on the composite index** (#477) - the composite index
+  only carries the documents that have **every** field of the key, so an
+  index-served query dropped the documents missing one of them. The scan
+  now adds them.
+- **The secondary index's create-time backfill could index a stale state**
+  (#459) - the backfill read the document through a pointer snapshot, so
+  a write that landed while it ran left the **old** value in the index.
+  The backfill now re-reads the current state under the index lock.
+- **The lazy collection load could index a stale state** (#461) - the
+  same shape on the lazy-load path: the collection was loaded and
+  indexed from a snapshot, so a write that landed during the load was
+  indexed with its previous value.
+- **The secondary scan trusted the posting list** (#452) - the P6 path
+  (the point scan) answered from the posting list without re-checking
+  the row, so a stale posting answered a query with a row that had moved
+  away.
+- **The vector backfill could overwrite a fresh embedding with a stale
+  one** (#470) - the backfill wrote the embedding it read at the start of
+  its scan over a vector that had been re-embedded in the meantime.
+
+**The cursor family** (the cursor is a point in the order, and every lane
+must honour it)
+
+- **The scan path ignored the cursor window entirely** (#482) - a query
+  with a cursor (`start_after` / `end_before`) answered the **first page
+  again** on every page: the scan carried the bounds in the plan but
+  never applied them. The window is now applied over the ORDER BY key
+  space, before the offset and the limit. The rule: the cursor names a
+  **point** in the order, an exclusive bound skips the anchor's whole
+  **tie group** and an inclusive one keeps it.
+- **The traverse path ignored the cursor window entirely** (#486) - the
+  same shape on the traverse path, which never walks the index scan the
+  planner baked the bounds into. The window is applied there too.
+- **The grouped-aggregation path ignored the cursor window entirely**
+  (#487) - the same shape on the grouped path: the window is applied over
+  the group key space, after the sort and before the offset and the
+  limit.
+- **A composite cursor repeated the anchor row and dropped the end
+  bound's tie group** (#480) - the composite range's lower bound was
+  inclusive when it should have been exclusive, so the anchor row came
+  back on every page, and the upper bound dropped a tie group it should
+  have kept.
+- **A composite cursor bound built from a partial tuple compared against
+  a NULL-padded key** (#481) - a cursor that names fewer fields than the
+  composite key was padded with NULLs and compared as a **longer** key,
+  so the bound landed in the wrong place of the key space.
+
+**The traverse family** (the walk must rank and filter the whole hit set)
+
+- **The traverse ORDER BY ranked only the page-sized prefix of the walk**
+  (#488) - the walk was capped at `limit + offset` hits, but the sort
+  ranks the hits: the ORDER BY only ever saw the first page of the walk,
+  so the answer was the page-sized prefix sorted, not the page of the
+  whole walk sorted. The cap is now lifted when the query carries an
+  ORDER BY. The unordered walk keeps its cap (the BFS order IS the
+  answer).
+- **The traverse residual filter cut the page short** (#494) - the walk's
+  cap counted the **candidates**, but the residual filter runs **after**
+  the walk, so most of the candidates were then dropped and the page came
+  back short (often empty); with an `OFFSET` the rows were lost between
+  the pages. The cap is now lifted when the query carries residual
+  filters - the scan path's own contract.
+- **The traverse ORDER BY and its cursor window ignored a dotted path**
+  (#496) - the traverse path read the ORDER BY value with a **flat**
+  lookup (`doc.get`), while the decoded path, the projected path and the
+  composite index read the **path** (`doc.get_path`). A traverse query
+  with `order_by("profile.age")` therefore **sorted by nothing** (every
+  row compared equal, the page kept the walk order) and its **cursor
+  page came back empty** (the window compared `Value::Null` against the
+  anchor). The traverse path now reads the path.
+- **The traverse residual filter ignored a dotted path** (#497) - the
+  same flat lookup, in the residual check: a dotted filter never found
+  its value, every hit's field read as absent, and the traverse query
+  returned **no rows at all** while the same filter on the scan path
+  returned the matching rows. The traverse path now reads the path.
+
+**The projection and the engine family**
+
+- **A projected query returned the rows in the scan order when the ORDER
+  BY field was outside the projection** (#397) - the projected row did
+  not carry the ORDER BY field, so every row compared equal in the final
+  sort and the rows kept the scan order. The field is now pulled into the
+  row (and the row's field list stays sorted, so the lookup finds it).
+- **A projected query with a dotted ORDER BY returned the rows in the
+  scan order** (#467) - the same shape with a **dotted** path: the row
+  carried the top-level field, not the path, so the sort's lookup found
+  nothing.
+- **The touch path and the backfills took the shard and the index lock in
+  opposite orders** (#462) - an **ABBA deadlock** between the touch path
+  and the backfills. The touch path no longer holds the shard lock
+  across the index lock.
+- **The recovery rescan wiped a write that landed during its scan**
+  (#491) - the open-recovery rescan took the collection's "touched" flag
+  **before** the slow disk scan and used that sample at the wipe point, so
+  a write that landed **during** the scan was wiped with the stale
+  collection. The flag is now re-read **at the wipe point** (under the
+  index lock).
+
+**The one test fix**
+
+- **#453** - the grouped count must wait for the pending index op: the
+  test read the count while the index update was still in flight.
+
+**The evidence**
+
+- Each round measured its own shape on the box, with the row set as the
+  verdict: the base answered the wrong rows in every round (the encoded
+  order instead of the value order, the dropped documents, the repeated
+  anchor row, the empty cursor page, the short page, the empty filtered
+  page).
+- The lane parity, every round: the checksums are identical on both
+  sides (34 OK, 0 MISMATCH) and every lane inside the noise band - the
+  null control (the same base binary on both sides) puts every flagged
+  lane back inside the harness's own variance. The harness has **no
+  traverse lane**, so none of the traverse rounds can move it.
+- The full test suite green on every round (the known flakes - the
+  cloud-sync room choice - are pre-existing) and `cargo clippy
+  --all-targets` with zero warnings on every round.
+
+**The one source-level note**: `QueryPlan` (a public struct with
+all-public fields) gains the `cursor_window` field. An external
+struct-literal construction of `QueryPlan` must add it; nothing in the
+crate, the FFI or the SDKs constructs one.
+
 ### v0.25.5 - The stale-index family closes: the postings, the composite scan, the virtual backfill
 
 Five rounds, no change to the FFI/ABI (the generated `hakodb.h` is
