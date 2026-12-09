@@ -6113,7 +6113,7 @@ impl Hako {
 
         let is_ready = self.index_query_ready(&query.collection);
         let vec_ready = self.vector_query_ready();
-        let plan = self.plan_for(
+        let mut plan = self.plan_for(
             &query,
             &indexes,
             rows,
@@ -6121,6 +6121,10 @@ impl Hako {
             is_ready,
             vec_ready,
         );
+        // #487: the grouped executor reads the posting lists - it never
+        // walks the plan's index scan, so the bounds baked into that scan
+        // are dropped. The window must reach it.
+        plan.cursor_window = crate::query::planner::QueryPlanner::cursor_window(&query);
 
         let res = self.executor.execute_grouped_aggregation(
             &indexes,
