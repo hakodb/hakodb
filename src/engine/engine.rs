@@ -67,6 +67,38 @@ fn touch_park(collection: &str) {
     }
 }
 
+/// #491 test hook: the open-recovery rescan parks here (right after it
+/// samples the touched flag, before the scan) so the test can land a write
+/// in the window the flag is stale in. `cfg(test)` only - a release build
+/// never sees it. The collection name keeps the hook out of other tests'
+/// way: the list holds (collection, parked).
+#[cfg(test)]
+pub(crate) static RECOVERY_PARK: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+
+/// #491: hold the recovery rescan for `collection` until the test drops it
+/// from the park list.
+#[cfg(test)]
+fn recovery_park(collection: &str) {
+    loop {
+        let parked = RECOVERY_PARK
+            .lock()
+            .map(|mut park| {
+                for entry in park.iter_mut() {
+                    if entry.0 == collection {
+                        entry.1 = true;
+                        return true;
+                    }
+                }
+                false
+            })
+            .unwrap_or(false);
+        if !parked {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// #470 test hook: the vector backfill parks here (right after it reads a
 /// chunk's bytes and before it upserts them) so the test can land a write
 /// in between. `cfg(test)` only - a release build never sees it. The list
@@ -1811,6 +1843,11 @@ impl Hako {
                         .lock()
                         .map(|g| g.contains(&col_name))
                         .unwrap_or(false);
+                    // #491 test hook: freeze the rescan right after the
+                    // flag sample, so the test can land a write in the
+                    // window the sample is stale in.
+                    #[cfg(test)]
+                    recovery_park(&col_name);
                     let fresh = !touched_now && snap_tails.as_ref().and_then(|t| t.get(&col_name)).is_some_and(
                         |(d, f)| {
                             *d == storage.wal.data_len() && *f == storage.wal.file_len()
@@ -1819,6 +1856,18 @@ impl Hako {
                     if !fresh {
                         if let Ok(data) = storage.scan_prefix("") {
                             let mut mgr = indexes_ptr.write().unwrap();
+                            // #491: the touched flag is re-read HERE, not
+                            // at the sample above: the scan is slow, and a
+                            // write that landed while it ran has already
+                            // built its postings. Wiping on the stale flag
+                            // dropped them, and the disk state the scan
+                            // read is older by construction (a Manual write
+                            // is still RAM-buffered), so they never came
+                            // back - the index silently lost the rows.
+                            let touched_now = index_touched_ptr
+                                .lock()
+                                .map(|g| g.contains(&col_name))
+                                .unwrap_or(false);
                             if !touched_now {
                                 mgr.clear_collection(&col_name);
                             }
@@ -11067,6 +11116,145 @@ mod lazy_lock_order_tests {
         assert!(
             hits_new.iter().any(|id| id.as_ref() == "a000"),
             "the write's value is not in the index"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod recovery_rescan_tests {
+    use super::*;
+    use crate::config::DurabilityMode;
+    use std::time::Duration;
+
+    fn dir() -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!("hako-recovery-rescan-{nanos}"));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// True once the recovery rescan parked for `collection`.
+    fn parked(collection: &str) -> bool {
+        RECOVERY_PARK
+            .lock()
+            .map(|park| {
+                park.iter()
+                    .any(|(name, at)| name == collection && *at)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Let the parked recovery rescan go.
+    fn release_park(collection: &str) {
+        if let Ok(mut park) = RECOVERY_PARK.lock() {
+            park.retain(|(name, _)| name != collection);
+        }
+    }
+
+    /// #491: the open-recovery rescan must not wipe a write that landed
+    /// while it was scanning.
+    ///
+    /// The rescan samples the "a write landed since the open" flag BEFORE
+    /// the (slow) disk scan and used it AFTER the scan to decide whether
+    /// to wipe the collection's index. A write that landed during the scan
+    /// was marked touched, but the wipe still ran - and the disk state the
+    /// scan read is older by construction (a `Manual` write is still
+    /// RAM-buffered), so the wiped postings never came back: the index
+    /// silently lost the rows.
+    ///
+    /// The park hook freezes the rescan right after the flag sample: the
+    /// write below lands in exactly the window the flag is stale in.
+    #[test]
+    fn the_recovery_rescan_does_not_wipe_a_write_that_landed_during_its_scan() {
+        let d = dir();
+        // Phase 1: seed (so the reopen has a collection to rescan).
+        {
+            let db = Hako::open(
+                &d,
+                HakoConfig {
+                    durability_mode: DurabilityMode::Manual,
+                    ..Default::default()
+                },
+            )
+            .expect("open");
+            for i in 0..100 {
+                let mut doc = HakoDoc::default();
+                doc.insert("kind", Value::String("old".into()));
+                db.put_owned("recovwipe", &format!("a{i:03}"), doc)
+                    .expect("seed");
+            }
+            db.create_index("recovwipe", "kind").expect("secondary");
+            assert!(db.await_quiescent(Duration::from_secs(30)), "quiescence");
+        }
+        // Phase 2: reopen with the rescan parked right after the flag
+        // sample.
+        RECOVERY_PARK
+            .lock()
+            .unwrap()
+            .push(("recovwipe".to_string(), false));
+        let db = Hako::open(
+            &d,
+            HakoConfig {
+                durability_mode: DurabilityMode::Manual,
+                ..Default::default()
+            },
+        )
+        .expect("reopen");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !parked("recovwipe") {
+            assert!(
+                Instant::now() < deadline,
+                "the recovery rescan never reached the park"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // The write lands in the window: the flag was sampled (false), the
+        // write marks the collection touched and its posting lands.
+        let mut doc = HakoDoc::default();
+        doc.insert("kind", Value::String("late".into()));
+        db.put_owned("recovwipe", "late", doc).expect("late write");
+        let enc = crate::index::index_key::encode_scalar(&Value::String("late".into()));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let landed = db
+                .indexes
+                .read()
+                .unwrap()
+                .lookup_secondary("recovwipe", "kind", &enc)
+                .unwrap_or_default()
+                .iter()
+                .any(|id| id.as_ref() == "late");
+            if landed {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the write's posting never landed"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Release the rescan: it wipes the collection (the old shape).
+        release_park("recovwipe");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !db.is_indexes_ready() {
+            assert!(Instant::now() < deadline, "the recovery never finished");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // The late document must still be in the index.
+        let hits = db
+            .indexes
+            .read()
+            .unwrap()
+            .lookup_secondary("recovwipe", "kind", &enc)
+            .unwrap_or_default();
+        assert!(
+            hits.iter().any(|id| id.as_ref() == "late"),
+            "the recovery rescan wiped the write that landed during its scan"
         );
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
