@@ -4630,9 +4630,14 @@ impl Hako {
             }
         };
         let mut spec = spec;
-        // scan_limit (limit+offset, planner-set) bounds the BFS fetch;
-        // fall back to the spec default when the planner left it open.
-        if let Some(fetch) = plan.scan_limit {
+        if plan.cursor_window.is_some() {
+            // #486: the window filters the SORTED hit set, so the walk must
+            // produce the whole set - the page-sized cap would drop the rows
+            // the window keeps (the page would come back short).
+            spec.limit = usize::MAX;
+        } else if let Some(fetch) = plan.scan_limit {
+            // scan_limit (limit+offset, planner-set) bounds the BFS fetch;
+            // fall back to the spec default when the planner left it open.
             spec.limit = fetch;
         }
         let mut results: Vec<(String, HakoDoc)> = Vec::new();
@@ -4680,6 +4685,17 @@ impl Hako {
                     }
                 }
                 std::cmp::Ordering::Equal
+            });
+        }
+        if let Some(window) = &plan.cursor_window {
+            // #486: the cursor window over the ORDER BY key space. The
+            // traverse path never walks the index scan the planner baked
+            // the bounds into, so the window is applied here - after the
+            // sort, before the offset/limit.
+            window.apply(&plan.order_by, &mut results, |field, id, doc| match field {
+                "id" => Value::String(id.clone()),
+                "_time" => Value::Int(doc._time),
+                _ => doc.get(field).cloned().unwrap_or(Value::Null),
             });
         }
         let offset = plan.offset.unwrap_or(0);
