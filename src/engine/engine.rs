@@ -4686,6 +4686,16 @@ impl Hako {
             // set). The unordered shape keeps the cap: the BFS order IS
             // the answer.
             spec.limit = usize::MAX;
+        } else if !extra.is_empty() {
+            // #494: the residual filters run AFTER the walk, so a cap
+            // over the walk's CANDIDATES cuts the page short (most of
+            // the candidates are then dropped) - and with an OFFSET the
+            // skip lands in the middle of a truncated set, so rows are
+            // lost between the pages. The scan path's contract: a
+            // residual filter walks the whole set and cuts after the
+            // filter (planner.rs: the limit is pushed into the scan
+            // only when there is nothing to match).
+            spec.limit = usize::MAX;
         } else if let Some(fetch) = plan.scan_limit {
             // scan_limit (limit+offset, planner-set) bounds the BFS fetch;
             // fall back to the spec default when the planner left it open.
