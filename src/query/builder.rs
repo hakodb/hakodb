@@ -142,6 +142,24 @@ impl<'a> QueryBuilder<'a> {
         self.where_filter(field, Operator::Between, Value::Array(vec![lo.into(), hi.into()]))
     }
 
+    /// The field is present and its value is `Null` (issue #502). An absent
+    /// field does not match.
+    pub fn where_is_null(self, field: &str) -> Self {
+        self.where_filter(field, Operator::IsNull, Value::Null)
+    }
+
+    /// The field is present and its value is not `Null` (issue #502). An
+    /// absent field does not match.
+    pub fn where_is_not_null(self, field: &str) -> Self {
+        self.where_filter(field, Operator::IsNotNull, Value::Null)
+    }
+
+    /// The field is present, whatever its value (issue #502). An absent
+    /// field does not match.
+    pub fn where_exists(self, field: &str) -> Self {
+        self.where_filter(field, Operator::Exists, Value::Null)
+    }
+
     /// KNN filter: `query` f32s ride the filter as LE Binary (same carrier
     /// as stored embeddings); k rides `.limit(k)`.
     pub fn where_near(self, field: &str, query: &[f32]) -> Self {
