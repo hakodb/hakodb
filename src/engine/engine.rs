@@ -4711,7 +4711,12 @@ impl Hako {
             }
             let mut pass = true;
             for f in extra.iter() {
-                match hit.doc.get(&f.field) {
+                // #497: a dotted filter names a NESTED value. The flat
+                // lookup found nothing, every hit's field read as
+                // absent and the filter rejected the whole walk. The
+                // decoded path's rule: descend into the Map, and an
+                // absent path fails the predicate closed.
+                match hit.doc.get_path(&f.field) {
                     Some(v) => {
                         if !compare_values(v, &f.op, &f.value) {
                             pass = false;
