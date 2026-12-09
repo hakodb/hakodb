@@ -4679,10 +4679,12 @@ impl Hako {
             }
         };
         let mut spec = spec;
-        if plan.cursor_window.is_some() {
-            // #486: the window filters the SORTED hit set, so the walk must
-            // produce the whole set - the page-sized cap would drop the rows
-            // the window keeps (the page would come back short).
+        if !plan.order_by.is_empty() {
+            // #486/#488: the ORDER BY needs the WHOLE hit set - the sort
+            // ranks the hits, so a walk cut at the page size ranks the
+            // wrong row set (and the cursor window filters the SORTED
+            // set). The unordered shape keeps the cap: the BFS order IS
+            // the answer.
             spec.limit = usize::MAX;
         } else if let Some(fetch) = plan.scan_limit {
             // scan_limit (limit+offset, planner-set) bounds the BFS fetch;
