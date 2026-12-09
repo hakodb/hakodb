@@ -697,7 +697,10 @@ impl QueryPlanner {
     ///
     /// The paths that bake the bounds into their walk clear it again - the
     /// window must not be applied twice.
-    fn cursor_window(query: &Query) -> Option<crate::query::cursor::CursorWindow> {
+    ///
+    /// `pub(crate)`: the grouped aggregation (#487) does not walk the
+    /// planned scan, so it re-derives the window from the query.
+    pub(crate) fn cursor_window(query: &Query) -> Option<crate::query::cursor::CursorWindow> {
         use crate::query::cursor::CursorWindow;
         if query.order_by.is_empty() {
             return None;

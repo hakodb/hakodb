@@ -2779,6 +2779,22 @@ impl ParallelQueryExecutor {
         if !ascending {
             groups.reverse();
         }
+        // #487: the cursor window over the group key space (the groups'
+        // ORDER BY field is the GROUP BY field). The grouped executor
+        // reads the posting lists - the bounds baked into the plan's
+        // index scan never reach it.
+        if let Some(window) = &plan.cursor_window {
+            let group_field = field.as_str();
+            groups.retain(|(value, _)| {
+                window.keeps(&plan.order_by, |f| {
+                    if f == group_field {
+                        value.clone()
+                    } else {
+                        Value::Null
+                    }
+                })
+            });
+        }
 
         // LIMIT/OFFSET apply to the groups.
         let offset = plan.offset.unwrap_or(0);
