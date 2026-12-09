@@ -409,6 +409,9 @@ fn parse_filter_op(name: &str) -> Result<Operator, String> {
         "array_all_eq" => Operator::ArrayAllEq,
         "not_in" => Operator::NotIn,
         "between" => Operator::Between,
+        "is_null" => Operator::IsNull,
+        "is_not_null" => Operator::IsNotNull,
+        "exists" => Operator::Exists,
         other => return Err(format!("unknown filter op `{other}`")),
     })
 }

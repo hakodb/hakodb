@@ -1059,6 +1059,11 @@ pub(crate) fn matches_filters_view(doc_id: &str, bytes: &[u8], plan: &crate::que
 fn compare_raw_bytes(tag: u8, data: &[u8], op: &Operator, b: &Value) -> bool {
     // --- 1. Handle Super Tags (Zero-length headers / Tags with inlined data) ---
     if tag == 0xC0 { return crate::query::filter::compare_values(&Value::Null, op, b); }
+    // Tag 0xC1: the ServerTimestamp placeholder. It carries no payload, so
+    // the generic path below cannot resolve it. Only the null/exists
+    // operators can decide it (#502); every other operator keeps its
+    // legacy "no verdict" answer here.
+    if tag == 0xC1 { return matches!(op, Operator::Exists | Operator::IsNotNull); }
     if tag == 0xC2 { return crate::query::filter::compare_values(&Value::Bool(true), op, b); }
     if tag == 0xC3 { return crate::query::filter::compare_values(&Value::Bool(false), op, b); }
     

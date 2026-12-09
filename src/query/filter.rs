@@ -60,6 +60,19 @@ pub enum Operator {
     /// apart from `In`'s). Appended last: same discriminant rule as
     /// `Near`/`Traverse`.
     Between,
+    /// The field is present and its value is `Null` (issue #502). The
+    /// right-hand side is ignored. An absent field does **not** match: the
+    /// unified-match rule stays ("a missing field rejects"). Appended last:
+    /// same discriminant rule as `Near`/`Traverse`.
+    IsNull,
+    /// The field is present and its value is **not** `Null` (issue #502).
+    /// The right-hand side is ignored; an absent field does not match.
+    /// Appended last: same discriminant rule.
+    IsNotNull,
+    /// The field is present, whatever its value (`Null` included) (issue
+    /// #502). The right-hand side is ignored; an absent field does not
+    /// match. Appended last: same discriminant rule.
+    Exists,
 }
 
 /// How the filters in a group are combined.
@@ -157,6 +170,14 @@ pub fn compare_values(a: &Value, op: &Operator, b: &Value) -> bool {
             let [lo, hi] = bounds.as_slice() else { return false };
             return compare_values(a, &Operator::Gte, lo) && compare_values(a, &Operator::Lte, hi);
         }
+        // #502: the null/exists operators. They decide on the field's own
+        // value, not on the right-hand side (which is ignored). A missing
+        // field never reaches here: the matcher only calls the comparator
+        // for a field the document carries, so "absent" fails closed.
+        // `ServerTimestamp` is its own value (0xC1), not `Null`.
+        Operator::IsNull => return matches!(a, Value::Null),
+        Operator::IsNotNull => return !matches!(a, Value::Null),
+        Operator::Exists => return true,
         _ => {} // Fall through to standard comparisons
     }
 
@@ -343,6 +364,13 @@ fn eval_ordering(ord: Ordering, op: &Operator) -> bool {
         // produce rows for it. Any re-verification path answers false.
         // Traverse identical: only the Traverse scan evaluates it.
         // Between identical: it is answered by the bounds pair above.
-        | Operator::Near | Operator::Traverse | Operator::Between => false,
+        // IsNull / IsNotNull / Exists identical: they are answered by the
+        // field's own value, never by an ordering comparison.
+        | Operator::Near
+        | Operator::Traverse
+        | Operator::Between
+        | Operator::IsNull
+        | Operator::IsNotNull
+        | Operator::Exists => false,
     }
 }
