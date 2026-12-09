@@ -4736,8 +4736,12 @@ impl Hako {
                         "id" => id_a.cmp(id_b),
                         "_time" => doc_a._time.cmp(&doc_b._time),
                         _ => {
-                            let av = doc_a.get(&order.field);
-                            let bv = doc_b.get(&order.field);
+                            // #496: a dotted ORDER BY names a NESTED value.
+                            // The flat lookup found nothing, every row
+                            // compared equal and the page kept the walk
+                            // order - the decoded path reads the path.
+                            let av = doc_a.get_path(&order.field);
+                            let bv = doc_b.get_path(&order.field);
                             av.cmp(&bv)
                         }
                     };
@@ -4756,7 +4760,10 @@ impl Hako {
             window.apply(&plan.order_by, &mut results, |field, id, doc| match field {
                 "id" => Value::String(id.clone()),
                 "_time" => Value::Int(doc._time),
-                _ => doc.get(field).cloned().unwrap_or(Value::Null),
+                // #496: the window lives in the ORDER BY key space, so
+                // it reads the ORDER BY value the same way the sort
+                // does - a dotted path names a nested value.
+                _ => doc.get_path(field).cloned().unwrap_or(Value::Null),
             });
         }
         let offset = plan.offset.unwrap_or(0);
