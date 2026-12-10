@@ -1233,8 +1233,12 @@ impl ParallelQueryExecutor {
         let orders = &plan.order_by;
         // Issue #503: a NOT group is a matcher pass too - the TopN heap may
         // not skip it (the plan is never index-satisfied with a NOT group).
-        let need_match =
-            !plan.filters.is_empty() || !plan.or_groups.is_empty() || !plan.not_groups.is_empty();
+        // Issue #508: an elemMatch clause is a matcher pass for the same
+        // reason - the heap may not keep a row the clause rejects.
+        let need_match = !plan.filters.is_empty()
+            || !plan.or_groups.is_empty()
+            || !plan.not_groups.is_empty()
+            || !plan.elem_match.is_empty();
         // #444: the index is eventually consistent. While an index update is
         // in flight, the tree can still carry a row's PREVIOUS value, so the
         // row must be re-checked: the materializing scan does it per row (the
