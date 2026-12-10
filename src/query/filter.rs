@@ -115,6 +115,17 @@ pub(crate) fn extras_match(
     })
 }
 
+/// True for the **presence predicates** (`Exists`, `IsNull`, `IsNotNull`):
+/// they decide on the field's own presence/value, so an absent field is a
+/// decided FALSE, not an UNKNOWN (issue #503).
+///
+/// Every other operator compares a **value**: on an absent field there is
+/// nothing to compare, and the unified-match rule rejects the row.
+#[inline]
+pub fn is_presence_op(op: &Operator) -> bool {
+    matches!(op, Operator::Exists | Operator::IsNull | Operator::IsNotNull)
+}
+
 /// Evaluate a predicate against one field value. Numeric `Int`/`Float` values
 /// compare together; other types compare within their own kind.
 pub fn compare_values(a: &Value, op: &Operator, b: &Value) -> bool {

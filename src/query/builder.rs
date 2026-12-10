@@ -160,6 +160,24 @@ impl<'a> QueryBuilder<'a> {
         self.where_filter(field, Operator::Exists, Value::Null)
     }
 
+    /// `NOT (a AND b)` - the filters are AND-combined, then negated
+    /// (issue #503).
+    ///
+    /// The negation is three-valued: a value predicate over an absent field
+    /// is UNKNOWN and rejects the row; a presence predicate is decided on an
+    /// absent field, so `NOT EXISTS` matches the rows without the field.
+    pub fn where_not(mut self, filters: Vec<crate::query::filter::Filter>) -> Self {
+        self.query = self.query.where_not(filters);
+        self
+    }
+
+    /// `NOT (a OR b)` - the filters are OR-combined, then negated
+    /// (issue #503). Same three-valued rule as [`QueryBuilder::where_not`].
+    pub fn where_not_any(mut self, filters: Vec<crate::query::filter::Filter>) -> Self {
+        self.query = self.query.where_not_any(filters);
+        self
+    }
+
     /// KNN filter: `query` f32s ride the filter as LE Binary (same carrier
     /// as stored embeddings); k rides `.limit(k)`.
     pub fn where_near(self, field: &str, query: &[f32]) -> Self {

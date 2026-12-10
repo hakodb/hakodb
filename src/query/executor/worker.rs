@@ -151,6 +151,7 @@ pub fn run_task_projected(task: QueryTask) -> Vec<(String, Vec<(String, Value)>)
         if optimized_plan.filters_satisfied_by_index
             && optimized_plan.or_groups.is_empty()
             && optimized_plan.elem_match.is_empty()
+            && optimized_plan.not_groups.is_empty()
         {
             if let Some(cached) = storage_guard.projected_sidecar_get(&id, &optimized_plan.projection) {
                 out.push((id, cached));
@@ -232,12 +233,160 @@ fn finish_match(
     plan: &crate::query::plan::QueryPlan,
     bufs: &mut MatchScratch,
     verified: bool,
+    doc_id: &str,
 ) -> bool {
     let verified = verified || {
         apply_dotted_filters(view, plan, &mut bufs.and_matches, &mut bufs.or_group_results);
         validate_final_match(plan, &bufs.and_matches, &bufs.or_group_results)
     };
-    verified && elem_match_pass(view, plan)
+    verified && elem_match_pass(view, plan) && not_groups_pass(view, plan, doc_id)
+}
+
+/// Issue #503: the **negated** groups - a NOT over a group of predicates.
+///
+/// The negation is three-valued: a value predicate over an absent field is
+/// UNKNOWN (the unified-match rule - a missing field rejects), a presence
+/// predicate is decided on an absent field. The row matches iff EVERY
+/// group's inner evaluation is FALSE: a group that holds rejects the row,
+/// and so does a group that is UNKNOWN.
+///
+/// Fail-closed: an empty group would be vacuously true, and the query API
+/// refuses it loudly (the belt here: an empty AND group is TRUE, so the row
+/// is rejected - never "match everything").
+fn not_groups_pass(
+    view: &HakoDocView<'_>,
+    plan: &crate::query::plan::QueryPlan,
+    doc_id: &str,
+) -> bool {
+    if plan.not_groups.is_empty() {
+        return true;
+    }
+    plan.not_groups
+        .iter()
+        .all(|group| not_group_state(view, doc_id, group) == Tri::False)
+}
+
+/// The three-valued state of a predicate (or a group) inside a NOT.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tri {
+    True,
+    False,
+    Unknown,
+}
+
+/// The group's own logic decides how its members combine:
+/// `And` - every filter must hold, `Or` - at least one must hold.
+fn not_group_state(
+    view: &HakoDocView<'_>,
+    doc_id: &str,
+    group: &crate::query::filter::FilterGroup,
+) -> Tri {
+    use crate::query::filter::FilterLogic;
+    let mut unknown = false;
+    for f in &group.filters {
+        let state = not_filter_state(view, doc_id, f);
+        match group.logic {
+            FilterLogic::And => match state {
+                // One FALSE decides the AND group.
+                Tri::False => return Tri::False,
+                Tri::Unknown => unknown = true,
+                Tri::True => {}
+            },
+            FilterLogic::Or => match state {
+                // One TRUE decides the OR group.
+                Tri::True => return Tri::True,
+                Tri::Unknown => unknown = true,
+                Tri::False => {}
+            },
+        }
+    }
+    if unknown {
+        Tri::Unknown
+    } else {
+        // No member decided the group: an AND held (every member held), an
+        // OR did not (no member held).
+        match group.logic {
+            FilterLogic::And => Tri::True,
+            FilterLogic::Or => Tri::False,
+        }
+    }
+}
+
+/// One predicate inside a NOT group, with the three-valued rule.
+fn not_filter_state(
+    view: &HakoDocView<'_>,
+    doc_id: &str,
+    f: &crate::query::filter::Filter,
+) -> Tri {
+    use crate::query::filter::compare_values;
+    // The metadata fields are always present.
+    if f.field == "id" {
+        return if matches_id_flexible(doc_id, &f.op, &f.value) {
+            Tri::True
+        } else {
+            Tri::False
+        };
+    }
+    if f.field == "_time" {
+        return if compare_values(&Value::Int(view._time), &f.op, &f.value) {
+            Tri::True
+        } else {
+            Tri::False
+        };
+    }
+    // A dotted path: the view resolves it (Map-only descent).
+    if f.field.contains('.') {
+        return match view.get_path(&f.field) {
+            Some(v) => {
+                if compare_values(&v, &f.op, &f.value) {
+                    Tri::True
+                } else {
+                    Tri::False
+                }
+            }
+            None => absent_state(&f.op),
+        };
+    }
+    // A flat field: the raw framing walk finds it without decoding the
+    // whole document. A duplicate field matches if ANY occurrence does.
+    let mut seen = false;
+    for (key, tag, data) in view.iter_raw() {
+        if key != f.field.as_bytes() {
+            continue;
+        }
+        seen = true;
+        // The presence predicates decide on the tag alone - no decode (a
+        // Map field would decode whole).
+        match f.op {
+            Operator::Exists => return Tri::True,
+            Operator::IsNull => {
+                if tag == 0xC0 {
+                    return Tri::True;
+                }
+            }
+            Operator::IsNotNull => {
+                if tag != 0xC0 {
+                    return Tri::True;
+                }
+            }
+            _ => {
+                if compare_raw_bytes(tag, data, &f.op, &f.value) {
+                    return Tri::True;
+                }
+            }
+        }
+    }
+    if seen { Tri::False } else { absent_state(&f.op) }
+}
+
+/// An absent field: a **presence** predicate is decided (false - the field
+/// is not there), a value predicate is UNKNOWN (nothing to compare).
+fn absent_state(op: &Operator) -> Tri {
+    if crate::query::filter::is_presence_op(op) {
+        Tri::False
+    } else {
+        Tri::Unknown
+    }
 }
 
 pub(crate) fn unified_match_decode(doc_id: &str, bytes: &[u8], plan: &crate::query::plan::QueryPlan) -> Option<HakoDoc> {
@@ -337,7 +486,7 @@ fn unified_match_decode_with(
     // Dotted filters decided post-scan when the top-level pass could not;
     // elemMatch clauses are matcher passes too â€” final verdict includes
     // them (any clause without a matching element rejects the row).
-    if finish_match(&view, plan, match_bufs, verified) {
+    if finish_match(&view, plan, match_bufs, verified, doc_id) {
         Some(HakoDoc { fields, _time: view._time })
     } else {
         None
@@ -349,10 +498,14 @@ fn unified_match_decode_with(
 ///
 /// ponytail: `id`/`_time` are allowed — the metadata check already decided
 /// them, so the body walk never has to look at them.
+///
+/// Issue #503: a NOT group leaves the byte lane — a negation cannot be
+/// decided from a byte hit or miss (the same trap as `Ne`).
 fn byte_filter_lane(plan: &crate::query::plan::QueryPlan) -> bool {
     !plan.filters.is_empty()
         && plan.or_groups.is_empty()
         && plan.elem_match.is_empty()
+        && plan.not_groups.is_empty()
         && plan.filters.iter().all(|f| {
             !f.field.contains('.')
                 && f.op == Operator::Eq
@@ -410,6 +563,7 @@ fn row_matches_filters(
     view: &HakoDocView,
     plan: &crate::query::plan::QueryPlan,
     match_bufs: &mut MatchScratch,
+    doc_id: &str,
 ) -> bool {
     if byte_filter_lane(plan) {
         return byte_filter_verdict(view, plan, match_bufs);
@@ -421,7 +575,7 @@ fn row_matches_filters(
         };
         apply_filter_logic(key, &val, plan, &mut match_bufs.and_matches, &mut match_bufs.or_group_results);
     }
-    finish_match(view, plan, match_bufs, false)
+    finish_match(view, plan, match_bufs, false, doc_id)
 }
 
 /// Byte-equal name check with a first-byte shortcut.
@@ -464,7 +618,7 @@ fn unified_match_projected_with<K>(
 
     // PASS 1: the predicates decide the row. A row that misses never
     // decodes the projection (the old path decoded it and threw it away).
-    if !row_matches_filters(&view, plan, match_bufs) {
+    if !row_matches_filters(&view, plan, match_bufs, doc_id) {
         return None;
     }
 
@@ -539,7 +693,11 @@ pub(crate) fn unified_match_projected_doc<'a>(
     plan: &'a crate::query::plan::QueryPlan,
     prefixes: &[&'a str],
 ) -> Option<HakoDoc> {
-    if plan.filters_satisfied_by_index && plan.or_groups.is_empty() && plan.elem_match.is_empty() {
+    if plan.filters_satisfied_by_index
+        && plan.or_groups.is_empty()
+        && plan.elem_match.is_empty()
+        && plan.not_groups.is_empty()
+    {
         return decode_projected_fields(bytes, plan, prefixes);
     }
     let view = HakoDocView::new(bytes)?;
@@ -960,6 +1118,7 @@ fn matches_filters_view_cached_with(
     apply_dotted_filters(&view, plan, &mut match_bufs.and_matches, &mut match_bufs.or_group_results);
     validate_final_match(plan, &match_bufs.and_matches, &match_bufs.or_group_results)
         && elem_match_pass(&view, plan)
+        && not_groups_pass(&view, plan, doc_id)
 }
 
 pub(crate) fn matches_filters_view(doc_id: &str, bytes: &[u8], plan: &crate::query::plan::QueryPlan) -> bool {
@@ -991,6 +1150,7 @@ pub(crate) fn matches_filters_view(doc_id: &str, bytes: &[u8], plan: &crate::que
     apply_dotted_filters(&view, plan, &mut and_matches, &mut or_group_results);
     validate_final_match(plan, &and_matches, &or_group_results)
         && elem_match_pass(&view, plan)
+        && not_groups_pass(&view, plan, doc_id)
 }
 
 // fn compare_raw_bytes(tag: u8, data: &[u8], op: &Operator, b: &Value) -> bool {

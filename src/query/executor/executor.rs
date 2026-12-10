@@ -545,10 +545,12 @@ impl ParallelQueryExecutor {
     #[inline]
     fn check_index_satisfied(plan: &QueryPlan) -> Result<()> {
         use crate::error::HakoError;
-        // hakodb#71 F3: elemMatch clauses are decode-time passes — raw
+        // hakodb#71 F3: elemMatch clauses are decode-time passes - raw
         // bytes carry no element verdict, so refuse loudly instead of
         // silently returning every row.
-        if !plan.elem_match.is_empty() {
+        // Issue #503: the negated groups are decode-time passes too - no
+        // index can answer a NOT.
+        if !plan.elem_match.is_empty() || !plan.not_groups.is_empty() {
             return Err(HakoError::QueryError(
                 "query requires index-satisfied filters (decode to match)".into(),
             ));
@@ -672,6 +674,7 @@ impl ParallelQueryExecutor {
             && plan.filters_satisfied_by_index
             && plan.or_groups.is_empty()
             && plan.elem_match.is_empty()
+            && plan.not_groups.is_empty()
             && !plan.has_cursor_bounds
             && matches!(
                 plan.scan,
@@ -1703,6 +1706,7 @@ impl ParallelQueryExecutor {
             && !plan.filters_satisfied_by_index
             && plan.or_groups.is_empty()
             && plan.elem_match.is_empty()
+            && plan.not_groups.is_empty()
             && !plan.has_cursor_bounds
             && (plan.order_by.is_empty() || plan.order_by_satisfied)
             // SortedKeys applies offset inside the scan (raw rows); the fused
@@ -2212,6 +2216,7 @@ impl ParallelQueryExecutor {
             || plan.has_cursor_bounds
             || !plan.or_groups.is_empty()
             || !plan.elem_match.is_empty()
+            || !plan.not_groups.is_empty()
             || !plan.projection.is_empty()
         {
             return None;
@@ -2739,6 +2744,7 @@ impl ParallelQueryExecutor {
         if !plan.filters.is_empty()
             || !plan.or_groups.is_empty()
             || !plan.elem_match.is_empty()
+            || !plan.not_groups.is_empty()
         {
             return Err(HakoError::QueryError(
                 "grouped aggregation: stage 1 supports no filters".into(),
@@ -2821,6 +2827,7 @@ impl ParallelQueryExecutor {
             && !plan.filters_satisfied_by_index
             && plan.or_groups.is_empty()
             && plan.elem_match.is_empty()
+            && plan.not_groups.is_empty()
             && !plan.has_cursor_bounds
             && (plan.order_by.is_empty() || plan.order_by_satisfied)
             && !(matches!(plan.scan, ScanType::SortedKeys { .. }) && plan.offset.unwrap_or(0) > 0)
@@ -3075,6 +3082,7 @@ impl ParallelQueryExecutor {
             && plan.filters_satisfied_by_index
             && plan.or_groups.is_empty()
             && plan.elem_match.is_empty()
+            && plan.not_groups.is_empty()
             && !plan.has_cursor_bounds
             && matches!(
                 plan.scan,
@@ -3138,6 +3146,7 @@ impl ParallelQueryExecutor {
             && plan.filters_satisfied_by_index
             && plan.or_groups.is_empty()
             && plan.elem_match.is_empty()
+            && plan.not_groups.is_empty()
             && offset_to_apply_later > 0
         {
             let skip = offset_to_apply_later.min(docs_to_process.len());
@@ -3210,6 +3219,7 @@ impl ParallelQueryExecutor {
                 if plan.filters_satisfied_by_index
                     && plan.or_groups.is_empty()
                     && plan.elem_match.is_empty()
+                    && plan.not_groups.is_empty()
                 {
                     if let Some(cached) = storage_guard.projected_sidecar_get(&id, &plan.projection) {
                         results.push((id, cached));
@@ -4033,6 +4043,7 @@ impl ParallelQueryExecutor {
             || !plan.filters_satisfied_by_index
             || !plan.or_groups.is_empty()
             || !plan.elem_match.is_empty()
+            || !plan.not_groups.is_empty()
             || !plan.order_by_satisfied
             // The scan limit is the row budget. Without one the walk would
             // decode every row of the range and throw all but `limit` away —
@@ -4253,6 +4264,7 @@ mod tests {
             },
             filters: q.filters.clone(),
             or_groups: Vec::new(),
+            not_groups: Vec::new(),
             elem_match: Vec::new(),
             order_by: q.order_by.clone(),
             limit: q.limit,

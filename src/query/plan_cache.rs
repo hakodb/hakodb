@@ -253,6 +253,21 @@ fn hash_query(q: &Query, secondary_only: &HashSet<String>) -> u64 {
             hash_filter_value(&f.op, &f.value, &mut h);
         }
     }
+    // The negated groups (issue #503): a query that differs only by its
+    // NOT groups must not share a plan - the groups decide rows, so the
+    // plan's residual flag differs.
+    for g in &q.not_groups {
+        (match g.logic {
+            crate::query::filter::FilterLogic::And => 0u8,
+            crate::query::filter::FilterLogic::Or => 1u8,
+        })
+        .hash(&mut h);
+        for f in &g.filters {
+            f.field.hash(&mut h);
+            (f.op as u8).hash(&mut h);
+            hash_filter_value(&f.op, &f.value, &mut h);
+        }
+    }
     // elemMatch clauses (F3): field + each sub-filter.
     for c in &q.elem_match {
         c.field.hash(&mut h);

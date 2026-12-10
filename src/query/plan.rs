@@ -101,6 +101,10 @@ pub struct QueryPlan {
     pub scan: ScanType,
     pub filters: Vec<Filter>,
     pub or_groups: Vec<Vec<crate::query::filter::Filter>>, // <--- ADD THIS
+    /// The **negated** groups (issue #503): each group is evaluated with
+    /// its own logic and then negated. They are matcher passes - no index
+    /// can answer them, so a plan with not groups is always residual.
+    pub not_groups: Vec<crate::query::filter::FilterGroup>,
     /// hakodb#71 F3 — elemMatch clauses riding the plan. Non-empty
     /// plans always decode (the clauses are matcher passes), so
     /// `make_plan` forces `filters_satisfied_by_index` false and the
@@ -199,6 +203,7 @@ impl QueryPlan {
             || self.raw
             || self.projection.is_empty()
             || !self.elem_match.is_empty()
+            || !self.not_groups.is_empty()
         {
             return None;
         }

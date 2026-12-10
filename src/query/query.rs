@@ -1,6 +1,6 @@
 use crate::document::value::Value; // Fixed typo 'cuse'
 
-use super::filter::{Filter, Operator};
+use super::filter::{Filter, FilterGroup, FilterLogic, Operator};
 use super::order::OrderBy;
 
 /// hakodb#71 F3 — one `elemMatch` clause: the stored field must be an
@@ -37,6 +37,11 @@ pub struct Query {
     pub collection: String,
     pub filters: Vec<Filter>,
     pub or_groups: Vec<Vec<crate::query::filter::Filter>>,
+    /// The **negated** groups (issue #503): each group is evaluated with
+    /// its own logic and then negated - the row matches iff no group holds
+    /// and no group is UNKNOWN (a value predicate over an absent field is
+    /// UNKNOWN; a presence predicate is decided).
+    pub not_groups: Vec<FilterGroup>,
     /// hakodb#71 F3 — elemMatch clauses, always And-combined with the
     /// rest of the filters. Verified at decode time by the matchers
     /// (scan fallback, no index acceleration initially).
@@ -111,6 +116,7 @@ impl Query {
             collection: collection.to_string(),
             filters: Vec::new(),
             or_groups: Vec::new(),
+            not_groups: Vec::new(),
             elem_match: Vec::new(),
             order_by: Vec::new(),
             limit: None,
@@ -171,6 +177,35 @@ impl Query {
     /// (issue #420).
     pub fn where_between(self, field: &str, lo: Value, hi: Value) -> Self {
         self.where_filter(field, Operator::Between, Value::Array(vec![lo, hi]))
+    }
+
+    /// `NOT (filters...)` - the filters are AND-combined, then negated
+    /// (issue #503).
+    ///
+    /// The negation is **three-valued**: a value predicate over an absent
+    /// field is UNKNOWN and rejects the row (the unified-match rule - a
+    /// missing field rejects); a **presence** predicate (`Exists`,
+    /// `IsNull`, `IsNotNull`) is decided on an absent field, so
+    /// `NOT EXISTS` matches the rows without the field.
+    ///
+    /// An **empty** group is refused (the query fails with an error): it
+    /// would be vacuously true and its negation would match every row.
+    pub fn where_not(mut self, filters: Vec<Filter>) -> Self {
+        self.not_groups.push(FilterGroup {
+            logic: FilterLogic::And,
+            filters,
+        });
+        self
+    }
+
+    /// `NOT (a OR b)` - the filters are OR-combined, then negated
+    /// (issue #503). Same three-valued rule as [`Query::where_not`].
+    pub fn where_not_any(mut self, filters: Vec<Filter>) -> Self {
+        self.not_groups.push(FilterGroup {
+            logic: FilterLogic::Or,
+            filters,
+        });
+        self
     }
 
     /// Group the aggregation by `field` (issue #426). Stage 1: one field

@@ -422,6 +422,13 @@ fn parse_filters_json(raw: *const c_char) -> Result<Vec<crate::query::filter::Fi
     let arr = value
         .as_array()
         .ok_or("filters must be a JSON array")?;
+    parse_filter_array(arr)
+}
+
+/// The `{field, op, value}` array grammar, shared by the filter paths.
+fn parse_filter_array(
+    arr: &[serde_json::Value],
+) -> Result<Vec<crate::query::filter::Filter>, String> {
     arr.iter()
         .map(|entry| {
             let obj = entry
@@ -443,6 +450,36 @@ fn parse_filters_json(raw: *const c_char) -> Result<Vec<crate::query::filter::Fi
             })
         })
         .collect()
+}
+
+/// `{"logic":"and"|"or","filters":[{"field":..,"op":..,"value":..}, ...]}`
+/// -> one **negated** group (issue #503).
+///
+/// The group is evaluated with its logic and then negated: the row matches
+/// iff the group is FALSE. An empty group is refused (it would be vacuously
+/// true and its negation would match every row).
+fn parse_not_group_json(
+    raw: *const c_char,
+) -> Result<crate::query::filter::FilterGroup, String> {
+    use crate::query::filter::{FilterGroup, FilterLogic};
+    let value = parse_json_arg(raw, "group_json")?;
+    let obj = value
+        .as_object()
+        .ok_or("group_json must be a JSON object")?;
+    let logic = match obj.get("logic").and_then(|v| v.as_str()) {
+        None | Some("and") => FilterLogic::And,
+        Some("or") => FilterLogic::Or,
+        Some(other) => return Err(format!("unknown group logic `{other}`")),
+    };
+    let arr = obj
+        .get("filters")
+        .and_then(|v| v.as_array())
+        .ok_or("group_json.filters must be a JSON array")?;
+    let filters = parse_filter_array(arr)?;
+    if filters.is_empty() {
+        return Err("a not group must not be empty".into());
+    }
+    Ok(FilterGroup { logic, filters })
 }
 
 /// `{"field": <json>, ...}` -> top-level patch updates.
@@ -2509,6 +2546,36 @@ pub extern "C" fn hk_query_where_elem_match(
         field: f,
         filters,
     });
+    clear_last_error();
+    0
+}
+
+/// Issue #503: a **negated** filter group.
+///
+/// `group_json`: `{"logic":"and"|"or","filters":[{"field":..,"op":..,"value":..}, ...]}`
+/// - the same `{field, op, value}` grammar as the other JSON filter paths.
+///
+/// The group is evaluated with its logic and then negated: the row matches
+/// iff the group is FALSE. A value predicate over an absent field is
+/// UNKNOWN and rejects the row; a presence predicate (`exists`,
+/// `is_null`, `is_not_null`) is decided on an absent field.
+///
+/// An empty group is refused (it would be vacuously true and its negation
+/// would match every row).
+#[no_mangle]
+pub extern "C" fn hk_query_where_not_json(
+    query: *mut HK_Query,
+    group_json: *const c_char,
+) -> i32 {
+    if query.is_null() {
+        return set_last_error_err("null query handle");
+    }
+    let group = match parse_not_group_json(group_json) {
+        Ok(g) => g,
+        Err(e) => return set_last_error_err(e),
+    };
+    let q = unsafe { &mut *query };
+    q.query.not_groups.push(group);
     clear_last_error();
     0
 }
