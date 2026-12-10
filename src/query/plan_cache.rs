@@ -179,8 +179,9 @@ impl PlanCache {
     /// only while the documents it drops are excluded by the query itself:
     /// the tree covers every document, or every composite field has an AND
     /// filter (a document that lacks one fails that filter - the scan is
-    /// fail-closed). The cursor window rides the index (the scan path has
-    /// no cursor of its own).
+    /// fail-closed), or the dropped documents are exactly the ones the
+    /// query rejects (#505). The cursor window rides the index (the scan path
+    /// has no cursor of its own).
     fn composite_serves_row_set(
         plan: &QueryPlan,
         indexes: &IndexManager,
@@ -191,6 +192,18 @@ impl PlanCache {
             return true;
         };
         if plan.has_cursor_bounds || idx.doc_count() == collection_rows {
+            return true;
+        }
+        // #505: the same rule the planner uses - the documents the tree
+        // drops are the ones the query's filter rejects. The counts are
+        // read NOW, so a write that breaks the premise expires the plan.
+        if QueryPlanner::dropped_docs_are_rejected(
+            &plan.collection,
+            &plan.filters,
+            &idx.definition,
+            idx.doc_count(),
+            indexes,
+        ) {
             return true;
         }
         idx.definition
