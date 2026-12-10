@@ -127,6 +127,44 @@ impl QueryPlanner {
         })
     }
 
+    /// The plan for the NOT-READY window (a pending index op, or a
+    /// backfill): index-INDEPENDENT - the planner falls back to a storage
+    /// walk (hakodb#71 BUG-2).
+    ///
+    /// #511: `indexes` is optional on purpose. The not-ready plan reads the
+    /// IndexManager only for the vector lane (the vector definitions); every
+    /// other not-ready plan is a storage walk. A query that does not use the
+    /// vector lane can therefore be planned - and executed - WITHOUT the
+    /// global IndexManager lock, so a pending index op (the worker holds
+    /// that lock while it applies the op) cannot block it.
+    pub fn plan_not_ready(
+        query: &Query,
+        indexes: Option<&IndexManager>,
+        vector_ready: bool,
+    ) -> QueryPlan {
+        // Vector lanes survive pending writer ops: the executor
+        // live-filters handles (delete invisibility), so tree lag
+        // only lowers recall â€” never serves ghost rows. FullCollection
+        // cannot score Near at all and would serve empty results
+        // (vector_hnsw delete_stays_invisible). Still gated on
+        // backfill (partial initial build = genuinely bad ANN).
+        if vector_ready {
+            if let Some(plan) = indexes.and_then(|m| Self::try_plan_vector(query, m)) {
+                return plan;
+            }
+        }
+        // The `id`-order SortedKeys slice is index-INDEPENDENT (natural
+        // storage key order), so keep it alive even in the not-ready
+        // window â€” otherwise cursor pagination falls back to
+        // FullCollection, which ignores cursor bounds (repeated rows,
+        // oplog_fuzz page-walk). Everything index-backed stays behind
+        // the gate (hakodb#71 BUG-2).
+        if let Some(scan) = Self::id_order_sortedkeys(query) {
+            return Self::make_plan(query, scan, query.limit, true, true);
+        }
+        Self::make_plan(query, ScanType::FullCollection, None, false, false)
+    }
+
     pub fn plan(
         query: &Query,        indexes: &IndexManager,
         collection_rows: usize,
@@ -135,27 +173,7 @@ impl QueryPlanner {
         vector_ready: bool,
     ) -> QueryPlan {
         if !index_ready {
-            // Vector lanes survive pending writer ops: the executor
-            // live-filters handles (delete invisibility), so tree lag
-            // only lowers recall â€” never serves ghost rows. FullCollection
-            // cannot score Near at all and would serve empty results
-            // (vector_hnsw delete_stays_invisible). Still gated on
-            // backfill (partial initial build = genuinely bad ANN).
-            if vector_ready {
-                if let Some(plan) = Self::try_plan_vector(query, indexes) {
-                    return plan;
-                }
-            }
-            // The `id`-order SortedKeys slice is index-INDEPENDENT (natural
-            // storage key order), so keep it alive even in the not-ready
-            // window â€” otherwise cursor pagination falls back to
-            // FullCollection, which ignores cursor bounds (repeated rows,
-            // oplog_fuzz page-walk). Everything index-backed stays behind
-            // the gate (hakodb#71 BUG-2).
-            if let Some(scan) = Self::id_order_sortedkeys(query) {
-                return Self::make_plan(query, scan, query.limit, true, true);
-            }
-            return Self::make_plan(query, ScanType::FullCollection, None, false, false);
+            return Self::plan_not_ready(query, Some(indexes), vector_ready);
         }
 
         let work_per_thread = collection_rows / worker_count.max(1);
