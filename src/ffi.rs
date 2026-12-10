@@ -412,6 +412,9 @@ fn parse_filter_op(name: &str) -> Result<Operator, String> {
         "is_null" => Operator::IsNull,
         "is_not_null" => Operator::IsNotNull,
         "exists" => Operator::Exists,
+        // #507: the pattern and the suffix operators.
+        "like" => Operator::Like,
+        "ends_with" => Operator::EndsWith,
         other => return Err(format!("unknown filter op `{other}`")),
     })
 }
@@ -4302,6 +4305,28 @@ pub extern "C" fn hk_query_where_starts_with(
     //     .where_filter(&f, Operator::StartsWith, Value::String(v));
     // 0
     apply_string_filter(query, field, value, Operator::StartsWith)
+}
+
+/// #507: the SQL `LIKE` pattern filter - `%` = any sequence, `_` = one
+/// character, `\` escapes; anchored and case-sensitive.
+#[no_mangle]
+pub extern "C" fn hk_query_where_like_str(
+    query: *mut HK_Query,
+    field: *const c_char,
+    value: *const c_char,
+) -> i32 {
+    apply_string_filter(query, field, value, Operator::Like)
+}
+
+/// #507: the suffix filter - the value ends with the pattern
+/// (case-sensitive).
+#[no_mangle]
+pub extern "C" fn hk_query_where_ends_with_str(
+    query: *mut HK_Query,
+    field: *const c_char,
+    value: *const c_char,
+) -> i32 {
+    apply_string_filter(query, field, value, Operator::EndsWith)
 }
 
 #[no_mangle]
