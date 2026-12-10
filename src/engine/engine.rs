@@ -4497,6 +4497,19 @@ impl Hako {
         }
         Ok(())
     }
+    /// Issue #503: an empty NOT group is refused loudly - it would be
+    /// vacuously true and its negation would match every row. Every query
+    /// entry point checks it (the projected and the aggregation paths are
+    /// separate funnels).
+    fn refuse_empty_not_groups(query: &Query) -> Result<()> {
+        if query.not_groups.iter().any(|g| g.filters.is_empty()) {
+            return Err(HakoError::QueryError(
+                "a not group must not be empty".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn query_rows(
         &self,
         query: Query,
@@ -4507,11 +4520,7 @@ impl Hako {
         }
         // Issue #503: an empty NOT group is refused loudly - it would be
         // vacuously true and its negation would match every row.
-        if query.not_groups.iter().any(|g| g.filters.is_empty()) {
-            return Err(HakoError::QueryError(
-                "a not group must not be empty".into(),
-            ));
-        }
+        Self::refuse_empty_not_groups(&query)?;
         if !self.allowed(&query.collection, AccessOp::Query) {
             return Err(self.deny(AccessOp::Query, &query.collection, None));
         }
@@ -4802,11 +4811,7 @@ impl Hako {
         query.raw = true;
         // Issue #503: an empty NOT group is refused loudly (the decoded
         // funnel refuses it the same way).
-        if query.not_groups.iter().any(|g| g.filters.is_empty()) {
-            return Err(HakoError::QueryError(
-                "a not group must not be empty".into(),
-            ));
-        }
+        Self::refuse_empty_not_groups(&query)?;
         if !self.allowed(&query.collection, AccessOp::Query) {
             return Err(self.deny(AccessOp::Query, &query.collection, None));
         }
@@ -5047,6 +5052,9 @@ impl Hako {
         cancel: Option<&CancelToken>,
     ) -> Result<Vec<(String, Vec<(String, Value)>)>> {
         if let Some(token) = cancel { token.check()?; }
+        // Issue #503: an empty NOT group is refused loudly (the decoded
+        // funnel refuses it the same way).
+        Self::refuse_empty_not_groups(&query)?;
         // 1. Security Check
         if !self.allowed(&query.collection, AccessOp::Query) {
             return Err(self.deny(AccessOp::Query, &query.collection, None));
@@ -6138,6 +6146,9 @@ impl Hako {
     }
 
     pub fn execute_aggregation(&self, query: Query) -> Result<HashMap<String, f64>> {
+        // Issue #503: an empty NOT group is refused loudly (the decoded
+        // funnel refuses it the same way).
+        Self::refuse_empty_not_groups(&query)?;
         if !self.allowed(&query.collection, AccessOp::Query) {
             return Err(self.deny(AccessOp::Query, &query.collection, None));
         }
@@ -6178,6 +6189,9 @@ impl Hako {
         &self,
         query: Query,
     ) -> Result<Vec<crate::query::query::GroupRow>> {
+        // Issue #503: an empty NOT group is refused loudly (the decoded
+        // funnel refuses it the same way).
+        Self::refuse_empty_not_groups(&query)?;
         if !self.allowed(&query.collection, AccessOp::Query) {
             return Err(self.deny(AccessOp::Query, &query.collection, None));
         }

@@ -791,6 +791,10 @@ impl QueryPlanner {
         // reason - no index can answer a NOT, so the plan stays residual.
         let filters_satisfied =
             filters_satisfied && query.elem_match.is_empty() && query.not_groups.is_empty();
+        // Issue #503: a NOT group is a matcher pass - the scan must not
+        // truncate before the matcher runs, or the limit would cut the rows
+        // the NOT would have kept (the scan yields candidates, not matches).
+        let scan_limit = if query.not_groups.is_empty() { scan_limit } else { None };
 
         QueryPlan {
             collection: query.collection.clone(),

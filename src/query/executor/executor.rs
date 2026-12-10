@@ -1231,7 +1231,10 @@ impl ParallelQueryExecutor {
             return Ok(Vec::new());
         }
         let orders = &plan.order_by;
-        let need_match = !plan.filters.is_empty() || !plan.or_groups.is_empty();
+        // Issue #503: a NOT group is a matcher pass too - the TopN heap may
+        // not skip it (the plan is never index-satisfied with a NOT group).
+        let need_match =
+            !plan.filters.is_empty() || !plan.or_groups.is_empty() || !plan.not_groups.is_empty();
         // #444: the index is eventually consistent. While an index update is
         // in flight, the tree can still carry a row's PREVIOUS value, so the
         // row must be re-checked: the materializing scan does it per row (the
@@ -2393,7 +2396,12 @@ impl ParallelQueryExecutor {
         // from the index without reading the rows, so it cannot verify them:
         // while an update is in flight it must not answer (the sweep path
         // below reads the documents).
-        if plan.or_groups.is_empty() && !index_update_in_flight(&plan) {
+        // Issue #503: a NOT group cannot be answered from the index - the
+        // fast path counts the postings, so it must not run with a NOT.
+        if plan.or_groups.is_empty()
+            && plan.not_groups.is_empty()
+            && !index_update_in_flight(&plan)
+        {
             // Determine if the operation is eligible for RAM-only execution
             let mut filter_ids: Option<hashbrown::HashSet<std::sync::Arc<str>>> = None;
             let mut can_use_fast_path = true;

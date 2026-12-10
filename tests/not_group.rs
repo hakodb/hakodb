@@ -221,6 +221,60 @@ fn the_dotted_path_resolves_inside_the_group() {
     check(&db, &q, &["d3"]);
 }
 
+/// The **limit** must not cut the scan before the NOT is evaluated: the
+/// scan yields candidates, not matches. The first candidate (d0) holds the
+/// group, so a scan that truncates at the limit would answer nothing.
+#[test]
+fn the_limit_does_not_cut_the_scan_before_the_not() {
+    let d = dir("limit");
+    let db = open(&d);
+    let q = Query::new("recs")
+        .where_not(vec![filter(
+            "s",
+            Operator::Eq,
+            Value::String("x".into()),
+        )])
+        .limit(1);
+    check(&db, &q, &["d1"]);
+}
+
+/// The **TopN** lane (an unsatisfied ORDER BY + LIMIT) must run the NOT
+/// matcher: the heap may not keep a row the NOT rejects.
+#[test]
+fn the_topn_lane_runs_the_not_matcher() {
+    let d = dir("topn");
+    let db = open(&d);
+    let q = Query::new("recs")
+        .where_not(vec![filter(
+            "s",
+            Operator::Eq,
+            Value::String("x".into()),
+        )])
+        .order_by("a", true)
+        .limit(1);
+    // d1 is the only row whose group is FALSE (d0 holds it, d2/d3 are
+    // UNKNOWN) - the heap must not answer d0.
+    check(&db, &q, &["d1"]);
+}
+
+/// The **aggregation** fast path counts from the index, so it must not run
+/// with a NOT group: the count must be the NOT-filtered row count.
+#[test]
+fn the_aggregation_counts_the_not_filtered_rows() {
+    use hakodb::query::query::AggregateOp;
+    let d = dir("agg");
+    let db = open(&d);
+    let q = Query::new("recs")
+        .where_not(vec![filter(
+            "s",
+            Operator::Eq,
+            Value::String("x".into()),
+        )])
+        .aggregate(AggregateOp::Count);
+    let res = db.execute_aggregation(q).expect("aggregate");
+    assert_eq!(res.get("count"), Some(&1.0), "the count must skip the rejected rows");
+}
+
 /// An empty group is refused **loudly**: it would be vacuously true and
 /// its negation would match every row.
 #[test]
@@ -233,6 +287,16 @@ fn the_empty_group_is_refused() {
     assert!(err.to_string().contains("not group"), "unexpected error: {err}");
     let err = db
         .query(Query::new("recs").where_not_any(vec![]))
+        .expect_err("an empty not group must be refused");
+    assert!(err.to_string().contains("not group"), "unexpected error: {err}");
+    // Every entry point refuses it: the projected and the aggregation paths
+    // are separate funnels.
+    let err = db
+        .query_projected(Query::new("recs").where_not(vec![]), &["a".to_string()])
+        .expect_err("an empty not group must be refused");
+    assert!(err.to_string().contains("not group"), "unexpected error: {err}");
+    let err = db
+        .execute_aggregation(Query::new("recs").where_not(vec![]))
         .expect_err("an empty not group must be refused");
     assert!(err.to_string().contains("not group"), "unexpected error: {err}");
 }
