@@ -26,6 +26,13 @@ use super::worker::{matches_filters_view, run_task, run_task_projected};
 /// increment per TopN query — negligible next to a scan.
 static TOPN_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// The empty manager a plan that cannot touch the index runs against
+/// (#511). It is never mutated and never read: the two storage walks
+/// (`SortedKeys`, `FullCollection`) never touch the index trees, and an
+/// index-backed plan is rewritten into a storage sweep before it gets
+/// here.
+static NO_INDEXES: std::sync::OnceLock<IndexManager> = std::sync::OnceLock::new();
+
 /// Covering-read firings since process start (hakodb#388): one increment per
 /// query answered from a composite index's bytes instead of the documents.
 static COVERING_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -620,7 +627,7 @@ impl ParallelQueryExecutor {
         plan: QueryPlan,
     ) -> Result<Vec<(String, HakoDoc)>> {
         Ok(self
-            .execute_with_cancel(storage_arc, indexes, plan, None, None)?
+            .execute_with_cancel(storage_arc, Some(indexes), plan, None, None)?
             .into_iter()
             .map(|(id, row)| (id, row.into_doc()))
             .collect())
@@ -632,16 +639,38 @@ impl ParallelQueryExecutor {
     /// `row_cache` opts index-satisfied page queries into the engine's
     /// query row cache (`Some(self)` from `Hako::query_with_cancel`); the
     /// probe contract is the point read's — version read, then exact match.
+    ///
+    /// #511: `indexes` is optional. A plan that cannot touch the index (the
+    /// not-ready fallback: a storage walk) runs WITHOUT the global
+    /// IndexManager lock - the index worker holds that lock while it
+    /// applies a pending op, and a query that does not read the index must
+    /// not wait for it.
     pub(crate) fn execute_with_cancel(
         &self,
         storage_arc: Arc<RwLock<StorageEngine>>,
-        indexes: &IndexManager,
+        indexes: Option<&IndexManager>,
         mut plan: QueryPlan,
         cancel: Option<&CancelToken>,
         row_cache: Option<&crate::engine::engine::Hako>,
     ) -> Result<Vec<(String, RowRef)>> {
         let _inflight = InflightGuard::take();
         Self::check_cancel(cancel)?;
+        let indexes = match indexes {
+            Some(m) => m,
+            None => {
+                // Fail closed, LOUDLY: without the manager the plan must not
+                // claim an index-backed scan. A storage sweep would answer a
+                // DIFFERENT query - the index scan carries the cursor bounds
+                // in its range and the vector plan carries the `Near`
+                // predicate - so refusing beats returning the wrong rows.
+                if Self::plan_needs_index(&plan) {
+                    return Err(crate::error::HakoError::QueryError(
+                        "an index-backed plan cannot run without the index manager".into(),
+                    ));
+                }
+                NO_INDEXES.get_or_init(IndexManager::default)
+            }
+        };
         // #482: a plan that applies the cursor window itself cannot
         // truncate the scan early: the window can exclude an arbitrary
         // prefix of the scan's rows (the page would come up short).
@@ -1702,6 +1731,21 @@ impl ParallelQueryExecutor {
         // The raw egress hands out the stored bytes: a projection has no
         // meaning there, so keep the raw contract exactly as it was.
         Self::residual_filter_eligible(plan) && plan.projection.is_empty()
+    }
+
+    /// True when the plan's execution can read the IndexManager (#511).
+    ///
+    /// Only an index-backed scan can: the two storage walks - the
+    /// `SortedKeys` slice and the `FullCollection` sweep - read the
+    /// documents and never touch an index tree (the index arms of
+    /// `visit_scan_rows` are the only readers).
+    ///
+    /// A plan that needs the manager and does not get one is REFUSED
+    /// (the caller cannot answer it without the index) - never rewritten
+    /// into a sweep: the sweep would drop the semantics the index scan
+    /// carries (the cursor bounds, the vector predicate).
+    fn plan_needs_index(plan: &QueryPlan) -> bool {
+        !matches!(plan.scan, ScanType::SortedKeys { .. } | ScanType::FullCollection)
     }
 
     /// The shape gate shared by the decoded fused page and the residual raw

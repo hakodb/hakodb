@@ -4384,6 +4384,28 @@ impl Hako {
         plan
     }
 
+    /// The not-ready plan WITHOUT the IndexManager (#511).
+    ///
+    /// The plan of the not-ready window is a storage walk (the planner's
+    /// fallback), so the query needs neither the manager nor its lock. The
+    /// vector lane is the exception: it reads the vector definitions, so it
+    /// is planned with the manager (and keeps the lock).
+    fn plan_for_index_free(
+        &self,
+        query: &Query,
+        vector_ready: bool,
+    ) -> crate::query::plan::QueryPlan {
+        let mut plan =
+            crate::query::planner::QueryPlanner::plan_not_ready(query, None, vector_ready);
+        // The same rebind the cached path applies (the offset and the range
+        // bounds) - the plan here is fresh, but the two paths must agree.
+        Self::rebind_cached_plan(&mut plan, query);
+        // #444: the pending index-op counter of this collection (the same
+        // handle the locked path attaches).
+        plan.index_pending = self.index_pending_counter(&query.collection);
+        plan
+    }
+
     /// The per-collection counter of index updates still in flight (#444).
     /// `None` when the collection never had an index update queued.
     fn index_pending_counter(
@@ -4526,13 +4548,52 @@ impl Hako {
         }
 
         let Some(shard_arc) = self.try_get_shard_on_disk(&query.collection)? else { return Ok(Vec::new()) };
-        let indexes = self.indexes.read().unwrap();
         let rows = shard_arc.read().unwrap().count_prefix("");
 
         let is_ready = self.index_query_ready(&query.collection);
         let vec_ready = self.vector_query_ready();
 
-        let plan = self.plan_for(&query, &indexes, rows, self.config.query_workers, is_ready, vec_ready);
+        // #511: while an index op is pending, the plan is index-INDEPENDENT
+        // (the planner falls back to a storage walk). Such a query must NOT
+        // wait for the global IndexManager lock: the index worker holds that
+        // lock while it applies the pending op (a bulk update holds it for
+        // over a millisecond), and a query that does not read the index must
+        // not be blocked by it. The vector lane is the one not-ready plan
+        // that reads the manager (the vector definitions), so it keeps the
+        // lock.
+        //
+        // The manager-free preconditions of `try_plan_vector` decide it:
+        // exactly one `Near`, no OR group, a binary vector, and a ready
+        // vector index. A query that fails any of them cannot ride the
+        // vector lane at all - the planner falls back to the same storage
+        // walk in both paths - so it needs no lock. (Whether the vector is
+        // REGISTERED for the field needs the manager, so that stays on the
+        // locked side: the lock is taken when the query MIGHT be a vector
+        // plan.)
+        let near_count = query
+            .filters
+            .iter()
+            .filter(|f| matches!(f.op, crate::query::filter::Operator::Near))
+            .count();
+        let wants_vector = vec_ready
+            && near_count == 1
+            && query.or_groups.is_empty()
+            && query.filters.iter().any(|f| {
+                matches!(f.op, crate::query::filter::Operator::Near)
+                    && matches!(f.value, Value::Binary(_))
+            });
+        let indexes = if is_ready || wants_vector {
+            Some(self.indexes.read().unwrap())
+        } else {
+            None
+        };
+
+        let plan = match &indexes {
+            Some(m) => {
+                self.plan_for(&query, m, rows, self.config.query_workers, is_ready, vec_ready)
+            }
+            None => self.plan_for_index_free(&query, vec_ready),
+        };
         WRITE_STATS.queries.fetch_add(1, Ordering::Relaxed);
         if let Some(label) = plan.scan.index_label() {
             record_index_scan(&label);
@@ -4556,9 +4617,13 @@ impl Hako {
         }
 
         // SIMPLE CALL: No blob_file or encryption passed here!
-        let results = self
-            .executor
-            .execute_with_cancel(shard_arc, &indexes, plan.clone(), cancel, Some(self))?;
+        let results = self.executor.execute_with_cancel(
+            shard_arc,
+            indexes.as_deref(),
+            plan.clone(),
+            cancel,
+            Some(self),
+        )?;
 
         // AUDIT RESULT
         self.record_audit(AuditEntry {
@@ -11559,6 +11624,99 @@ mod grouped_aggregation_tests {
         let total: f64 = rows.iter().map(|r| r.values["count"]).sum();
         assert_eq!(total, 40.0, "every document is in a group");
 
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod index_lock_scope_tests {
+    use super::*;
+    use crate::config::DurabilityMode;
+    use crate::query::query::Query;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn dir() -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!("hako-lock-scope-{nanos}"));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// #511: a query whose plan cannot touch the index (the not-ready
+    /// window: a pending index op) must NOT take the global IndexManager
+    /// lock.
+    ///
+    /// The index worker holds that lock while it applies an op (a bulk
+    /// update holds it for over a millisecond), so a query that waits for
+    /// it pays the worker's whole op - the C++ `Off` lane waited 875 us
+    /// for the read lock and lost 1.5x. The not-ready plan is a storage
+    /// walk: it reads the documents, never an index tree.
+    ///
+    /// The test holds the write lock and raises the collection's pending
+    /// counter by hand (the worker would apply the op too fast to catch),
+    /// so the window is deterministic. A query that took the lock would
+    /// block until the timeout.
+    #[test]
+    fn a_not_ready_query_does_not_take_the_index_lock() {
+        let d = dir();
+        let db = Arc::new(
+            Hako::open(
+                &d,
+                HakoConfig {
+                    durability_mode: DurabilityMode::Manual,
+                    background_maintenance: false,
+                    ..Default::default()
+                },
+            )
+            .expect("open"),
+        );
+        for i in 0..20 {
+            let mut doc = HakoDoc::default();
+            doc.insert("tenant", Value::String(format!("t{:02}", i % 4)));
+            db.put_owned("records", &format!("r{i:02}"), doc).expect("put");
+        }
+        db.create_index("records", "tenant").expect("index");
+        assert!(db.await_quiescent(Duration::from_secs(30)), "quiescence");
+
+        // The gate's input: the collection's pending index ops. While it is
+        // raised the planner falls back to a storage walk.
+        let pending = {
+            let mut map = db.index_inflight_by_collection.write().unwrap();
+            Arc::clone(
+                map.entry("records".to_string())
+                    .or_insert_with(|| Arc::new(std::sync::atomic::AtomicUsize::new(0))),
+            )
+        };
+        pending.store(1, Ordering::Release);
+
+        // The index worker's lock: held for the whole op. A query that
+        // reads the index needs it; a storage walk does not.
+        let guard = db.indexes.write().unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let db2 = Arc::clone(&db);
+        std::thread::spawn(move || {
+            let rows = db2
+                .query(
+                    Query::new("records")
+                        .where_eq("tenant", Value::String("t01".into()))
+                        .limit(10),
+                )
+                .expect("query");
+            tx.send(rows.len()).ok();
+        });
+        let found = rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| {
+            panic!("the not-ready query must not wait for the index lock")
+        });
+        assert_eq!(found, 5, "the storage walk answers the same rows");
+
+        drop(guard);
+        pending.store(0, Ordering::Release);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
