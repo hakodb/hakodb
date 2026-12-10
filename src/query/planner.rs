@@ -53,6 +53,8 @@ impl QueryPlanner {
     ///   - every composite field has an AND filter - a document that lacks
     ///     one fails that filter (the scan is fail-closed for every
     ///     operator), or
+    ///   - the dropped documents are exactly the documents the query
+    ///     rejects (#505), or
     ///   - the cursor window rides the index (the scan path has no cursor
     ///     of its own).
     ///
@@ -63,6 +65,7 @@ impl QueryPlanner {
         doc_count: usize,
         collection_rows: usize,
         query: &Query,
+        indexes: &IndexManager,
     ) -> bool {
         // shortcut: the cursor window rides the index even when the tree does
         // not cover the collection - the scan path has no cursor of its own,
@@ -72,9 +75,56 @@ impl QueryPlanner {
         if doc_count == collection_rows || Self::has_cursor_bounds(query) {
             return true;
         }
+        // #505: the documents the tree drops are the ones that lack one of
+        // its fields. When the query filters such a field, they are the
+        // documents the query rejects - the tree may serve the row set.
+        if Self::dropped_docs_are_rejected(
+            &query.collection,
+            &query.filters,
+            def,
+            doc_count,
+            indexes,
+        ) {
+            return true;
+        }
         def.fields
             .iter()
             .all(|f| query.filters.iter().any(|qf| qf.field == f.field))
+    }
+
+    /// #505: the composite tree holds only the documents that carry EVERY
+    /// indexed field, so it drops the documents that lack one. A query that
+    /// filters such a field F rejects every document that lacks F (the scan
+    /// is fail-closed for every operator), so the walk is exact when the
+    /// documents the tree drops are exactly the documents that lack F.
+    ///
+    /// The tree is a SUBSET of the secondary index on F: the tree holds the
+    /// documents that carry F AND every other indexed field, the secondary
+    /// holds the documents that carry F. Equal counts therefore mean equal
+    /// sets - every document that carries F carries every indexed field too
+    /// - so the tree drops only the documents the query rejects.
+    ///
+    /// A unique composite is excluded: it also drops a document whose tuple
+    /// duplicates another one's, and that document may carry F.
+    pub(crate) fn dropped_docs_are_rejected(
+        collection: &str,
+        filters: &[Filter],
+        def: &CompositeIndexDefinition,
+        doc_count: usize,
+        indexes: &IndexManager,
+    ) -> bool {
+        if def.unique {
+            return false;
+        }
+        let Some(sec_map) = indexes.secondary.get(collection) else {
+            return false;
+        };
+        def.fields.iter().any(|f| {
+            filters.iter().any(|qf| qf.field == f.field)
+                && sec_map
+                    .get(&f.field)
+                    .is_some_and(|sec| sec.doc_count() == doc_count)
+        })
     }
 
     pub fn plan(
@@ -418,6 +468,7 @@ impl QueryPlanner {
                             idx.doc_count(),
                             collection_rows,
                             query,
+                            indexes,
                         )
                     {
                         let (ranges, filters_empty) = match leading_range {
@@ -958,6 +1009,7 @@ impl QueryPlanner {
                     idx.doc_count(),
                     collection_rows,
                     _query,
+                    indexes,
                 ) {
                     continue;
                 }
@@ -1224,6 +1276,7 @@ impl QueryPlanner {
                 idx.doc_count(),
                 collection_rows,
                 query,
+                indexes,
             ) {
                 continue;
             }
@@ -1380,6 +1433,7 @@ impl QueryPlanner {
                     idx.doc_count(),
                     collection_rows,
                     query,
+                    indexes,
                 ) {
                     continue;
                 }
