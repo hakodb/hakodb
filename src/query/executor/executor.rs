@@ -548,7 +548,9 @@ impl ParallelQueryExecutor {
         // hakodb#71 F3: elemMatch clauses are decode-time passes — raw
         // bytes carry no element verdict, so refuse loudly instead of
         // silently returning every row.
-        if !plan.elem_match.is_empty() {
+        // Issue #503: the negated groups are decode-time passes too — no
+        // index can answer a NOT.
+        if !plan.elem_match.is_empty() || !plan.not_groups.is_empty() {
             return Err(HakoError::QueryError(
                 "query requires index-satisfied filters (decode to match)".into(),
             ));
@@ -672,6 +674,7 @@ impl ParallelQueryExecutor {
             && plan.filters_satisfied_by_index
             && plan.or_groups.is_empty()
             && plan.elem_match.is_empty()
+            && plan.not_groups.is_empty()
             && !plan.has_cursor_bounds
             && matches!(
                 plan.scan,
@@ -1228,7 +1231,10 @@ impl ParallelQueryExecutor {
             return Ok(Vec::new());
         }
         let orders = &plan.order_by;
-        let need_match = !plan.filters.is_empty() || !plan.or_groups.is_empty();
+        // Issue #503: a NOT group is a matcher pass too - the TopN heap may
+        // not skip it (the plan is never index-satisfied with a NOT group).
+        let need_match =
+            !plan.filters.is_empty() || !plan.or_groups.is_empty() || !plan.not_groups.is_empty();
         // #444: the index is eventually consistent. While an index update is
         // in flight, the tree can still carry a row's PREVIOUS value, so the
         // row must be re-checked: the materializing scan does it per row (the
@@ -1703,6 +1709,7 @@ impl ParallelQueryExecutor {
             && !plan.filters_satisfied_by_index
             && plan.or_groups.is_empty()
             && plan.elem_match.is_empty()
+            && plan.not_groups.is_empty()
             && !plan.has_cursor_bounds
             && (plan.order_by.is_empty() || plan.order_by_satisfied)
             // SortedKeys applies offset inside the scan (raw rows); the fused
@@ -2212,6 +2219,7 @@ impl ParallelQueryExecutor {
             || plan.has_cursor_bounds
             || !plan.or_groups.is_empty()
             || !plan.elem_match.is_empty()
+            || !plan.not_groups.is_empty()
             || !plan.projection.is_empty()
         {
             return None;
@@ -2388,7 +2396,12 @@ impl ParallelQueryExecutor {
         // from the index without reading the rows, so it cannot verify them:
         // while an update is in flight it must not answer (the sweep path
         // below reads the documents).
-        if plan.or_groups.is_empty() && !index_update_in_flight(&plan) {
+        // Issue #503: a NOT group cannot be answered from the index - the
+        // fast path counts the postings, so it must not run with a NOT.
+        if plan.or_groups.is_empty()
+            && plan.not_groups.is_empty()
+            && !index_update_in_flight(&plan)
+        {
             // Determine if the operation is eligible for RAM-only execution
             let mut filter_ids: Option<hashbrown::HashSet<std::sync::Arc<str>>> = None;
             let mut can_use_fast_path = true;
@@ -2739,6 +2752,7 @@ impl ParallelQueryExecutor {
         if !plan.filters.is_empty()
             || !plan.or_groups.is_empty()
             || !plan.elem_match.is_empty()
+            || !plan.not_groups.is_empty()
         {
             return Err(HakoError::QueryError(
                 "grouped aggregation: stage 1 supports no filters".into(),
@@ -2821,6 +2835,7 @@ impl ParallelQueryExecutor {
             && !plan.filters_satisfied_by_index
             && plan.or_groups.is_empty()
             && plan.elem_match.is_empty()
+            && plan.not_groups.is_empty()
             && !plan.has_cursor_bounds
             && (plan.order_by.is_empty() || plan.order_by_satisfied)
             && !(matches!(plan.scan, ScanType::SortedKeys { .. }) && plan.offset.unwrap_or(0) > 0)
@@ -3075,6 +3090,7 @@ impl ParallelQueryExecutor {
             && plan.filters_satisfied_by_index
             && plan.or_groups.is_empty()
             && plan.elem_match.is_empty()
+            && plan.not_groups.is_empty()
             && !plan.has_cursor_bounds
             && matches!(
                 plan.scan,
@@ -3138,6 +3154,7 @@ impl ParallelQueryExecutor {
             && plan.filters_satisfied_by_index
             && plan.or_groups.is_empty()
             && plan.elem_match.is_empty()
+            && plan.not_groups.is_empty()
             && offset_to_apply_later > 0
         {
             let skip = offset_to_apply_later.min(docs_to_process.len());
@@ -3210,6 +3227,7 @@ impl ParallelQueryExecutor {
                 if plan.filters_satisfied_by_index
                     && plan.or_groups.is_empty()
                     && plan.elem_match.is_empty()
+                    && plan.not_groups.is_empty()
                 {
                     if let Some(cached) = storage_guard.projected_sidecar_get(&id, &plan.projection) {
                         results.push((id, cached));
@@ -4033,6 +4051,7 @@ impl ParallelQueryExecutor {
             || !plan.filters_satisfied_by_index
             || !plan.or_groups.is_empty()
             || !plan.elem_match.is_empty()
+            || !plan.not_groups.is_empty()
             || !plan.order_by_satisfied
             // The scan limit is the row budget. Without one the walk would
             // decode every row of the range and throw all but `limit` away —
@@ -4253,6 +4272,7 @@ mod tests {
             },
             filters: q.filters.clone(),
             or_groups: Vec::new(),
+            not_groups: Vec::new(),
             elem_match: Vec::new(),
             order_by: q.order_by.clone(),
             limit: q.limit,

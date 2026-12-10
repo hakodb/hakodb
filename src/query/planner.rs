@@ -371,6 +371,7 @@ impl QueryPlanner {
             // and verifying the filter afterwards.
             if query.limit.is_some()
                 && query.or_groups.is_empty() && query.elem_match.is_empty()
+                && query.not_groups.is_empty()
                 && query.filters.len() == 1
                 && query.start_at.is_none() && query.start_after.is_none()
                 && query.end_at.is_none() && query.end_before.is_none()
@@ -442,6 +443,7 @@ impl QueryPlanner {
                         && !query.filters.is_empty()
                         && query.or_groups.is_empty()
                         && query.elem_match.is_empty()
+                        && query.not_groups.is_empty()
                         && query.start_at.is_none()
                         && query.start_after.is_none()
                         && query.end_at.is_none()
@@ -573,6 +575,7 @@ impl QueryPlanner {
                     // is satisfied by the scan (same encoded-key domain).
                     if !filters_empty && order_satisfied && query.or_groups.is_empty()
                         && query.elem_match.is_empty()
+                        && query.not_groups.is_empty()
                         && query.filters.iter().all(|f| f.field == first_order.field
                             && matches!(f.op, Operator::Gt | Operator::Gte | Operator::Lt | Operator::Lte))
                     {
@@ -784,13 +787,21 @@ impl QueryPlanner {
         // hakodb#71 F3: elemMatch clauses are matcher passes — every
         // candidate row must be decoded and element-checked, so no scan
         // lane may claim it covered the filters when clauses exist.
-        let filters_satisfied = filters_satisfied && query.elem_match.is_empty();
+        // Issue #503: the negated groups are matcher passes for the same
+        // reason - no index can answer a NOT, so the plan stays residual.
+        let filters_satisfied =
+            filters_satisfied && query.elem_match.is_empty() && query.not_groups.is_empty();
+        // Issue #503: a NOT group is a matcher pass - the scan must not
+        // truncate before the matcher runs, or the limit would cut the rows
+        // the NOT would have kept (the scan yields candidates, not matches).
+        let scan_limit = if query.not_groups.is_empty() { scan_limit } else { None };
 
         QueryPlan {
             collection: query.collection.clone(),
             scan,
             filters: query.filters.clone(),
             or_groups: query.or_groups.clone(),
+            not_groups: query.not_groups.clone(),
             elem_match: query.elem_match.clone(),
             order_by: query.order_by.clone(),
             limit: query.limit,
@@ -1195,7 +1206,8 @@ impl QueryPlanner {
 
     /// True when a composite range scan pins every predicate of the original
     /// query: all filters are point/range ops on index fields, no OR,
-    /// elemMatch, or cursor bounds are left for the executor to verify.
+    /// elemMatch, NOT group, or cursor bounds are left for the executor to
+    /// verify.
     fn composite_scan_filters_satisfied(
         query: &Query,
         scan: &ScanType,
@@ -1203,6 +1215,7 @@ impl QueryPlanner {
     ) -> bool {
         if !query.or_groups.is_empty()
             || !query.elem_match.is_empty()
+            || !query.not_groups.is_empty()
             || query.start_at.is_some()
             || query.start_after.is_some()
             || query.end_at.is_some()
