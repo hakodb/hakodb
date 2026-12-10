@@ -545,10 +545,10 @@ impl ParallelQueryExecutor {
     #[inline]
     fn check_index_satisfied(plan: &QueryPlan) -> Result<()> {
         use crate::error::HakoError;
-        // hakodb#71 F3: elemMatch clauses are decode-time passes - raw
+        // hakodb#71 F3: elemMatch clauses are decode-time passes — raw
         // bytes carry no element verdict, so refuse loudly instead of
         // silently returning every row.
-        // Issue #503: the negated groups are decode-time passes too - no
+        // Issue #503: the negated groups are decode-time passes too — no
         // index can answer a NOT.
         if !plan.elem_match.is_empty() || !plan.not_groups.is_empty() {
             return Err(HakoError::QueryError(
