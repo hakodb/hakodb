@@ -161,3 +161,48 @@ fn raw_and_walk_refuse_elem_match() {
     let raw_err = db.query_raw(rawq).is_err();
     assert!(raw_err, "raw bytes cannot evaluate elemMatch â€” must error");
 }
+
+/// #508: the LIMIT must not cut the **candidates** before the element
+/// check. The scan yields candidates, not matches - a plan that pushes the
+/// limit into the scan only ever checks the first `limit` documents.
+#[test]
+fn the_limit_does_not_cut_the_scan_before_the_elem_match() {
+    let db = Hako::open(tmp_dir("limit"), HakoConfig::default()).unwrap();
+    // 64 documents, exactly one of which satisfies the clause.
+    for i in 0..64 {
+        let qty = if i == 7 { 9 } else { 1 };
+        db.put("o", &format!("o{i:03}"), &order(vec![("A1", qty)], None)).unwrap();
+    }
+
+    let q = Query::new("o")
+        .elem_match("items", vec![
+            f("sku", Operator::Eq, Value::String("A1".into())),
+            f("qty", Operator::Gt, Value::Int(2)),
+        ])
+        .limit(1);
+    let hits: Vec<String> = db.query(q).unwrap().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(hits, ["o007"], "the limit must not cut the candidates before the elemMatch");
+}
+
+/// #508: the TopN lane (an unsatisfied ORDER BY + LIMIT) must run the
+/// element check - the heap may not keep a row the clause rejects.
+#[test]
+fn the_topn_lane_runs_the_elem_match() {
+    let db = Hako::open(tmp_dir("topn"), HakoConfig::default()).unwrap();
+    for i in 0..8 {
+        let qty = if i == 7 { 9 } else { 1 };
+        let mut d = order(vec![("A1", qty)], None);
+        d.insert("n", Value::Int(i));
+        db.put("o", &format!("o{i:03}"), &d).unwrap();
+    }
+
+    let q = Query::new("o")
+        .elem_match("items", vec![
+            f("sku", Operator::Eq, Value::String("A1".into())),
+            f("qty", Operator::Gt, Value::Int(2)),
+        ])
+        .order_by("n", true)
+        .limit(1);
+    let hits: Vec<String> = db.query(q).unwrap().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(hits, ["o007"], "the TopN lane must run the elemMatch");
+}
