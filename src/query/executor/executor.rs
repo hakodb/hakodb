@@ -658,14 +658,15 @@ impl ParallelQueryExecutor {
         let indexes = match indexes {
             Some(m) => m,
             None => {
-                // Fail closed: without the manager the plan must not claim
-                // an index-backed scan. A storage sweep answers the same
-                // query - slower, never wrong.
+                // Fail closed, LOUDLY: without the manager the plan must not
+                // claim an index-backed scan. A storage sweep would answer a
+                // DIFFERENT query - the index scan carries the cursor bounds
+                // in its range and the vector plan carries the `Near`
+                // predicate - so refusing beats returning the wrong rows.
                 if Self::plan_needs_index(&plan) {
-                    plan.scan = ScanType::FullCollection;
-                    plan.filters_satisfied_by_index = false;
-                    plan.order_by_satisfied = false;
-                    plan.scan_limit = None;
+                    return Err(crate::error::HakoError::QueryError(
+                        "an index-backed plan cannot run without the index manager".into(),
+                    ));
                 }
                 NO_INDEXES.get_or_init(IndexManager::default)
             }
@@ -1738,6 +1739,11 @@ impl ParallelQueryExecutor {
     /// `SortedKeys` slice and the `FullCollection` sweep - read the
     /// documents and never touch an index tree (the index arms of
     /// `visit_scan_rows` are the only readers).
+    ///
+    /// A plan that needs the manager and does not get one is REFUSED
+    /// (the caller cannot answer it without the index) - never rewritten
+    /// into a sweep: the sweep would drop the semantics the index scan
+    /// carries (the cursor bounds, the vector predicate).
     fn plan_needs_index(plan: &QueryPlan) -> bool {
         !matches!(plan.scan, ScanType::SortedKeys { .. } | ScanType::FullCollection)
     }

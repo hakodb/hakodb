@@ -4561,10 +4561,27 @@ impl Hako {
         // not be blocked by it. The vector lane is the one not-ready plan
         // that reads the manager (the vector definitions), so it keeps the
         // lock.
-        let wants_vector = query
+        //
+        // The manager-free preconditions of `try_plan_vector` decide it:
+        // exactly one `Near`, no OR group, a binary vector, and a ready
+        // vector index. A query that fails any of them cannot ride the
+        // vector lane at all - the planner falls back to the same storage
+        // walk in both paths - so it needs no lock. (Whether the vector is
+        // REGISTERED for the field needs the manager, so that stays on the
+        // locked side: the lock is taken when the query MIGHT be a vector
+        // plan.)
+        let near_count = query
             .filters
             .iter()
-            .any(|f| matches!(f.op, crate::query::filter::Operator::Near));
+            .filter(|f| matches!(f.op, crate::query::filter::Operator::Near))
+            .count();
+        let wants_vector = vec_ready
+            && near_count == 1
+            && query.or_groups.is_empty()
+            && query.filters.iter().any(|f| {
+                matches!(f.op, crate::query::filter::Operator::Near)
+                    && matches!(f.value, Value::Binary(_))
+            });
         let indexes = if is_ready || wants_vector {
             Some(self.indexes.read().unwrap())
         } else {
