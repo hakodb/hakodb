@@ -44,6 +44,14 @@ fn open(tag: &str) -> Hako {
     d2.insert("meta", Value::Map(vec![(Arc::from("b"), Value::Int(2))]));
     db.put("recs", "d2", &d2).expect("put d2");
 
+    // A Map with TWO entries - the order-sensitive case.
+    let mut d3 = HakoDoc::default();
+    d3.insert("meta", Value::Map(vec![
+        (Arc::from("a"), Value::Int(1)),
+        (Arc::from("b"), Value::Int(2)),
+    ]));
+    db.put("recs", "d3", &d3).expect("put d3");
+
     assert!(db.await_quiescent(std::time::Duration::from_secs(30)));
     db
 }
@@ -98,4 +106,33 @@ fn the_same_binary_value_still_hits_the_cached_plan() {
     let q = Query::new("recs").where_filter("token", Operator::Eq, Value::Binary(b"abc".to_vec()));
     assert_eq!(ids(&db, &q), vec!["d1".to_string()]);
     assert_eq!(ids(&db, &q), vec!["d1".to_string()]);
+}
+
+/// Two Maps with the same entries in a **different order** are different
+/// values: the engine's Map equality is order-sensitive (`Value`'s `eq`,
+/// its ordering and the codec all walk the entries in order), so they must
+/// not share a plan - the second query must not be answered with the first
+/// query's filter.
+#[test]
+fn two_map_values_with_the_same_entries_in_a_different_order_do_not_share_a_plan() {
+    let db = open("map-order");
+    let q1 = Query::new("recs").where_filter(
+        "meta",
+        Operator::Eq,
+        Value::Map(vec![
+            (Arc::from("a"), Value::Int(1)),
+            (Arc::from("b"), Value::Int(2)),
+        ]),
+    );
+    let q2 = Query::new("recs").where_filter(
+        "meta",
+        Operator::Eq,
+        Value::Map(vec![
+            (Arc::from("b"), Value::Int(2)),
+            (Arc::from("a"), Value::Int(1)),
+        ]),
+    );
+
+    assert_eq!(ids(&db, &q1), vec!["d3".to_string()]);
+    assert_eq!(ids(&db, &q2), Vec::<String>::new());
 }

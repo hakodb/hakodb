@@ -416,21 +416,25 @@ fn hash_filter_value(
     hash_value(v, h);
 }
 
-/// A Map's entries: the keys sorted (so the hash does not depend on the
-/// insertion order) and the values hashed deeply.
+/// A Map's entries, in **insertion order**, with the values hashed deeply.
 ///
 /// #523: the Map used to hash by its discriminant only, so two different
 /// Maps shared one plan and the second query answered the first query's
 /// rows.
+///
+/// The order is the Map's own: `Value`'s equality, its ordering and the
+/// storage codec all treat a Map as an ordered list of entries
+/// (`value.rs:189`, `value.rs:248`, `hako_doc.rs:754`), so two Maps with
+/// the same entries in a different order are different values - and they
+/// must get different keys. Sorting the entries here would merge them
+/// into one plan and the second query would be answered with the first
+/// query's filter.
 fn hash_map(
     pairs: &[(Arc<str>, crate::document::value::Value)],
     h: &mut DefaultHasher,
 ) {
     pairs.len().hash(h);
-    let mut entries: Vec<(&str, &crate::document::value::Value)> =
-        pairs.iter().map(|(k, v)| (k.as_ref(), v)).collect();
-    entries.sort_by(|a, b| a.0.cmp(b.0));
-    for (k, v) in entries {
+    for (k, v) in pairs {
         k.hash(h);
         hash_value_deep(v, h);
     }
