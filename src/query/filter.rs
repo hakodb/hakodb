@@ -73,6 +73,18 @@ pub enum Operator {
     /// #502). The right-hand side is ignored; an absent field does not
     /// match. Appended last: same discriminant rule.
     Exists,
+    /// SQL `LIKE` pattern match (issue #507): the **whole** value must match
+    /// the pattern. `%` matches any sequence of characters (including none),
+    /// `_` matches exactly one character, `\` escapes the next character
+    /// (`\%` is a literal `%`; a trailing `\` is a literal `\`). The match is
+    /// case-sensitive (like `Contains` / `StartsWith`), and a non-string
+    /// value or pattern never matches. Appended last: same discriminant
+    /// rule as `Near`/`Traverse`.
+    Like,
+    /// The string value **ends with** the pattern (issue #507) - the mirror
+    /// of `StartsWith`. Case-sensitive; a non-string value or pattern never
+    /// matches. Appended last: same discriminant rule.
+    EndsWith,
 }
 
 /// How the filters in a group are combined.
@@ -256,7 +268,11 @@ pub fn compare_values(a: &Value, op: &Operator, b: &Value) -> bool {
         },
         (Value::String(d), Value::String(f)) => match op {
             Operator::StartsWith => d.starts_with(f),
+            Operator::EndsWith => d.ends_with(f),
             Operator::Contains => d.contains(f),
+            // #507: the SQL `LIKE` dialect - anchored, case-sensitive,
+            // `%` = any sequence, `_` = one character, `\` escapes.
+            Operator::Like => like_match(d, f),
             Operator::Match => {
                 // We create owned lowercase strings to ensure references created
                 // by split_whitespace() remain valid while checking the HashSet.
@@ -351,6 +367,88 @@ fn parse_bool_like(input: &str) -> Option<bool> {
     }
 }
 
+/// SQL `LIKE` match (issue #507).
+///
+/// The dialect:
+/// * the pattern is **anchored** - the whole value must match;
+/// * `%` matches any sequence of characters, including the empty one;
+/// * `_` matches exactly one **character** (a multi-byte UTF-8 character is
+///   one `_`, never one byte);
+/// * `\` escapes the next character, so `\%` is a literal `%`, `\_` a
+///   literal `_` and `\\` a literal `\`; a trailing `\` (nothing to escape)
+///   is a literal `\`;
+/// * the match is case-sensitive.
+///
+/// Char-safe and allocation-free: the walk keeps byte positions, but every
+/// step that the dialect counts as "one character" advances by one `char`,
+/// so a multi-byte character is never split. No `to_lowercase` copy either
+/// (the `Match` operator's two copies per row are deliberately not copied
+/// here).
+fn like_match(value: &str, pattern: &str) -> bool {
+    let mut vi = 0usize; // the value's byte position
+    let mut pi = 0usize; // the pattern's byte position
+    let mut star: Option<usize> = None; // the byte position of the last `%`
+    let mut mark = 0usize; // the value's byte position where the `%` began
+    loop {
+        let pc = pattern[pi..].chars().next();
+        let vc = value[vi..].chars().next();
+        let matched = match pc {
+            Some('%') => {
+                // the wildcard: remember it and let it swallow the value
+                star = Some(pi);
+                mark = vi;
+                pi += 1;
+                true
+            }
+            Some('_') => match vc {
+                Some(c) => {
+                    pi += 1;
+                    vi += c.len_utf8();
+                    true
+                }
+                None => false,
+            },
+            Some('\\') => {
+                // the escaped character (a trailing `\` is a literal `\`)
+                let escaped = pattern[pi + 1..].chars().next();
+                let literal = escaped.unwrap_or('\\');
+                match vc {
+                    Some(c) if c == literal => {
+                        pi += 1 + escaped.map(|c| c.len_utf8()).unwrap_or(0);
+                        vi += c.len_utf8();
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            Some(c) => match vc {
+                Some(v) if v == c => {
+                    pi += c.len_utf8();
+                    vi += v.len_utf8();
+                    true
+                }
+                _ => false,
+            },
+            None => {
+                // the pattern is exhausted: the value must be exhausted too
+                vi >= value.len()
+            }
+        };
+        if matched {
+            if pi >= pattern.len() && vi >= value.len() {
+                return true;
+            }
+            continue;
+        }
+        // No match here: grow the last `%` by one character and retry.
+        let Some(s) = star else { return false };
+        let Some(c) = value[mark..].chars().next() else { return false };
+        mark += c.len_utf8();
+        pi = s + 1;
+        vi = mark;
+    }
+}
+
 /// Internal helper to map a Sort Ordering to an Operator boolean
 fn eval_ordering(ord: Ordering, op: &Operator) -> bool {
     match op {
@@ -365,6 +463,9 @@ fn eval_ordering(ord: Ordering, op: &Operator) -> bool {
         | Operator::MatchPrefix
         | Operator::Contains
         | Operator::StartsWith
+        // #507: the pattern and the suffix are string-only too.
+        | Operator::Like
+        | Operator::EndsWith
         | Operator::In
         | Operator::NotIn
         | Operator::ArrayContains
