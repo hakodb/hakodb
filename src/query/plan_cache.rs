@@ -232,6 +232,14 @@ fn hash_query(q: &Query, secondary_only: &HashSet<String>) -> u64 {
         .map(|field| secondary_only.contains(field))
         .unwrap_or(false);
 
+    // #517: every section gets its own marker. The sections used to
+    // hash as one flat sequence, so `filters = [f1, f2]` and
+    // `or_groups = [[f1], [f2]]` produced the SAME key: the second
+    // query reused the first query's plan and answered the first
+    // query's rows. The markers are distinct from the cursor-bound
+    // tags (0..3) below, and every section is written in order, so the
+    // byte streams of two different shapes differ.
+    4u8.hash(&mut h); // the AND filters
     for f in &q.filters {
         f.field.hash(&mut h);
         (f.op as u8).hash(&mut h);
@@ -246,7 +254,12 @@ fn hash_query(q: &Query, secondary_only: &HashSet<String>) -> u64 {
             hash_filter_value(&f.op, &f.value, &mut h);
         }
     }
+    5u8.hash(&mut h); // the OR groups
     for g in &q.or_groups {
+        // The group's own length: `[[f1, f2]]` and `[[f1], [f2]]` are
+        // different plans (a multi-filter group falls back to the full
+        // scan, single-filter groups ride the index union).
+        g.len().hash(&mut h);
         for f in g {
             f.field.hash(&mut h);
             (f.op as u8).hash(&mut h);
@@ -256,12 +269,14 @@ fn hash_query(q: &Query, secondary_only: &HashSet<String>) -> u64 {
     // The negated groups (issue #503): a query that differs only by its
     // NOT groups must not share a plan - the groups decide rows, so the
     // plan's residual flag differs.
+    6u8.hash(&mut h); // the NOT groups
     for g in &q.not_groups {
         (match g.logic {
             crate::query::filter::FilterLogic::And => 0u8,
             crate::query::filter::FilterLogic::Or => 1u8,
         })
         .hash(&mut h);
+        g.filters.len().hash(&mut h);
         for f in &g.filters {
             f.field.hash(&mut h);
             (f.op as u8).hash(&mut h);
@@ -269,8 +284,10 @@ fn hash_query(q: &Query, secondary_only: &HashSet<String>) -> u64 {
         }
     }
     // elemMatch clauses (F3): field + each sub-filter.
+    7u8.hash(&mut h); // the elemMatch clauses
     for c in &q.elem_match {
         c.field.hash(&mut h);
+        c.filters.len().hash(&mut h);
         for f in &c.filters {
             f.field.hash(&mut h);
             (f.op as u8).hash(&mut h);
@@ -538,6 +555,32 @@ mod tests {
         let q2 = Query::new("bench").where_filter("age", Operator::Lt, Value::Int(20));
         let p2 = cache.get_or_compute(&q2, &idx, 1000, 4, true, true);
         assert!(!Arc::ptr_eq(&p1, &p2));
+    }
+
+    /// #517: the AND filters and the OR groups must not share a plan. The
+    /// two sections used to hash as the same flat sequence of
+    /// `(field, op, value)`, so the second query ran the first query's
+    /// plan - and answered the first query's rows.
+    #[test]
+    fn the_and_filters_and_the_or_groups_do_not_share_a_plan() {
+        let cache = PlanCache::default();
+        let idx = IndexManager::default();
+        let and_q = Query::new("bench")
+            .where_filter("a", Operator::Eq, Value::String("x".into()))
+            .where_filter("b", Operator::Eq, Value::String("y".into()));
+        let or_q = Query::new("bench")
+            .or_where("a", Operator::Eq, Value::String("x".into()))
+            .or_where("b", Operator::Eq, Value::String("y".into()));
+        let p_and = cache.get_or_compute(&and_q, &idx, 1000, 4, true, true);
+        let p_or = cache.get_or_compute(&or_q, &idx, 1000, 4, true, true);
+        assert!(
+            !Arc::ptr_eq(&p_and, &p_or),
+            "the OR groups must not reuse the AND filters' plan"
+        );
+        // The same shape still hits the cached plan: the key stays a pure
+        // function of the query shape (the cursor/offset pages rely on it).
+        let p_and_again = cache.get_or_compute(&and_q, &idx, 1000, 4, true, true);
+        assert!(Arc::ptr_eq(&p_and, &p_and_again));
     }
 
     #[test]
