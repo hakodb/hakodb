@@ -93,9 +93,9 @@ fn a_string_id_pattern_still_matches_a_string_only_operator() {
     }
 }
 
-/// The value operators: the rewrite stays, so their answers do not change
-/// here. (The numeric-vs-textual semantics of the id path - `id Eq Int(5)`
-/// against the id `"05"` - is #521, its own issue and PR.)
+/// The value operators: their answers are **numeric** (#521 - the rewrite
+/// is gone, the numeric pattern stays numeric), and the doc's id `"5"` is
+/// the number 5, so these answers are unchanged.
 #[test]
 fn the_value_operators_keep_their_answers() {
     let db = open("value-ops");

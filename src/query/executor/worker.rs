@@ -198,41 +198,19 @@ pub(crate) fn doc_has_links(doc: &HakoDoc) -> bool {
     doc.fields.iter().any(|(_, v)| matches!(v, Value::BlobLink { .. }))
 }
 
-/// Pre-converts numeric 'id' filters into strings to avoid allocations in the document loop.
+/// The plan the matcher works on.
 ///
-/// #518: only the **value-comparing** operators may take the numeric pattern
-/// as a string. The string-only operators (`Match` / `MatchPrefix` /
-/// `Contains` / `StartsWith` / `Like` / `EndsWith`) compare a **string
-/// pattern** - a numeric pattern is not one, and it must never match (the
-/// rule `compare_values` keeps for every other field). The NOT groups were
-/// never rewritten, so they already answered it that way.
+/// #521: the numeric `id` rewrite is **gone**. It turned the numeric
+/// pattern into a string before the comparison, so the comparison was
+/// **textual** and the cross-type numeric rule never applied to the id
+/// field (`id Gt Int(9)` missed the id `"10"`, `id Eq Int(5)` missed the
+/// id `"05"`). The numeric comparison now happens in the matcher
+/// (`matches_id_flexible`), where the id is already a `&str` - so the
+/// answer is numeric **and** no `Value::String` is allocated per row.
+///
+/// The copy stays: the call sites keep the original plan immutable.
 pub(crate) fn prepare_optimized_plan(plan: &crate::query::plan::QueryPlan) -> crate::query::plan::QueryPlan {
-    let mut p = plan.clone();
-    let stringify_id = |f: &mut crate::query::filter::Filter| {
-        if f.field == "id"
-            && matches!(
-                f.op,
-                Operator::Eq
-                    | Operator::Ne
-                    | Operator::Gt
-                    | Operator::Gte
-                    | Operator::Lt
-                    | Operator::Lte
-            )
-        {
-            match f.value {
-                Value::Int(i) => f.value = Value::String(i.to_string()),
-                Value::Float(fv) => f.value = Value::String(fv.to_string()),
-                _ => {}
-            }
-        }
-    };
-
-    for f in &mut p.filters { stringify_id(f); }
-    for group in &mut p.or_groups {
-        for f in group { stringify_id(f); }
-    }
-    p
+    plan.clone()
 }
 
 /// Unified decoder for full documents. Combines filter checking with object construction.
@@ -897,6 +875,13 @@ fn matches_id_flexible(doc_id: &str, op: &Operator, filter_val: &Value) -> bool 
                 compare_default_filter(doc_id, op, filter_val)
             }
         },
+        // #521: a numeric pattern is compared NUMERICALLY - the cross-type
+        // rule `compare_values` keeps for every other field (the id "05" IS
+        // the number 5). The id is already a `&str`, so the comparison
+        // needs no `Value::String` per row.
+        Value::Int(_) | Value::Float(_) => {
+            crate::query::filter::compare_str_numeric(doc_id, op, filter_val)
+        }
         _ => compare_default_filter(doc_id, op, filter_val)
     }
 }
