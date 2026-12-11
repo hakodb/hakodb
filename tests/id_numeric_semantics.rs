@@ -164,3 +164,68 @@ fn a_non_numeric_id_keeps_the_type_rule() {
         vec!["10".to_string(), "abc".to_string()]
     );
 }
+
+/// The FFI path carries the fix: the typed helper builds the same filter,
+/// so a C (or JS) caller gets the same numeric answer.
+#[test]
+fn the_ffi_path_compares_the_id_numerically() {
+    use hakodb::ffi::{
+        hk_engine_await_quiescent, hk_engine_free, hk_engine_insert_json, hk_engine_open,
+        hk_last_error, hk_query_execute_ex, hk_query_free, hk_query_new, hk_query_where_eq_int,
+        hk_string_free,
+    };
+    use std::ffi::{CStr, CString};
+
+    fn cstr(s: &str) -> CString {
+        CString::new(s).expect("cstr")
+    }
+    fn last_error() -> String {
+        let p = hk_last_error();
+        if p.is_null() {
+            return String::new();
+        }
+        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    }
+    fn take_string(p: *mut std::ffi::c_char) -> String {
+        assert!(!p.is_null(), "null result: {}", last_error());
+        let s = unsafe { CStr::from_ptr(p) }.to_str().unwrap().to_string();
+        hk_string_free(p);
+        s
+    }
+
+    let d = dir("ffi");
+    let path = cstr(d.to_str().unwrap());
+    let eng = hk_engine_open(path.as_ptr());
+    assert!(!eng.is_null(), "open failed: {}", last_error());
+    let col = cstr("recs");
+    for (id, n) in [("5", 1), ("10", 2), ("05", 3)] {
+        let id = cstr(id);
+        let json = cstr(&format!("{{\"n\":{n}}}"));
+        assert_eq!(hk_engine_insert_json(eng, col.as_ptr(), id.as_ptr(), json.as_ptr()), 0);
+    }
+    assert!(hk_engine_await_quiescent(eng, 60_000), "never quiescent");
+
+    let q = hk_query_new(col.as_ptr());
+    let field = cstr("id");
+    assert_eq!(
+        hk_query_where_eq_int(q, field.as_ptr(), 5),
+        0,
+        "{}",
+        last_error()
+    );
+    let raw = take_string(hk_query_execute_ex(eng, q, std::ptr::null_mut()));
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("rows are JSON");
+    let mut ns: Vec<i64> = parsed
+        .as_array()
+        .expect("rows are an array")
+        .iter()
+        .map(|r| r["n"].as_i64().expect("the `n` field"))
+        .collect();
+    ns.sort();
+    // The ids "5" and "05" are both the number 5; the id "10" is not.
+    assert_eq!(ns, vec![1, 3]);
+    hk_query_free(q);
+
+    hk_engine_free(eng);
+    let _ = std::fs::remove_dir_all(&d);
+}
