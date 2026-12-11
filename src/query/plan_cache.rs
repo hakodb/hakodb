@@ -557,6 +557,32 @@ mod tests {
         assert!(!Arc::ptr_eq(&p1, &p2));
     }
 
+    /// #517: the AND filters and the OR groups must not share a plan. The
+    /// two sections used to hash as the same flat sequence of
+    /// `(field, op, value)`, so the second query ran the first query's
+    /// plan - and answered the first query's rows.
+    #[test]
+    fn the_and_filters_and_the_or_groups_do_not_share_a_plan() {
+        let cache = PlanCache::default();
+        let idx = IndexManager::default();
+        let and_q = Query::new("bench")
+            .where_filter("a", Operator::Eq, Value::String("x".into()))
+            .where_filter("b", Operator::Eq, Value::String("y".into()));
+        let or_q = Query::new("bench")
+            .or_where("a", Operator::Eq, Value::String("x".into()))
+            .or_where("b", Operator::Eq, Value::String("y".into()));
+        let p_and = cache.get_or_compute(&and_q, &idx, 1000, 4, true, true);
+        let p_or = cache.get_or_compute(&or_q, &idx, 1000, 4, true, true);
+        assert!(
+            !Arc::ptr_eq(&p_and, &p_or),
+            "the OR groups must not reuse the AND filters' plan"
+        );
+        // The same shape still hits the cached plan: the key stays a pure
+        // function of the query shape (the cursor/offset pages rely on it).
+        let p_and_again = cache.get_or_compute(&and_q, &idx, 1000, 4, true, true);
+        assert!(Arc::ptr_eq(&p_and, &p_and_again));
+    }
+
     #[test]
     fn aggregate_change_invalidates() {
         let cache = PlanCache::default();

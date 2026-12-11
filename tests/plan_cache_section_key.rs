@@ -30,6 +30,19 @@ fn dir(tag: &str) -> std::path::PathBuf {
     p
 }
 
+/// The engine plus the directory it owns - the `Drop` removes it, so a
+/// test run leaves nothing behind.
+struct Fixture {
+    db: Hako,
+    path: std::path::PathBuf,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 /// The seed - two indexed fields:
 ///
 /// | doc | `s`      | `t`      |
@@ -40,9 +53,10 @@ fn dir(tag: &str) -> std::path::PathBuf {
 ///
 /// `s == "apple"` matches d0, d1; `t == "grape"` matches d0, d2.
 /// The AND form answers `{d0}`; the OR form answers `{d0, d1, d2}`.
-fn open(tag: &str) -> Hako {
+fn open(tag: &str) -> Fixture {
+    let path = dir(tag);
     let cfg = HakoConfig { durability_mode: DurabilityMode::Manual, ..Default::default() };
-    let db = Hako::open(dir(tag), cfg).expect("open");
+    let db = Hako::open(&path, cfg).expect("open");
     let schema = IndexSchema {
         secondary: vec![("recs".into(), "s".into()), ("recs".into(), "t".into())],
         ..Default::default()
@@ -59,7 +73,7 @@ fn open(tag: &str) -> Hako {
         db.put("recs", id, &d).expect("put");
     }
     assert!(db.await_quiescent(std::time::Duration::from_secs(30)));
-    db
+    Fixture { db, path }
 }
 
 fn ids(db: &Hako, q: &Query) -> Vec<String> {
@@ -91,10 +105,10 @@ fn or_form() -> Query {
 /// intersection answer).
 #[test]
 fn the_or_form_does_not_inherit_the_and_forms_plan() {
-    let db = open("and-first");
-    assert_eq!(sorted(ids(&db, &and_form())), vec!["d0".to_string()]);
+    let fx = open("and-first");
+    assert_eq!(sorted(ids(&fx.db, &and_form())), vec!["d0".to_string()]);
     assert_eq!(
-        sorted(ids(&db, &or_form())),
+        sorted(ids(&fx.db, &or_form())),
         vec!["d0".to_string(), "d1".to_string(), "d2".to_string()]
     );
 }
@@ -103,40 +117,46 @@ fn the_or_form_does_not_inherit_the_and_forms_plan() {
 /// union answer).
 #[test]
 fn the_and_form_does_not_inherit_the_or_forms_plan() {
-    let db = open("or-first");
+    let fx = open("or-first");
     assert_eq!(
-        sorted(ids(&db, &or_form())),
+        sorted(ids(&fx.db, &or_form())),
         vec!["d0".to_string(), "d1".to_string(), "d2".to_string()]
     );
-    assert_eq!(sorted(ids(&db, &and_form())), vec!["d0".to_string()]);
+    assert_eq!(sorted(ids(&fx.db, &and_form())), vec!["d0".to_string()]);
 }
 
 /// A query with an AND filter AND an OR group must not share a plan with
 /// the same filter list as pure AND filters (the same flat hash input).
 #[test]
 fn a_mixed_query_does_not_inherit_the_pure_and_forms_plan() {
-    let db = open("mixed");
+    let fx = open("mixed");
     // (s == "apple") AND (t == "grape") - the pure AND form.
-    assert_eq!(sorted(ids(&db, &and_form())), vec!["d0".to_string()]);
+    assert_eq!(sorted(ids(&fx.db, &and_form())), vec!["d0".to_string()]);
     // (s == "apple") AND (t == "grape" OR s == "plum") - the OR group adds
     // d2 (s == "plum"), the AND filter still cuts it out: {d0}.
     let mixed = Query::new("recs")
         .where_filter("s", Operator::Eq, Value::String("apple".into()))
         .or_where("t", Operator::Eq, Value::String("grape".into()))
         .or_where("s", Operator::Eq, Value::String("plum".into()));
-    assert_eq!(sorted(ids(&db, &mixed)), vec!["d0".to_string()]);
+    assert_eq!(sorted(ids(&fx.db, &mixed)), vec!["d0".to_string()]);
 }
 
-/// The same query shape still hits the cached plan (the key must stay a
-/// pure function of the query shape - the cursor/offset pages rely on it).
+/// The same query shape keeps producing the same plan and the same rows
+/// (the key must stay a pure function of the query shape - the
+/// cursor/offset pages rely on it).
+///
+/// The cache **hit** itself is pinned by the unit test
+/// `the_and_filters_and_the_or_groups_do_not_share_a_plan` in
+/// `src/query/plan_cache.rs` - the hit counters are `#[cfg(test)]`-only,
+/// so an integration test cannot observe them.
 #[test]
-fn the_same_shape_still_hits_the_cached_plan() {
-    let db = open("same-shape");
+fn the_same_shape_keeps_the_same_plan_and_the_same_rows() {
+    let fx = open("same-shape");
     let q = and_form();
-    let first = db.explain(q.clone()).expect("explain 1");
-    let second = db.explain(q.clone()).expect("explain 2");
+    let first = fx.db.explain(q.clone()).expect("explain 1");
+    let second = fx.db.explain(q.clone()).expect("explain 2");
     assert_eq!(first.scan, second.scan);
     assert_eq!(first.scan_limit, second.scan_limit);
     // The cached plan still answers the same rows.
-    assert_eq!(sorted(ids(&db, &q)), vec!["d0".to_string()]);
+    assert_eq!(sorted(ids(&fx.db, &q)), vec!["d0".to_string()]);
 }
