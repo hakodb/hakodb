@@ -310,10 +310,18 @@ fn hash_query(q: &Query, secondary_only: &HashSet<String>) -> u64 {
     // ponytail: raw changes executor output (bytes vs docs) â€” same
     // keying requirement as defer_blobs.
     q.raw.hash(&mut h);
+    // #522: the tail sections get their own markers, too. The projection
+    // and the GROUP BY fields used to hash as one flat sequence, so a
+    // projected query and a grouped query produced the SAME key: the
+    // second query reused the first query's plan and answered with the
+    // first query's document shape (fields missing).
+    8u8.hash(&mut h); // the projection
     for p in &q.projection { p.hash(&mut h); }
+    9u8.hash(&mut h); // the aggregations
     for a in &q.aggregations { hash_agg(a, &mut h); }
     // The GROUP BY fields (issue #426): two queries that differ only by
     // their grouping must not share a plan.
+    10u8.hash(&mut h); // the GROUP BY fields
     for g in &q.group_by { g.hash(&mut h); }
 
     // Cursor bounds â€” these change the index range and must invalidate.
