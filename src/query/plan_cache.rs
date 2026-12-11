@@ -337,17 +337,24 @@ fn hash_query(q: &Query, secondary_only: &HashSet<String>) -> u64 {
 }
 
 fn hash_value(v: &crate::document::value::Value, h: &mut DefaultHasher) {
-    // Discriminant-only hash for value variants we care about for plan shape.
-    // We don't need to hash the *contents* of large Array/Map â€” they don't
-    // change the plan, only the filter clause. The filter clause already
-    // hashes each value via the per-filter hash above.
+    // A discriminant-only hash for the variants we care about for the plan
+    // shape. #523: Binary and Map hash their CONTENTS - the plan carries
+    // the filter's value, so two different values must never share a plan
+    // (the second query would run the first query's plan and answer the
+    // first query's rows). An Array still hashes by its discriminant here;
+    // the filter path hashes an array's items (hash_filter_value).
     match v {
         crate::document::value::Value::Null => 0u8.hash(h),
         crate::document::value::Value::Bool(b) => { 1u8.hash(h); b.hash(h); }
         crate::document::value::Value::Int(i) => { 2u8.hash(h); i.hash(h); }
         crate::document::value::Value::Float(f) => { 3u8.hash(h); f.to_bits().hash(h); }
         crate::document::value::Value::String(s) => { 4u8.hash(h); s.hash(h); }
-        crate::document::value::Value::Binary(b) => { 5u8.hash(h); b.len().hash(h); }
+        crate::document::value::Value::Binary(b) => {
+            // #523: the bytes, not the length - two Binary values of the
+            // same length are different filters.
+            5u8.hash(h);
+            b.hash(h);
+        }
         crate::document::value::Value::Timestamp(t) => { 6u8.hash(h); t.hash(h); }
         crate::document::value::Value::Reference { collection, doc_id } => {
             7u8.hash(h); collection.hash(h); doc_id.hash(h);
@@ -356,28 +363,28 @@ fn hash_value(v: &crate::document::value::Value, h: &mut DefaultHasher) {
             8u8.hash(h); offset.hash(h); len.hash(h);
         }
         crate::document::value::Value::Array(_) => 9u8.hash(h),
-        crate::document::value::Value::Map(_) => 10u8.hash(h),
+        // #523: the entries, not just the discriminant.
+        crate::document::value::Value::Map(pairs) => {
+            10u8.hash(h);
+            hash_map(pairs, h);
+        }
         crate::document::value::Value::ServerTimestamp => 11u8.hash(h),
     }
 }
 
-/// Per-filter value hash. Binary normally keys on length only (contents
-/// never change an exact-key plan) â€” EXCEPT under `Near`, where the query
-/// vector rides the Binary AND the plan embeds it (VectorKnn carries the
-/// bytes). Same-dim different-vector queries would otherwise share one
-/// plan and return each other's neighbors.
+/// Per-filter value hash.
+///
+/// #523: a Binary filter value hashes its BYTES (not its length) and a Map
+/// filter value hashes its ENTRIES (not just its discriminant) - for every
+/// operator. `Near` included: the query vector rides the Binary and the
+/// plan embeds it (VectorKnn carries the bytes), so same-dim
+/// different-vector queries must never share one plan (they would return
+/// each other's neighbors).
 fn hash_filter_value(
     op: &crate::query::filter::Operator,
     v: &crate::document::value::Value,
     h: &mut DefaultHasher,
 ) {
-    if matches!(op, crate::query::filter::Operator::Near) {
-        if let crate::document::value::Value::Binary(b) = v {
-            5u8.hash(h);
-            b.hash(h);
-            return;
-        }
-    }
     // Traverse marker carries the whole walk in a Map (anchor, dir, edge,
     // depth): same rule as Near â€” two walks with different payloads must
     // never share a plan. Hash the entries, sorted for determinism.
@@ -409,9 +416,32 @@ fn hash_filter_value(
     hash_value(v, h);
 }
 
-/// `hash_value` hashes an Array/Map by discriminant only (the plan shape
-/// does not depend on the contents). The Between bounds need the contents:
-/// a recursive hash of the value.
+/// A Map's entries, in **insertion order**, with the values hashed deeply.
+///
+/// #523: the Map used to hash by its discriminant only, so two different
+/// Maps shared one plan and the second query answered the first query's
+/// rows.
+///
+/// The order is the Map's own: `Value`'s equality, its ordering and the
+/// storage codec all treat a Map as an ordered list of entries
+/// (`value.rs:189`, `value.rs:248`, `hako_doc.rs:754`), so two Maps with
+/// the same entries in a different order are different values - and they
+/// must get different keys. Sorting the entries here would merge them
+/// into one plan and the second query would be answered with the first
+/// query's filter.
+fn hash_map(
+    pairs: &[(Arc<str>, crate::document::value::Value)],
+    h: &mut DefaultHasher,
+) {
+    pairs.len().hash(h);
+    for (k, v) in pairs {
+        k.hash(h);
+        hash_value_deep(v, h);
+    }
+}
+
+/// A recursive hash of the value's contents - the Between bounds, the
+/// array-valued filters and a Map's entries need them.
 fn hash_value_deep(v: &crate::document::value::Value, h: &mut DefaultHasher) {
     use crate::document::value::Value;
     match v {
@@ -424,11 +454,7 @@ fn hash_value_deep(v: &crate::document::value::Value, h: &mut DefaultHasher) {
         }
         Value::Map(pairs) => {
             15u8.hash(h);
-            pairs.len().hash(h);
-            for (k, vv) in pairs {
-                k.hash(h);
-                hash_value_deep(vv, h);
-            }
+            hash_map(pairs, h);
         }
         other => hash_value(other, h),
     }
