@@ -138,6 +138,40 @@ pub fn is_presence_op(op: &Operator) -> bool {
     matches!(op, Operator::Exists | Operator::IsNull | Operator::IsNotNull)
 }
 
+/// The `id` path's numeric comparison: the same answer as
+/// `compare_values(&Value::String(doc_id), op, v)` - the cross-type numeric
+/// rule - **without** the per-row `Value::String` allocation.
+///
+/// #521: the id path used to compare the **stringified** pattern, so the
+/// numeric rule never applied to the id field (`id Gt Int(9)` missed the
+/// id `"10"`, `id Eq Int(5)` missed the id `"05"`). The id is already a
+/// `&str`, so the numeric value is parsed here: the answer is numeric
+/// **and** the scan stays allocation-free.
+///
+/// Only the value-comparing operators take the shortcut; every other
+/// operator (`Exists`, `IsNull`, `In`, ...) is decided by `compare_values`.
+pub(crate) fn compare_str_numeric(doc_id: &str, op: &Operator, v: &Value) -> bool {
+    if !matches!(
+        op,
+        Operator::Eq | Operator::Ne | Operator::Gt | Operator::Gte | Operator::Lt | Operator::Lte
+    ) {
+        return compare_values(&Value::String(doc_id.to_string()), op, v);
+    }
+    match v {
+        Value::Int(i) => match doc_id.parse::<i64>() {
+            Ok(parsed) => eval_ordering(parsed.cmp(i), op),
+            // A non-numeric id: `compare_values` decides (Eq -> false,
+            // Ne -> true, the ordering -> the type-weight order).
+            Err(_) => compare_values(&Value::String(doc_id.to_string()), op, v),
+        },
+        Value::Float(f) => match doc_id.parse::<f64>() {
+            Ok(parsed) => eval_ordering(parsed.total_cmp(f), op),
+            Err(_) => compare_values(&Value::String(doc_id.to_string()), op, v),
+        },
+        _ => compare_values(&Value::String(doc_id.to_string()), op, v),
+    }
+}
+
 /// Evaluate a predicate against one field value. Numeric `Int`/`Float` values
 /// compare together; other types compare within their own kind.
 pub fn compare_values(a: &Value, op: &Operator, b: &Value) -> bool {
