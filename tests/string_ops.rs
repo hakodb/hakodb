@@ -336,8 +336,7 @@ fn the_ffi_path_carries_the_new_operators() {
     use hakodb::ffi::{
         hk_engine_await_quiescent, hk_engine_free, hk_engine_insert_json, hk_engine_open,
         hk_last_error, hk_query_execute_ex, hk_query_free, hk_query_new,
-        hk_query_where_ends_with_str, hk_query_where_like_str, hk_query_where_not_json,
-        hk_string_free,
+        hk_query_where_ends_with, hk_query_where_like, hk_query_where_not_json, hk_string_free,
     };
     use std::ffi::{CStr, CString};
 
@@ -388,7 +387,7 @@ fn the_ffi_path_carries_the_new_operators() {
     let q = hk_query_new(col.as_ptr());
     let field = cstr("s");
     let pattern = cstr("app%");
-    assert_eq!(hk_query_where_like_str(q, field.as_ptr(), pattern.as_ptr()), 0, "{}", last_error());
+    assert_eq!(hk_query_where_like(q, field.as_ptr(), pattern.as_ptr()), 0, "{}", last_error());
     assert_eq!(rows(eng, q), vec![1]);
     hk_query_free(q);
 
@@ -397,7 +396,7 @@ fn the_ffi_path_carries_the_new_operators() {
     let field = cstr("s");
     let suffix = cstr("nana");
     assert_eq!(
-        hk_query_where_ends_with_str(q, field.as_ptr(), suffix.as_ptr()),
+        hk_query_where_ends_with(q, field.as_ptr(), suffix.as_ptr()),
         0,
         "{}",
         last_error()
