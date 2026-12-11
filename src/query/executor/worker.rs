@@ -199,10 +199,27 @@ pub(crate) fn doc_has_links(doc: &HakoDoc) -> bool {
 }
 
 /// Pre-converts numeric 'id' filters into strings to avoid allocations in the document loop.
+///
+/// #518: only the **value-comparing** operators may take the numeric pattern
+/// as a string. The string-only operators (`Match` / `MatchPrefix` /
+/// `Contains` / `StartsWith` / `Like` / `EndsWith`) compare a **string
+/// pattern** - a numeric pattern is not one, and it must never match (the
+/// rule `compare_values` keeps for every other field). The NOT groups were
+/// never rewritten, so they already answered it that way.
 pub(crate) fn prepare_optimized_plan(plan: &crate::query::plan::QueryPlan) -> crate::query::plan::QueryPlan {
     let mut p = plan.clone();
     let stringify_id = |f: &mut crate::query::filter::Filter| {
-        if f.field == "id" {
+        if f.field == "id"
+            && matches!(
+                f.op,
+                Operator::Eq
+                    | Operator::Ne
+                    | Operator::Gt
+                    | Operator::Gte
+                    | Operator::Lt
+                    | Operator::Lte
+            )
+        {
             match f.value {
                 Value::Int(i) => f.value = Value::String(i.to_string()),
                 Value::Float(fv) => f.value = Value::String(fv.to_string()),
