@@ -793,7 +793,10 @@ impl ParallelQueryExecutor {
             // sweep WITH verification (flip the trust flag: the sweep
             // must re-check, the index proved nothing). Only the
             // ambiguous class pays this, and only when empty — same-type
-            // misses keep index speed. No limit pushdown on the redo
+            // misses keep index speed. (Partial hits with hidden
+            // spellings never reach here: the planner fails closed
+            // on the field flags before any index claim, #526.)
+            // No limit pushdown on the redo
             // (verification may drop rows); downstream truncates.
             let storage = storage_arc.read().unwrap();
             keys_from_index = self.execute_single_scan(
@@ -2613,6 +2616,19 @@ impl ParallelQueryExecutor {
         if plan.or_groups.is_empty()
             && plan.not_groups.is_empty()
             && !index_update_in_flight(&plan)
+            // #526: the fast path probes exact keys only (Step A below),
+            // bypassing `plan.scan` — a distrusted numeric candidate must
+            // take the document sweep, or cross-type spellings vanish
+            // from the count. The planner's flag check, reused here.
+            && plan.filters.iter().all(|f| {
+                f.op != crate::query::filter::Operator::Eq
+                    || crate::query::planner::QueryPlanner::claim_exhaustive(
+                        indexes,
+                        &plan.collection,
+                        &f.field,
+                        &f.value,
+                    )
+            })
         {
             // #543 (G3): a range filter on the aggregate's own field -
             // the posting lists in the range are the buckets the aggregate

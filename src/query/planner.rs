@@ -291,6 +291,24 @@ impl QueryPlanner {
             }
         }
 
+        // #526: fail closed at plan level for the ambiguous numeric
+        // class. `numeric_alternatives` probes only canonical spellings,
+        // so an exact-key index claim (secondary union, composite prefix)
+        // can hide a row stored under a non-canonical spelling ("0005"
+        // for `Eq Int(5)`) or a Bool the bridge accepts (`Eq Int(1)`).
+        // The per-field flags on the secondary index prove exhaustiveness
+        // in O(1); when they cannot, the whole query takes the verified
+        // sweep this fallback builds — ORDER BY and cursor semantics come
+        // from `make_plan`, intact (no executor rewrite ever drops them).
+        // ponytail: also sweeps residual-filter shapes an order-range scan
+        // would have verified correctly — ceiling is index speed lost on
+        // (distrusted numeric filter + indexed ORDER BY); upgrade path is
+        // gating only the claiming paths. The same-type common shape
+        // (flags clean) keeps the index untouched.
+        if Self::ambiguous_distrusted(indexes, &query.collection, &query.filters, &query.or_groups) {
+            return Self::make_plan(query, ScanType::FullCollection, None, false, false);
+        }
+
         // 2. PRIORITY 2: Composite Index (Now correctly handles id/_time via updated IndexManager)
         //
         // ponytail: unordered single-Eq lookups are cheaper via the simple
@@ -396,7 +414,13 @@ impl QueryPlanner {
             {
                 let f = &query.filters[0];
                 if f.op == Operator::Eq && f.field != first_order.field && f.field != "id" {
-                    let ambiguous = matches!(&f.value, Value::String(s) if s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok());
+                    // #526: bare Int/Float join numeric Strings here — the
+                    // shortcut probes ONE exact key, so a stored Float(5.0)
+                    // would hide from an Int(5) filter (and vice versa)
+                    // even when the field flags are clean. The union path
+                    // (P6) handles the trusted ambiguous class instead.
+                    let ambiguous = matches!(&f.value, Value::Int(_) | Value::Float(_))
+                        || matches!(&f.value, Value::String(s) if s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok());
                     if !ambiguous {
                         if let Some(sec_map) = indexes.secondary.get(&query.collection) {
                             if let Some(sec) = sec_map.get(&f.field) {
@@ -978,6 +1002,70 @@ impl QueryPlanner {
         None
     }
 
+    /// #526: can an exact-key index claim (the alternatives union, a
+    /// composite prefix) serve the row set for this candidate? The union
+    /// probes every alternative exactly, so the only rows it can hide are
+    /// cross-type spellings the closure does not enumerate: String
+    /// spellings of the number that are not the canonical rendering
+    /// (the canonical one IS probed), and — for `Int(0/1)` only,
+    /// via the bool bridge in `compare_values` — Bools. A Float candidate
+    /// can never match a Bool (the type-weight fallback decides), and a
+    /// String candidate is lexical against stored Strings while its
+    /// Int/Float alternatives are probed exactly, so neither needs a
+    /// flag. No secondary map means no flags to trust: fail closed.
+    pub(crate) fn claim_exhaustive(
+        indexes: &IndexManager,
+        collection: &str,
+        field: &str,
+        value: &Value,
+    ) -> bool {
+        let sec = indexes
+            .secondary
+            .get(collection)
+            .and_then(|m| m.get(field));
+        match value {
+            Value::Int(i) => sec.is_some_and(|s| {
+                !s.has_noncanonical_numeric_string() && !((*i == 0 || *i == 1) && s.has_bool_key())
+            }),
+            Value::Float(_) => sec.is_some_and(|s| !s.has_noncanonical_numeric_string()),
+            _ => true,
+        }
+    }
+
+    /// #526: does any Eq/In candidate (AND filters or OR groups) fall in
+    /// the ambiguous numeric class and fail `claim_exhaustive`? Shared by
+    /// the planner pre-check and the plan-cache validity recheck (a flag
+    /// that flips after a plan was cached must replan, not serve the
+    /// stale union).
+    pub(crate) fn ambiguous_distrusted(
+        indexes: &IndexManager,
+        collection: &str,
+        filters: &[Filter],
+        or_groups: &[Vec<Filter>],
+    ) -> bool {
+        let check = |field: &str, op: &Operator, value: &Value| -> bool {
+            match op {
+                Operator::Eq => {
+                    matches!(value, Value::Int(_) | Value::Float(_))
+                        && !Self::claim_exhaustive(indexes, collection, field, value)
+                }
+                Operator::In => match value {
+                    Value::Array(vals) => vals.iter().any(|v| {
+                        matches!(v, Value::Int(_) | Value::Float(_))
+                            && !Self::claim_exhaustive(indexes, collection, field, v)
+                    }),
+                    _ => false,
+                },
+                _ => false,
+            }
+        };
+        filters.iter().any(|f| check(&f.field, &f.op, &f.value))
+            || or_groups
+                .iter()
+                .flatten()
+                .any(|f| check(&f.field, &f.op, &f.value))
+    }
+
     /// Cross-type Eq alternatives (mirrors compare_values numeric arms):
     /// the stored side may carry the number as a String (legacy imports,
     /// CSV seeds) or float, so an exact-key index probe must try every
@@ -1008,8 +1096,8 @@ impl QueryPlanner {
             Value::Float(f) => {
                 // String form is best-effort (float textual forms are
                 // unbounded: "4.75" vs "4.750" vs "4.75e0" all parse equal
-                // but key differently â€” a miss here falls through to the
-                // executor's empty-index sweep fallback, still correct).
+                // but key differently â€” a miss here is caught by the
+                // field flag fail-closed in the planner (#526), still correct).
                 out.push(Value::String(f.to_string()));
                 if f.is_finite() {
                     // Integral floats name an int ("4" for 4.0 â€” matches a

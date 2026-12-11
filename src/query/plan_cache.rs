@@ -152,6 +152,21 @@ impl PlanCache {
         indexes: &IndexManager,
         collection_rows: usize,
     ) -> bool {
+        // #526: a cross-type flag can flip after the plan was cached
+        // (a numeric string inserted into a previously Int-only field).
+        // The cached exact-key claim would then hide rows — recheck the
+        // planner's exhaustiveness rule and replan. Sweep plans are
+        // always valid here (they already are the fail-closed answer).
+        if !matches!(plan.scan, crate::query::plan::ScanType::FullCollection)
+            && crate::query::planner::QueryPlanner::ambiguous_distrusted(
+                indexes,
+                &plan.collection,
+                &plan.filters,
+                &plan.or_groups,
+            )
+        {
+            return false;
+        }
         match &plan.scan {
             crate::query::plan::ScanType::SecondaryIndexRange { field, .. } => {
                 // The cursor window rides the index (the scan path has no
