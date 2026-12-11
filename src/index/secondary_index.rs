@@ -21,6 +21,54 @@ pub struct SecondaryIndex {
     /// alone, byte for byte as before) and the load path rebuilds it.
     #[serde(skip)]
     doc_count: usize,
+    /// #526: does any key carry a String that parses as a number but
+    /// is not the canonical spelling of that number ("0005", "5.0",
+    /// "+5")? The planner's numeric-alternatives union probes the
+    /// canonical spelling exactly, so only a non-canonical key can hide
+    /// a row the union never probes — the flag lets the planner fail
+    /// closed to a sweep in O(1) instead of enumerating keys per query.
+    ///
+    /// Derived state, same contract as `doc_count`: not persisted, the
+    /// load path rebuilds it, insertions set it. Monotonic (removals
+    /// never clear it - a stale `true` costs a sweep, never a wrong row).
+    /// ponytail: boolean flags, not counts — ceiling is sweeps for a
+    /// field that once held a numeric string until the index rebuilds;
+    /// upgrade path is per-flag counts decremented in `remove`.
+    #[serde(skip)]
+    has_noncanonical_numeric_string: bool,
+    /// #526: does any key carry a Bool? `compare_values` accepts
+    /// `Bool(true)` against `Eq Int(1)` (the bool bridge), which no
+    /// numeric alternative probes. Same derived/monotonic contract.
+    #[serde(skip)]
+    has_bool_key: bool,
+}
+
+/// (#526 cross-type risk of one encoded key): a Bool key (tag 1), or a
+/// String key (tag 4: len-prefixed payload) whose payload parses as a
+/// number but is not that number's canonical rendering (the union probes
+/// the canonical spelling exactly, so "5" risks nothing for either an
+/// Int(5) or a Float(5.0) candidate). Anything else — including a
+/// truncated key — risks nothing.
+fn key_cross_type_risk(bytes: &[u8]) -> (bool, bool) {
+    match bytes.first() {
+        Some(1) => (false, true),
+        Some(4) => {
+            let len = bytes
+                .get(1..5)
+                .map(|b| u32::from_be_bytes(b.try_into().unwrap()) as usize);
+            let payload = len.and_then(|n| bytes.get(5..5 + n));
+            let numeric = payload
+                .and_then(|p| std::str::from_utf8(p).ok())
+                .is_some_and(|s| {
+                    s.parse::<i64>().map_or_else(
+                        |_| s.parse::<f64>().is_ok_and(|f| f.to_string() != s),
+                        |i| i.to_string() != s,
+                    )
+                });
+            (numeric, false)
+        }
+        _ => (false, false),
+    }
 }
 
 /// The load path rebuilds the derived count (#476). The bytes are the
@@ -30,7 +78,18 @@ impl<'de> Deserialize<'de> for SecondaryIndex {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let map = BTreeMap::<IndexKey, BTreeSet<Arc<str>>>::deserialize(deserializer)?;
         let doc_count = map.values().map(|ids| ids.len()).sum();
-        Ok(Self { map, doc_count })
+        let (mut has_noncanonical_numeric_string, mut has_bool_key) = (false, false);
+        for key in map.keys() {
+            let (numeric, boolean) = key_cross_type_risk(key.as_bytes());
+            has_noncanonical_numeric_string |= numeric;
+            has_bool_key |= boolean;
+        }
+        Ok(Self {
+            map,
+            doc_count,
+            has_noncanonical_numeric_string,
+            has_bool_key,
+        })
     }
 }
 
@@ -47,7 +106,25 @@ impl SecondaryIndex {
         self.doc_count
     }
 
+    /// #526: any non-canonical numeric String key in this index (see
+    /// the field doc). The planner reads this in O(1) per query.
+    pub fn has_noncanonical_numeric_string(&self) -> bool {
+        self.has_noncanonical_numeric_string
+    }
+
+    /// #526: any Bool key in this index (see the field doc).
+    pub fn has_bool_key(&self) -> bool {
+        self.has_bool_key
+    }
+
+    fn note_key(&mut self, bytes: &[u8]) {
+        let (numeric, boolean) = key_cross_type_risk(bytes);
+        self.has_noncanonical_numeric_string |= numeric;
+        self.has_bool_key |= boolean;
+    }
+
     pub fn insert(&mut self, key: IndexKey, doc_id: String) {
+        self.note_key(key.as_bytes());
         if self.map.entry(key).or_default().insert(Arc::from(doc_id)) {
             self.doc_count += 1;
         }
@@ -58,6 +135,7 @@ impl SecondaryIndex {
     /// to 32 bytes). The doc id rides an Arc shared across every secondary
     /// field of the same doc.
     pub fn insert_borrowed(&mut self, key: &[u8], doc_id: Arc<str>) {
+        self.note_key(key);
         let probe = IndexKey::from_bytes(key);
         let added = match self.map.get_mut(&probe) {
             Some(ids) => ids.insert(doc_id),
@@ -94,6 +172,8 @@ impl SecondaryIndex {
     pub fn clear(&mut self) {
         self.map.clear();
         self.doc_count = 0;
+        self.has_noncanonical_numeric_string = false;
+        self.has_bool_key = false;
     }
 }
 
@@ -171,5 +251,39 @@ mod tests {
         assert_eq!(index.doc_count(), 2, "a missing posting changes nothing");
         index.clear();
         assert_eq!(index.doc_count(), 0);
+    }
+
+    /// #526: the cross-type flags are derived like the count (never
+    /// persisted, rebuilt on load), set on insert, monotonic across
+    /// removal, and reset by `clear`.
+    #[test]
+    fn the_cross_type_flags_are_derived_and_monotonic() {
+        let mut index = SecondaryIndex::default();
+        // A plain string and an Int risk nothing.
+        index.insert(IndexKey::from_bytes(&[4u8, 0, 0, 0, 1, b'a']), "d1".into());
+        index.insert(IndexKey::from_bytes(&[2u8, 0, 0, 0, 0, 0, 0, 0, 7]), "d2".into());
+        assert!(!index.has_noncanonical_numeric_string() && !index.has_bool_key());
+        // The canonical spelling "5" risks nothing: the alternatives
+        // union probes it exactly for both Int(5) and Float(5.0).
+        let canonical = IndexKey::from_bytes(&[4u8, 0, 0, 0, 1, b'5']);
+        index.insert_borrowed(canonical.as_bytes(), Arc::from("d1b"));
+        assert!(!index.has_noncanonical_numeric_string());
+
+        let numeric = IndexKey::from_bytes(&[4u8, 0, 0, 0, 4, b'0', b'0', b'0', b'5']);
+        index.insert_borrowed(numeric.as_bytes(), Arc::from("d3"));
+        index.insert_borrowed(&[1u8, 1], Arc::from("d4"));
+        assert!(index.has_noncanonical_numeric_string() && index.has_bool_key());
+
+        // Load rebuilds both.
+        let loaded: SecondaryIndex =
+            bincode::deserialize(&bincode::serialize(&index).expect("serialize"))
+                .expect("deserialize");
+        assert!(loaded.has_noncanonical_numeric_string() && loaded.has_bool_key());
+
+        // Removal never clears (monotonic by contract); clear resets.
+        index.remove(numeric.as_bytes(), "d3");
+        assert!(index.has_noncanonical_numeric_string(), "removal never clears the flag");
+        index.clear();
+        assert!(!index.has_noncanonical_numeric_string() && !index.has_bool_key());
     }
 }
