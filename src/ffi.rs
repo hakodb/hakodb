@@ -4309,8 +4309,13 @@ pub extern "C" fn hk_query_where_starts_with(
 
 /// #507: the SQL `LIKE` pattern filter - `%` = any sequence, `_` = one
 /// character, `\` escapes; anchored and case-sensitive.
+///
+/// #528: renamed from `hk_query_where_like_str` - the `_str` suffix says
+/// the **pattern's value type**, and this operator family has no
+/// non-string sibling (`hk_query_where_contains`, `hk_query_where_starts_with`,
+/// `hk_query_where_match`), so it carries no suffix.
 #[no_mangle]
-pub extern "C" fn hk_query_where_like_str(
+pub extern "C" fn hk_query_where_like(
     query: *mut HK_Query,
     field: *const c_char,
     value: *const c_char,
@@ -4320,8 +4325,11 @@ pub extern "C" fn hk_query_where_like_str(
 
 /// #507: the suffix filter - the value ends with the pattern
 /// (case-sensitive).
+///
+/// #528: renamed from `hk_query_where_ends_with_str` - see
+/// `hk_query_where_like`.
 #[no_mangle]
-pub extern "C" fn hk_query_where_ends_with_str(
+pub extern "C" fn hk_query_where_ends_with(
     query: *mut HK_Query,
     field: *const c_char,
     value: *const c_char,
