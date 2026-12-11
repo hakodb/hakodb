@@ -946,6 +946,19 @@ impl QueryPlanner {
             for group in &query.or_groups {
                 if group.len() == 1 {
                     let f = &group[0];
+                    // #516: only an EXACT-key operator may use an index
+                    // lookup. `get_single_filter_scan` probes the postings
+                    // of the filter's OWN value, so for any other operator
+                    // (Contains, StartsWith, Match, MatchPrefix, Like,
+                    // EndsWith, the ordering operators, ...) the candidate
+                    // set would be the rows whose value EQUALS the pattern
+                    // - a SUBSET of the rows the operator matches, and the
+                    // residual matcher can never bring the missing rows
+                    // back. Such a group forces the candidate scan (the
+                    // planner's fallback), where the residual decides.
+                    if f.op != Operator::Eq {
+                        return None;
+                    }
                     scans.push(Self::get_single_filter_scan(
                         &query.collection,
                         &f.field,
