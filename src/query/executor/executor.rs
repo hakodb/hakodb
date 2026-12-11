@@ -545,6 +545,152 @@ impl ParallelQueryExecutor {
         })
     }
 
+    /// #526: an ambiguous Eq index plan may hide rows even when its
+    /// union is NOT empty. `numeric_alternatives` probes only the
+    /// canonical spellings of the filter value, so a stored
+    /// non-canonical spelling ("0005" for `Eq Int(5)`, "5.0" for
+    /// `Eq Float(5.0)`) is never a candidate, and the empty-union
+    /// sweep below cannot rescue a partial hit. This check enumerates
+    /// the field's ACTUAL secondary-index keys (the stored spellings,
+    /// not the theoretical ones): if any key the semantic compare
+    /// (`compare_values` Eq, the scan path's rule) would accept was
+    /// not probed by the plan, the index does not serve the row set
+    /// and the caller rewrites the plan to a verified full sweep
+    /// before any lane runs. Canonical and same-type shapes find no
+    /// extra key and keep the index path. "Probed" means: an exact
+    /// secondary key, an exact composite value, or — for a composite
+    /// range walk, whose bounds the planner expands over the same
+    /// alternatives — membership in `numeric_alternatives`. A field
+    /// probed through an index with no secondary map to enumerate
+    /// fails closed (sweep) — correct first.
+    fn index_hides_xtype_extra(plan: &QueryPlan, indexes: &IndexManager) -> bool {
+        use crate::index::index_key::{decode_scalar, IndexKey};
+        use crate::query::filter::{compare_values, Filter, Operator};
+
+        if !matches!(
+            plan.scan,
+            ScanType::SecondaryIndex { .. }
+                | ScanType::SecondaryIndexRange { .. }
+                | ScanType::CompositeIndex { .. }
+                | ScanType::CompositeIndexRange { .. }
+                | ScanType::UnionIndex { .. }
+        ) {
+            return false;
+        }
+        let ambiguous = |v: &Value| match v {
+            Value::Int(_) | Value::Float(_) => true,
+            Value::String(s) => s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok(),
+            _ => false,
+        };
+        // Positive Eq/In candidates, AND filters and OR groups alike
+        // (the empty fallback skips OR groups; a partial hit there is
+        // the same hole).
+        let mut candidates: Vec<(&str, &Value)> = Vec::new();
+        fn collect<'x>(filters: &'x [Filter], out: &mut Vec<(&'x str, &'x Value)>) {
+            for f in filters {
+                match f.op {
+                    Operator::Eq => out.push((&f.field, &f.value)),
+                    Operator::In => {
+                        if let Value::Array(vals) = &f.value {
+                            for v in vals {
+                                out.push((&f.field, v));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        collect(&plan.filters, &mut candidates);
+        for group in &plan.or_groups {
+            collect(group, &mut candidates);
+        }
+
+        for (field, value) in candidates {
+            if !ambiguous(value) {
+                continue;
+            }
+            // What the plan actually probed for this field: exact
+            // secondary keys, exact composite values, and whether a
+            // composite range walk (bounds expanded over the numeric
+            // alternatives by the planner) serves the field. A
+            // secondary RANGE walk admits no exact probed set, so
+            // alternatives do not cover it.
+            let mut probed_keys: Vec<&IndexKey> = Vec::new();
+            let mut probed_values: Vec<&Value> = Vec::new();
+            let mut composite_range = false;
+            let mut touched = false;
+            let mut stack: Vec<&ScanType> = vec![&plan.scan];
+            while let Some(scan) = stack.pop() {
+                match scan {
+                    ScanType::SecondaryIndex { field: f, value: v } if f == field => {
+                        probed_keys.push(v);
+                        touched = true;
+                    }
+                    ScanType::CompositeIndex { fields, values, .. } => {
+                        if let Some(pos) = fields.iter().position(|f| f == field) {
+                            if let Some(v) = values.get(pos) {
+                                probed_values.push(v);
+                            }
+                            touched = true;
+                        }
+                    }
+                    ScanType::SecondaryIndexRange { field: f, .. } if f == field => {
+                        touched = true;
+                    }
+                    ScanType::CompositeIndexRange { .. } => {
+                        composite_range = true;
+                        touched = true;
+                    }
+                    ScanType::UnionIndex { scans } => stack.extend(scans.iter()),
+                    _ => {}
+                }
+            }
+            let alternatives: Vec<Value> = if composite_range {
+                crate::query::planner::QueryPlanner::numeric_alternatives(value)
+            } else {
+                Vec::new()
+            };
+            let Some(sec) = indexes
+                .secondary
+                .get(&plan.collection)
+                .and_then(|m| m.get(field))
+            else {
+                // Probed through an index with no secondary map to
+                // enumerate (composite-only field, or the secondary
+                // was dropped): cannot prove exhaustiveness.
+                if touched {
+                    return true;
+                }
+                continue;
+            };
+            for key in sec.get_map().keys() {
+                // Only Int/Float/String keys can Eq-match a numeric
+                // (or numeric-string) filter under `compare_values`.
+                if !matches!(key.as_bytes().first(), Some(2..=4)) {
+                    continue;
+                }
+                if probed_keys.contains(&key) {
+                    continue;
+                }
+                let Some(decoded) = decode_scalar(key.as_bytes()) else {
+                    continue;
+                };
+                if !compare_values(&decoded, &Operator::Eq, value) {
+                    continue;
+                }
+                if probed_values.contains(&&decoded) {
+                    continue;
+                }
+                if composite_range && alternatives.contains(&decoded) {
+                    continue;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     /// Shared fast-lane gate for the raw/walk entry points: they never decode
     /// to match or sort, so unsatisfied filters/ordering are a loud error,
     /// not a silent sweep. One message (keeps the `"index-satisfied"`
@@ -677,6 +823,16 @@ impl ParallelQueryExecutor {
         if plan.cursor_window.is_some() {
             plan.scan_limit = None;
         }
+        // #526: a partial index hit can still hide cross-type rows
+        // (the union probed only canonical spellings). Rewrite to a
+        // verified sweep BEFORE any lane (residual, TopN, covering,
+        // pointer) can answer from the incomplete candidate set.
+        // No extras -> the plan rides the index unchanged.
+        if Self::index_hides_xtype_extra(&plan, indexes) {
+            plan.scan = ScanType::FullCollection;
+            plan.filters_satisfied_by_index = false;
+            plan.scan_limit = None;
+        }
         // Fused residual-filter page path.
         //
         // Eligible only when the scan is the whole ordered stream (no page was
@@ -797,7 +953,9 @@ impl ParallelQueryExecutor {
             // sweep WITH verification (flip the trust flag: the sweep
             // must re-check, the index proved nothing). Only the
             // ambiguous class pays this, and only when empty — same-type
-            // misses keep index speed. No limit pushdown on the redo
+            // misses keep index speed. (Partial hits with hidden
+            // spellings are rewritten before any lane runs, #526.)
+            // No limit pushdown on the redo
             // (verification may drop rows); downstream truncates.
             let storage = storage_arc.read().unwrap();
             keys_from_index = self.execute_single_scan(

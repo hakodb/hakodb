@@ -984,7 +984,7 @@ impl QueryPlanner {
     /// encoding the semantic compare would accept. Original first; order
     /// otherwise irrelevant (union dedups nothing â€” keys are type-tagged,
     /// so alternatives never collide).
-    fn numeric_alternatives(val: &Value) -> Vec<Value> {
+    pub(crate) fn numeric_alternatives(val: &Value) -> Vec<Value> {
         let mut out = vec![val.clone()];
         match val {
             Value::String(s) => {
@@ -1008,8 +1008,8 @@ impl QueryPlanner {
             Value::Float(f) => {
                 // String form is best-effort (float textual forms are
                 // unbounded: "4.75" vs "4.750" vs "4.75e0" all parse equal
-                // but key differently â€” a miss here falls through to the
-                // executor's empty-index sweep fallback, still correct).
+                // but key differently â€” a miss here is caught by the
+                // executor's #526 completeness guard, still correct).
                 out.push(Value::String(f.to_string()));
                 if f.is_finite() {
                     // Integral floats name an int ("4" for 4.0 â€” matches a
