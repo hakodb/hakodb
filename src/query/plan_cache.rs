@@ -232,6 +232,14 @@ fn hash_query(q: &Query, secondary_only: &HashSet<String>) -> u64 {
         .map(|field| secondary_only.contains(field))
         .unwrap_or(false);
 
+    // #517: every section gets its own marker. The sections used to
+    // hash as one flat sequence, so `filters = [f1, f2]` and
+    // `or_groups = [[f1], [f2]]` produced the SAME key: the second
+    // query reused the first query's plan and answered the first
+    // query's rows. The markers are distinct from the cursor-bound
+    // tags (0..3) below, and every section is written in order, so the
+    // byte streams of two different shapes differ.
+    4u8.hash(&mut h); // the AND filters
     for f in &q.filters {
         f.field.hash(&mut h);
         (f.op as u8).hash(&mut h);
@@ -246,7 +254,12 @@ fn hash_query(q: &Query, secondary_only: &HashSet<String>) -> u64 {
             hash_filter_value(&f.op, &f.value, &mut h);
         }
     }
+    5u8.hash(&mut h); // the OR groups
     for g in &q.or_groups {
+        // The group's own length: `[[f1, f2]]` and `[[f1], [f2]]` are
+        // different plans (a multi-filter group falls back to the full
+        // scan, single-filter groups ride the index union).
+        g.len().hash(&mut h);
         for f in g {
             f.field.hash(&mut h);
             (f.op as u8).hash(&mut h);
@@ -256,12 +269,14 @@ fn hash_query(q: &Query, secondary_only: &HashSet<String>) -> u64 {
     // The negated groups (issue #503): a query that differs only by its
     // NOT groups must not share a plan - the groups decide rows, so the
     // plan's residual flag differs.
+    6u8.hash(&mut h); // the NOT groups
     for g in &q.not_groups {
         (match g.logic {
             crate::query::filter::FilterLogic::And => 0u8,
             crate::query::filter::FilterLogic::Or => 1u8,
         })
         .hash(&mut h);
+        g.filters.len().hash(&mut h);
         for f in &g.filters {
             f.field.hash(&mut h);
             (f.op as u8).hash(&mut h);
@@ -269,8 +284,10 @@ fn hash_query(q: &Query, secondary_only: &HashSet<String>) -> u64 {
         }
     }
     // elemMatch clauses (F3): field + each sub-filter.
+    7u8.hash(&mut h); // the elemMatch clauses
     for c in &q.elem_match {
         c.field.hash(&mut h);
+        c.filters.len().hash(&mut h);
         for f in &c.filters {
             f.field.hash(&mut h);
             (f.op as u8).hash(&mut h);
