@@ -907,9 +907,20 @@ impl QueryPlanner {
         // candidates, and the OR group then rejects some of them: the page
         // comes up short (the composite-EQ route pushed one, so the page held
         // 1 row instead of 10).
-        let scan_limit = if query.or_groups.is_empty()
-            && query.not_groups.is_empty()
-            && query.elem_match.is_empty()
+        //
+        // #578: the same rule for EVERY residual-capable scan, in one place:
+        // a candidate budget may only ride a scan whose every candidate is a
+        // match. A residual matcher (the index did not answer the filters)
+        // makes the scan yield candidates, so the budget would cut the page
+        // over the CANDIDATES (the short-page bug #554 fixed on the
+        // composite prefix-order route) and the fused lane would decline the
+        // plan (the executor's veto). The per-route gates above already keep
+        // the budget off those plans; this makes the rule structural.
+        let matcher_pass = !query.or_groups.is_empty()
+            || !query.not_groups.is_empty()
+            || !query.elem_match.is_empty();
+        let scan_limit = if !matcher_pass
+            && (filters_satisfied || !crate::query::plan::residual_capable_scan(&scan))
         {
             scan_limit
         } else {

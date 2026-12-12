@@ -95,6 +95,26 @@ pub enum ScanType {
     },
 }
 
+/// #578: the scan kinds the fused residual lane can drive (the executor's
+/// `residual_scan_supported`).
+///
+/// A plan over one of these may carry a **candidate budget** only when every
+/// candidate the scan yields is a match: a residual matcher (a filter the
+/// index cannot answer) makes the scan yield candidates, so the budget would
+/// cut the page over the candidates - a short page (#554's bug class) - and
+/// the fused lane would decline the plan (the executor's veto).
+pub(crate) fn residual_capable_scan(scan: &ScanType) -> bool {
+    matches!(
+        scan,
+        ScanType::FullCollection
+            | ScanType::SortedKeys { .. }
+            | ScanType::SecondaryIndex { .. }
+            | ScanType::SecondaryIndexRange { .. }
+            | ScanType::CompositeIndex { .. }
+            | ScanType::CompositeIndexRange { .. }
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct QueryPlan {
     pub collection: String,
