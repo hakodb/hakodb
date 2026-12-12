@@ -363,10 +363,15 @@ impl QueryPlanner {
             if let Some((range_scan, order_ok)) =
                 Self::try_composite_prefix_order(query, indexes, collection_rows)
             {
-                let safe_limit = if order_ok {
+                let filters_done = Self::composite_scan_filters_satisfied(query, &range_scan, indexes);
+                // #554: the candidate budget may only be pushed into the scan
+                // when EVERY candidate is a match. A residual predicate (a
+                // filter the composite does not carry) rejects some of the
+                // candidates, so the budget would cut the page over the
+                // CANDIDATES and the residual lane would answer a short page.
+                let safe_limit = if order_ok && filters_done {
                     query.limit.map(|l| l + query.offset.unwrap_or(0))
                 } else { None };
-                let filters_done = Self::composite_scan_filters_satisfied(query, &range_scan, indexes);
                 return Self::make_plan(query, range_scan, safe_limit, order_ok, filters_done);
             }
         }
