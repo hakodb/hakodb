@@ -185,6 +185,20 @@ impl QueryPlanner {
             if matches!(filter.op, Operator::Match | Operator::MatchPrefix) && filter.field != "_time" {
                 if let Value::String(q_text) = &filter.value {
                     if indexes.fts.get(&query.collection).is_some_and(|m| m.contains_key(&filter.field)) {
+                        // #564: the candidate budget may only be pushed into
+                        // the scan when EVERY candidate is a match - that is,
+                        // when the full-text predicate is the query's ONLY
+                        // predicate (no other filter, no OR group, no
+                        // elemMatch, no NOT group). Otherwise the residual
+                        // predicate decides the matches and the scan must
+                        // yield the whole posting list.
+                        let only_predicate = query.filters.len() == 1
+                            && query.or_groups.is_empty()
+                            && query.elem_match.is_empty()
+                            && query.not_groups.is_empty();
+                        let safe_limit = if only_predicate {
+                            query.limit.map(|l| l + query.offset.unwrap_or(0))
+                        } else { None };
                         return Self::make_plan(
                             query,
                             ScanType::InvertedIndex {
@@ -192,7 +206,7 @@ impl QueryPlanner {
                                 query: q_text.clone(),
                                 prefix: filter.op == Operator::MatchPrefix,
                             },
-                            query.limit,
+                            safe_limit,
                             false,
                             false,
                         );
