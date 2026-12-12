@@ -1757,7 +1757,14 @@ impl ParallelQueryExecutor {
             && plan.or_groups.is_empty()
             && plan.elem_match.is_empty()
             && plan.not_groups.is_empty()
-            && !plan.has_cursor_bounds
+            // #407 G4: the veto is only needed when the PLAN still carries
+            // the window (the legacy pipeline applies it in PHASE 6; the
+            // fused lane does not). The index paths that bake the bounds
+            // into their walk clear it (`planner.rs`: SortedKeys,
+            // CompositeIndexRange, SecondaryIndexRange) - for those the
+            // scan is already bounded and the fused lane may cut the page
+            // over the matches.
+            && plan.cursor_window.is_none()
             && (plan.order_by.is_empty() || plan.order_by_satisfied)
             // SortedKeys applies offset inside the scan (raw rows); the fused
             // lanes apply it over matches. Keep the legacy contract there.
@@ -4534,6 +4541,30 @@ mod tests {
         });
         assert!(ParallelQueryExecutor::residual_filter_eligible(&plan));
         assert!(ParallelQueryExecutor::raw_residual_eligible(&plan));
+    }
+
+    /// #407 G4: a cursor page rides the fused lane when the SCAN carries
+    /// the bounds. The veto is only needed when the plan still carries the
+    /// window - the legacy pipeline applies it in PHASE 6, the fused lane
+    /// does not.
+    #[test]
+    fn a_cursor_page_whose_scan_carries_the_bounds_is_eligible() {
+        // The bounds ride the walk: the planner cleared the window.
+        let mut plan = residual_plan(Vec::new());
+        plan.has_cursor_bounds = true;
+        plan.cursor_window = None;
+        assert!(ParallelQueryExecutor::residual_filter_eligible(&plan));
+        assert!(ParallelQueryExecutor::raw_residual_eligible(&plan));
+
+        // The plan still carries the window (the scan cannot carry it):
+        // the fused lane must decline - it would skip the window.
+        let mut plan = residual_plan(Vec::new());
+        plan.has_cursor_bounds = true;
+        plan.cursor_window = Some(crate::query::cursor::CursorWindow {
+            start_at: Some(vec![crate::document::value::Value::Int(1)]),
+            ..Default::default()
+        });
+        assert!(!ParallelQueryExecutor::residual_filter_eligible(&plan));
     }
 
     /// #543 (study #407 G3): the index-only aggregation over a range
