@@ -2635,8 +2635,14 @@ impl ParallelQueryExecutor {
         // below reads the documents).
         // Issue #503: a NOT group cannot be answered from the index - the
         // fast path counts the postings, so it must not run with a NOT.
+        // Issue #555: an elemMatch clause is a matcher pass over the
+        // decoded element - the buckets cannot decide it either. The fast
+        // path must decline: its COUNT arm answers the collection's count
+        // and its SUM/MIN/MAX arms fold every indexed row, elemMatch or
+        // not.
         if plan.or_groups.is_empty()
             && plan.not_groups.is_empty()
+            && plan.elem_match.is_empty()
             && !index_update_in_flight(&plan)
             // #526: the fast path probes exact keys only (Step A below),
             // bypassing `plan.scan` — a distrusted numeric candidate must
