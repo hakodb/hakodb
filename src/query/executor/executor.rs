@@ -2653,7 +2653,12 @@ impl ParallelQueryExecutor {
                 // closed on the same flags as the planner's range gate.
                 match &f.op {
                     crate::query::filter::Operator::Eq => {
-                        crate::query::planner::QueryPlanner::claim_exhaustive(
+                        // #561: the fast path probes ONE exact key (the
+                        // filter's own), so the index must hold no key of
+                        // the other numeric type - the semantic compare
+                        // joins `Int` and `Float`, and those rows would
+                        // vanish from the aggregate.
+                        crate::query::planner::QueryPlanner::aggregation_eq_claim(
                             indexes,
                             &plan.collection,
                             &f.field,
