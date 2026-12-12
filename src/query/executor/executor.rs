@@ -2426,6 +2426,164 @@ impl ParallelQueryExecutor {
         None
     }
 
+    /// #543 (study #407 G3): the index-only aggregation over a **range**
+    /// filter on the aggregate's own field.
+    ///
+    /// The secondary index's posting lists ARE the buckets: a `Gte` filter
+    /// on `score` selects the buckets whose key is in the range, and
+    /// `Sum`/`Avg`/`Min`/`Max` over `score` folds exactly those buckets -
+    /// no document is read.
+    ///
+    /// The safety rule: the index's key domain is **type-tagged**, but the
+    /// scan's truth is the **semantic** comparison (`compare_values`),
+    /// which bridges the types (`Int(60)` matches `String("60")`,
+    /// `Bool(true)` matches `Int(1)`, `Int(7)` orders against `Float(7.5)`).
+    /// So the helper answers only the one domain where the two orders
+    /// agree exactly: an **Int** field with an **Int** bound. The order
+    /// bytes group the keys by their type tag, so the map's first and last
+    /// key carry the Int tag iff every key does; anything else (a Float
+    /// field - the IEEE *total* order puts NaN above every number and
+    /// `-0.0` below `0.0`, while the scan's *partial* order says they are
+    /// equal - a String, a Bool, a mixed field) declines, and the sweep
+    /// below answers.
+    ///
+    /// `None` means "this shape is not mine" (the caller keeps the legacy
+    /// path). It never means "the answer is unknown".
+    fn range_aggregation(
+        indexes: &IndexManager,
+        plan: &QueryPlan,
+        ops: &[AggregateOp],
+    ) -> Option<HashMap<String, f64>> {
+        use crate::index::index_key::{decode_scalar_as_f64, encode_scalar, IndexKey};
+        use crate::query::filter::Operator;
+        use std::ops::Bound;
+
+        // The index key's type tag for an Int (`encode_scalar`).
+        const TAG_INT: u8 = 2;
+
+        // One op, one filter. A range on another field than the aggregate
+        // needs a posting-list intersection - a different job (#407 G3
+        // keeps it out of the first step).
+        if ops.len() != 1 || plan.filters.len() != 1 {
+            return None;
+        }
+        // The sweep below answers a MATCH set; a limit, an offset or a
+        // cursor window cuts it to a PAGE. The index's range is the whole
+        // range, so a paged query is not this shape.
+        if plan.limit.is_some()
+            || plan.offset.is_some()
+            || plan.scan_limit.is_some()
+            || plan.has_cursor_bounds
+        {
+            return None;
+        }
+        // The `id` / `_time` pseudo-fields have their own matcher rules
+        // (the header, not the body), so the index's buckets are not
+        // their truth. An elemMatch clause is a matcher pass over the
+        // decoded element - the buckets cannot decide it.
+        if !plan.elem_match.is_empty() {
+            return None;
+        }
+        let filter = &plan.filters[0];
+        if !matches!(
+            filter.op,
+            Operator::Gt | Operator::Gte | Operator::Lt | Operator::Lte
+        ) {
+            return None;
+        }
+        if filter.field == "id" || filter.field == "_time" {
+            return None;
+        }
+        let op = &ops[0];
+        let target_field = match op {
+            AggregateOp::Count => filter.field.as_str(),
+            AggregateOp::Sum(f) | AggregateOp::Avg(f) | AggregateOp::Min(f) | AggregateOp::Max(f) => {
+                f.as_str()
+            }
+        };
+        if target_field != filter.field.as_str() {
+            return None;
+        }
+        // The bound must be an Int: the semantic comparison of an Int
+        // against anything else is a bridge, and the index's range is not.
+        if !matches!(filter.value, crate::document::value::Value::Int(_)) {
+            return None;
+        }
+
+        let index = indexes
+            .secondary
+            .get(&plan.collection)?
+            .get(filter.field.as_str())?;
+        let map = index.get_map();
+
+        // The type-homogeneity rule (see the doc comment): every key of the
+        // field must be an Int. The order bytes group the keys by their
+        // type tag, so the first and the last tag agree iff the whole map
+        // is one type.
+        let first_tag = *map.keys().next()?.as_bytes().first()?;
+        let last_tag = *map.keys().next_back()?.as_bytes().first()?;
+        if first_tag != TAG_INT || last_tag != TAG_INT {
+            return None;
+        }
+
+        // The bounds in the index's key domain (the same domain the
+        // planner's range pushdown uses).
+        let key = IndexKey::from(encode_scalar(&filter.value));
+        let (start, end): (Bound<IndexKey>, Bound<IndexKey>) = match filter.op {
+            Operator::Gt => (Bound::Excluded(key.clone()), Bound::Unbounded),
+            Operator::Gte => (Bound::Included(key.clone()), Bound::Unbounded),
+            Operator::Lt => (Bound::Unbounded, Bound::Excluded(key.clone())),
+            Operator::Lte => (Bound::Unbounded, Bound::Included(key)),
+            _ => return None,
+        };
+
+        // The fold over the buckets in the range. Every key is an Int, so
+        // every row in the range is a numeric row: the count, the sum and
+        // the min/max all fold the same set.
+        let mut count = 0f64;
+        let mut sum = 0f64;
+        let mut best: Option<f64> = None;
+        for (k, ids) in map.range((start, end)) {
+            // The key is an Int (the homogeneity rule above), so the
+            // decoder always reads one; a malformed key declines the whole
+            // shape (the sweep below answers).
+            let v = decode_scalar_as_f64(k.as_bytes())?;
+            let n = ids.len() as f64;
+            count += n;
+            sum += v * n;
+            match op {
+                AggregateOp::Min(_) => best = Some(best.map_or(v, |b: f64| b.min(v))),
+                AggregateOp::Max(_) => best = Some(best.map_or(v, |b: f64| b.max(v))),
+                _ => {}
+            }
+        }
+
+        let mut res = HashMap::new();
+        match op {
+            AggregateOp::Count => {
+                res.insert("count".to_string(), count);
+            }
+            AggregateOp::Sum(_) => {
+                res.insert(format!("sum_{}", target_field), sum);
+            }
+            AggregateOp::Avg(_) => {
+                let avg = if count > 0.0 { sum / count } else { 0.0 };
+                res.insert(format!("avg_{}", target_field), avg);
+            }
+            AggregateOp::Min(_) => {
+                if let Some(v) = best {
+                    res.insert(format!("min_{}", target_field), v);
+                }
+            }
+            AggregateOp::Max(_) => {
+                if let Some(v) = best {
+                    res.insert(format!("max_{}", target_field), v);
+                }
+            }
+        }
+        Some(res)
+    }
+
     pub fn execute_aggregation(
         &self,
         storage_arc: Arc<RwLock<StorageEngine>>,
@@ -2449,6 +2607,14 @@ impl ParallelQueryExecutor {
             && plan.not_groups.is_empty()
             && !index_update_in_flight(&plan)
         {
+            // #543 (G3): a range filter on the aggregate's own field -
+            // the posting lists in the range are the buckets the aggregate
+            // folds. The helper declines every other shape (and every
+            // shape the index cannot answer exactly), so the legacy path
+            // below keeps them.
+            if let Some(res) = Self::range_aggregation(indexes, &plan, ops) {
+                return Ok(res);
+            }
             // Determine if the operation is eligible for RAM-only execution
             let mut filter_ids: Option<hashbrown::HashSet<std::sync::Arc<str>>> = None;
             let mut can_use_fast_path = true;
@@ -4368,6 +4534,192 @@ mod tests {
         });
         assert!(ParallelQueryExecutor::residual_filter_eligible(&plan));
         assert!(ParallelQueryExecutor::raw_residual_eligible(&plan));
+    }
+
+    /// #543 (study #407 G3): the index-only aggregation over a range
+    /// filter - and the safety rule that keeps it exact.
+    ///
+    /// The plan is the shape the helper owns: one range filter on the
+    /// aggregate's own field.
+    fn range_plan(field: &str, op: Operator, value: crate::document::value::Value) -> QueryPlan {
+        let mut plan = residual_plan(Vec::new());
+        plan.filters.clear();
+        plan.filters.push(Filter {
+            field: field.into(),
+            op,
+            value,
+        });
+        // The lane's shape is a WHOLE range: no page, no window.
+        plan.limit = None;
+        plan.offset = None;
+        plan.scan_limit = None;
+        plan
+    }
+
+    /// The index with `n` = 10, 20, 30 (one bucket each).
+    fn range_index() -> crate::index::manager::IndexManager {
+        let mut idx = crate::index::manager::IndexManager::default();
+        idx.create_secondary_index("records", "n");
+        for (doc, n) in [("a", 10i64), ("b", 20), ("c", 30)] {
+            let key = crate::index::index_key::IndexKey::from(
+                crate::index::index_key::encode_scalar(&crate::document::value::Value::Int(n)),
+            );
+            let sec = idx.secondary.get_mut("records").unwrap().get_mut("n").unwrap();
+            sec.insert(key, doc.to_string());
+        }
+        idx
+    }
+
+    /// The helper answers the range shape: the buckets in the range are the
+    /// answer, with no document read.
+    #[test]
+    fn the_range_aggregation_answers_the_range_shape() {
+        let idx = range_index();
+        let plan = range_plan(
+            "n",
+            Operator::Gte,
+            crate::document::value::Value::Int(20),
+        );
+        let res = ParallelQueryExecutor::range_aggregation(
+            &idx,
+            &plan,
+            &[crate::query::query::AggregateOp::Sum("n".into())],
+        )
+        .expect("the range shape is the helper's");
+        assert_eq!(res["sum_n"], 50.0); // 20 + 30
+        let count = ParallelQueryExecutor::range_aggregation(
+            &idx,
+            &plan,
+            &[crate::query::query::AggregateOp::Count],
+        )
+        .expect("the range shape is the helper's");
+        assert_eq!(count["count"], 2.0);
+    }
+
+    /// The lane FIRES: an empty storage with the index's postings answers
+    /// the aggregate from the index. The sweep below would answer 0 (it
+    /// reads the documents - there are none), so the answer proves the
+    /// index-only path ran.
+    #[test]
+    fn the_range_aggregation_answers_without_reading_the_documents() {
+        let dir = std::env::temp_dir().join(format!(
+            "hako-range-agg-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = crate::config::HakoConfig {
+            durability_mode: crate::config::DurabilityMode::Manual,
+            ..Default::default()
+        };
+        let storage = std::sync::Arc::new(std::sync::RwLock::new(
+            crate::storage::engine::StorageEngine::open(
+                &dir,
+                &cfg,
+                "records".into(),
+                None,
+            )
+            .expect("storage"),
+        ));
+        let idx = range_index();
+        let plan = range_plan(
+            "n",
+            Operator::Gte,
+            crate::document::value::Value::Int(20),
+        );
+        let res = ParallelQueryExecutor::new(2)
+            .execute_aggregation(
+                storage,
+                &idx,
+                plan,
+                &[crate::query::query::AggregateOp::Sum("n".into())],
+            )
+            .expect("aggregate");
+        assert_eq!(res["sum_n"], 50.0); // 20 + 30 - the index's answer
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The safety rule: a field that holds a key of another type is not
+    /// the helper's - the semantic comparison bridges the types, so the
+    /// index's range could miss a row the scan matches.
+    #[test]
+    fn the_range_aggregation_declines_a_mixed_type_field() {
+        let mut idx = range_index();
+        let key = crate::index::index_key::IndexKey::from(
+            crate::index::index_key::encode_scalar(&crate::document::value::Value::String("40".into())),
+        );
+        let sec = idx.secondary.get_mut("records").unwrap().get_mut("n").unwrap();
+        sec.insert(key, "d".to_string());
+
+        let plan = range_plan(
+            "n",
+            Operator::Gte,
+            crate::document::value::Value::Int(20),
+        );
+        assert!(
+            ParallelQueryExecutor::range_aggregation(
+                &idx,
+                &plan,
+                &[crate::query::query::AggregateOp::Count],
+            )
+            .is_none(),
+            "a mixed-type field must fall back to the scan"
+        );
+    }
+
+    /// The safety rule, the other way: a Float field is not the helper's
+    /// either - the index's Float order is the IEEE TOTAL order (NaN above
+    /// every number, `-0.0` below `0.0`) while the scan's is the partial
+    /// order (`-0.0 == 0.0`, NaN matches nothing).
+    #[test]
+    fn the_range_aggregation_declines_a_float_field() {
+        let mut idx = crate::index::manager::IndexManager::default();
+        idx.create_secondary_index("records", "n");
+        for (doc, v) in [("a", 10.0f64), ("b", 20.0)] {
+            let key = crate::index::index_key::IndexKey::from(
+                crate::index::index_key::encode_scalar(&crate::document::value::Value::Float(v)),
+            );
+            let sec = idx.secondary.get_mut("records").unwrap().get_mut("n").unwrap();
+            sec.insert(key, doc.to_string());
+        }
+        let plan = range_plan(
+            "n",
+            Operator::Gte,
+            crate::document::value::Value::Int(20),
+        );
+        assert!(
+            ParallelQueryExecutor::range_aggregation(
+                &idx,
+                &plan,
+                &[crate::query::query::AggregateOp::Count],
+            )
+            .is_none(),
+            "a Float field must fall back to the scan"
+        );
+    }
+
+    /// A paged query is not the helper's shape: the sweep below answers a
+    /// PAGE (the limit cuts the match set), the index's range is the whole
+    /// range.
+    #[test]
+    fn the_range_aggregation_declines_a_paged_query() {
+        let idx = range_index();
+        let mut plan = range_plan(
+            "n",
+            Operator::Gte,
+            crate::document::value::Value::Int(20),
+        );
+        plan.limit = Some(1);
+        assert!(
+            ParallelQueryExecutor::range_aggregation(
+                &idx,
+                &plan,
+                &[crate::query::query::AggregateOp::Count],
+            )
+            .is_none(),
+            "a limited query must fall back to the sweep"
+        );
     }
 
     /// Without a byte-safe `Eq` conjunct there is nothing for the byte
