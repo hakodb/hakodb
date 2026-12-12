@@ -393,7 +393,7 @@ pub fn compare_values(a: &Value, op: &Operator, b: &Value) -> bool {
 }
 
 #[inline]
-fn parse_bool_like(input: &str) -> Option<bool> {
+pub(crate) fn parse_bool_like(input: &str) -> Option<bool> {
     match input.trim().to_ascii_lowercase().as_str() {
         "true" => Some(true),
         "false" => Some(false),
