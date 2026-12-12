@@ -112,6 +112,11 @@ At-rest encryption and sync-time plaintext are **independent**: an encrypted col
 
 Rule: one room needs the **same** `encryption_key` on every sharing node (`encrypted_cols`, server uses `<prefix>_<collection>` storage names). There is intentionally **no override flag**.
 
+## Contributing
+
+The working agreement for a contribution — one issue, one effort, one PR, one
+measurement — is in [contributions.md](contributions.md).
+
 ## License
 
 MIT — see [LICENSE-MIT](LICENSE-MIT). Full history in [CHANGELOG](CHANGELOG.md).
