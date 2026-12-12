@@ -901,7 +901,16 @@ impl QueryPlanner {
         // the NOT would have kept (the scan yields candidates, not matches).
         // Issue #508: an elemMatch clause is a matcher pass for the same
         // reason - the element check runs on the candidates the scan yields.
-        let scan_limit = if query.not_groups.is_empty() && query.elem_match.is_empty() {
+        // Issue #582: an OR group is a matcher pass too - no index can answer
+        // an OR, so the plan stays residual and the scan yields CANDIDATES.
+        // A candidate budget pushed into such a scan cuts the page over the
+        // candidates, and the OR group then rejects some of them: the page
+        // comes up short (the composite-EQ route pushed one, so the page held
+        // 1 row instead of 10).
+        let scan_limit = if query.or_groups.is_empty()
+            && query.not_groups.is_empty()
+            && query.elem_match.is_empty()
+        {
             scan_limit
         } else {
             None
