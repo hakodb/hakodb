@@ -793,7 +793,10 @@ impl ParallelQueryExecutor {
             // sweep WITH verification (flip the trust flag: the sweep
             // must re-check, the index proved nothing). Only the
             // ambiguous class pays this, and only when empty — same-type
-            // misses keep index speed. No limit pushdown on the redo
+            // misses keep index speed. (Partial hits with hidden
+            // spellings never reach here: the planner fails closed
+            // on the field flags before any index claim, #526.)
+            // No limit pushdown on the redo
             // (verification may drop rows); downstream truncates.
             let storage = storage_arc.read().unwrap();
             keys_from_index = self.execute_single_scan(
@@ -2613,6 +2616,38 @@ impl ParallelQueryExecutor {
         if plan.or_groups.is_empty()
             && plan.not_groups.is_empty()
             && !index_update_in_flight(&plan)
+            // #526: the fast path probes exact keys only (Step A below),
+            // bypassing `plan.scan` — a distrusted numeric candidate must
+            // take the document sweep, or cross-type spellings vanish
+            // from the count. The planner's flag check, reused here.
+            && plan.filters.iter().all(|f| {
+                // #548: range claims (the #543 range lane below) fail
+                // closed on the same flags as the planner's range gate.
+                match &f.op {
+                    crate::query::filter::Operator::Eq => {
+                        crate::query::planner::QueryPlanner::claim_exhaustive(
+                            indexes,
+                            &plan.collection,
+                            &f.field,
+                            &f.value,
+                        )
+                    }
+                    crate::query::filter::Operator::Gt
+                    | crate::query::filter::Operator::Gte
+                    | crate::query::filter::Operator::Lt
+                    | crate::query::filter::Operator::Lte
+                    | crate::query::filter::Operator::Between => {
+                        crate::query::planner::QueryPlanner::range_claim_exhaustive(
+                            indexes,
+                            &plan.collection,
+                            &f.field,
+                            &f.op,
+                            &f.value,
+                        )
+                    }
+                    _ => true,
+                }
+            })
         {
             // #543 (G3): a range filter on the aggregate's own field -
             // the posting lists in the range are the buckets the aggregate
