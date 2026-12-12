@@ -1109,6 +1109,12 @@ impl QueryPlanner {
     /// rows vanish from the aggregate. (The ordinary query lane probes
     /// every canonical alternative instead - the union - and is
     /// unaffected.)
+    ///
+    /// #570: the same hole, the numeric **String** spelling: the compare
+    /// parses a numeric String, and the union probes that spelling too -
+    /// the fast path does not, so a stored `String("5")` vanishes from
+    /// the aggregate of an `Eq Int(5)` filter (and an `Eq String("5")`
+    /// filter misses the stored `Int(5)`).
     pub(crate) fn aggregation_eq_claim(
         indexes: &IndexManager,
         collection: &str,
@@ -1122,8 +1128,15 @@ impl QueryPlanner {
             return true;
         };
         match value {
-            Value::Int(_) => !sec.has_float_key(),
-            Value::Float(_) => !sec.has_int_key(),
+            // #561: the other numeric type; #570: the numeric String.
+            Value::Int(_) => !sec.has_float_key() && !sec.has_numeric_string(),
+            Value::Float(_) => !sec.has_int_key() && !sec.has_numeric_string(),
+            // #570: a numeric String candidate. The compare parses it, so
+            // the stored numeric rows match it too - and the union probes
+            // them (the fast path does not).
+            Value::String(s) if s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok() => {
+                !sec.has_int_key() && !sec.has_float_key()
+            }
             _ => true,
         }
     }
