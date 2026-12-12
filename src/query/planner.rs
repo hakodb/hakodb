@@ -291,11 +291,15 @@ impl QueryPlanner {
             }
         }
 
-        // #526: fail closed at plan level for the ambiguous numeric
-        // class. `numeric_alternatives` probes only canonical spellings,
-        // so an exact-key index claim (secondary union, composite prefix)
-        // can hide a row stored under a non-canonical spelling ("0005"
-        // for `Eq Int(5)`) or a Bool the bridge accepts (`Eq Int(1)`).
+        // #526/#542/#548: fail closed at plan level for the ambiguous
+        // numeric class. `numeric_alternatives` probes only canonical
+        // spellings, so an exact-key index claim (secondary union,
+        // composite prefix) can hide a row stored under a
+        // non-canonical spelling ("0005" for `Eq Int(5)`) or a Bool
+        // the bridge accepts (`Eq Int(1)`, `Eq String("true")`); and a
+        // RANGE claim over an Int/Float bound disagrees with the
+        // bridged compare on Bool/numeric-String rows in both
+        // directions (#548) — same flags, same sweep.
         // The per-field flags on the secondary index prove exhaustiveness
         // in O(1); when they cannot, the whole query takes the verified
         // sweep this fallback builds — ORDER BY and cursor semantics come
@@ -1009,10 +1013,12 @@ impl QueryPlanner {
     /// spellings of the number that are not the canonical rendering
     /// (the canonical one IS probed), and — for `Int(0/1)` only,
     /// via the bool bridge in `compare_values` — Bools. A Float candidate
-    /// can never match a Bool (the type-weight fallback decides), and a
-    /// String candidate is lexical against stored Strings while its
-    /// Int/Float alternatives are probed exactly, so neither needs a
-    /// flag. No secondary map means no flags to trust: fail closed.
+    /// can never match a Bool (the type-weight fallback decides); a
+    /// numeric String candidate is lexical against stored Strings while
+    /// its Int/Float alternatives are probed exactly. A bool-like String
+    /// candidate ("true"/"false", #542) keeps stored Bool rows the scan
+    /// accepts but no exact key probes — gated on `has_bool_key`.
+    /// No secondary map means no flags to trust: fail closed.
     pub(crate) fn claim_exhaustive(
         indexes: &IndexManager,
         collection: &str,
@@ -1028,13 +1034,99 @@ impl QueryPlanner {
                 !s.has_noncanonical_numeric_string() && !((*i == 0 || *i == 1) && s.has_bool_key())
             }),
             Value::Float(_) => sec.is_some_and(|s| !s.has_noncanonical_numeric_string()),
+            Value::String(s) if crate::query::filter::parse_bool_like(s).is_some() => {
+                sec.is_some_and(|s| !s.has_bool_key())
+            }
             _ => true,
         }
     }
 
-    /// #526: does any Eq/In candidate (AND filters or OR groups) fall in
-    /// the ambiguous numeric class and fail `claim_exhaustive`? Shared by
-    /// the planner pre-check and the plan-cache validity recheck (a flag
+    /// #548: can a RANGE claim with this bound serve the row set? The
+    /// tagged key order (Bool < Int < Float < String) disagrees with the
+    /// bridged semantic compare in both directions: any numeric String
+    /// (canonical included — e.g. stored `"4"` against `score < 5`) can
+    /// be wrongly kept or dropped, and a stored Bool (as 0/1) diverges
+    /// exactly when the bound crosses its bridge value. Distrusted
+    /// fields fail closed to the sweep, same as the Eq gate.
+    /// ponytail: String BOUNDS stay trusted here — a range over a
+    /// String bound on an Int/Float/Bool-holding field has the
+    /// symmetric hole; ceiling accepted until a sibling issue scopes
+    /// it (needs has_int/has_float flags). Non-numeric bounds never
+    /// reach the numeric arms, so they are not this class.
+    ///
+    /// No secondary map → trusted: the claiming path this gate guards
+    /// (`SecondaryIndexRange` with `filters_empty`) exists only when a
+    /// secondary index does; composite-only range claims keep their
+    /// pre-existing semantics (pinned by the composite-range contract
+    /// tests). Composite-tree cross-type flags are the sibling scope
+    /// (the Eq gate already fails composite-only closed; ranges do
+    /// not, because composite range serving is itself the contract).
+    pub(crate) fn range_claim_exhaustive(
+        indexes: &IndexManager,
+        collection: &str,
+        field: &str,
+        op: &Operator,
+        value: &Value,
+    ) -> bool {
+        fn bound_ok(sec: &crate::index::secondary_index::SecondaryIndex, op: &Operator, b: f64) -> bool {
+            if sec.has_numeric_string() {
+                return false;
+            }
+            if sec.has_bool_key() {
+                // Bool rows read as 0/1 semantically but sort before
+                // every Int key: the tagged verdict diverges exactly
+                // when the bridge value (1 for true, 0 for false)
+                // crosses the bound differently than group position.
+                let risk = match op {
+                    Operator::Gt => b < 1.0,
+                    Operator::Gte => b <= 1.0,
+                    Operator::Lt => b <= 1.0,
+                    Operator::Lte => b < 1.0,
+                    _ => false,
+                };
+                if risk {
+                    return false;
+                }
+            }
+            true
+        }
+        let sec = indexes
+            .secondary
+            .get(collection)
+            .and_then(|m| m.get(field));
+        let Some(sec) = sec else { return true };
+        match op {
+            Operator::Between => match value {
+                Value::Array(bounds) if bounds.len() == 2 => {
+                    let num = |v: &Value| match v {
+                        Value::Int(i) => Some(*i as f64),
+                        Value::Float(f) => Some(*f),
+                        _ => None,
+                    };
+                    match (num(&bounds[0]), num(&bounds[1])) {
+                        (Some(lo), Some(hi)) => {
+                            bound_ok(sec, &Operator::Gte, lo) && bound_ok(sec, &Operator::Lte, hi)
+                        }
+                        _ => true,
+                    }
+                }
+                _ => true,
+            },
+            _ => {
+                let b = match value {
+                    Value::Int(i) => *i as f64,
+                    Value::Float(f) => *f,
+                    _ => return true,
+                };
+                bound_ok(sec, op, b)
+            }
+        }
+    }
+
+    /// #526/#542/#548: does any candidate (AND filters or OR groups)
+    /// fall in a class an exact-key or range index claim can hide rows
+    /// for, and fail the matching exhaustiveness check? Shared by the
+    /// planner pre-check and the plan-cache validity recheck (a flag
     /// that flips after a plan was cached must replan, not serve the
     /// stale union).
     pub(crate) fn ambiguous_distrusted(
@@ -1043,19 +1135,27 @@ impl QueryPlanner {
         filters: &[Filter],
         or_groups: &[Vec<Filter>],
     ) -> bool {
+        fn exact_risky(v: &Value) -> bool {
+            matches!(v, Value::Int(_) | Value::Float(_))
+                || matches!(v, Value::String(s) if crate::query::filter::parse_bool_like(s).is_some())
+        }
         let check = |field: &str, op: &Operator, value: &Value| -> bool {
             match op {
                 Operator::Eq => {
-                    matches!(value, Value::Int(_) | Value::Float(_))
+                    exact_risky(value)
                         && !Self::claim_exhaustive(indexes, collection, field, value)
                 }
                 Operator::In => match value {
                     Value::Array(vals) => vals.iter().any(|v| {
-                        matches!(v, Value::Int(_) | Value::Float(_))
+                        exact_risky(v)
                             && !Self::claim_exhaustive(indexes, collection, field, v)
                     }),
                     _ => false,
                 },
+                Operator::Gt | Operator::Gte | Operator::Lt | Operator::Lte | Operator::Between => {
+                    matches!(value, Value::Int(_) | Value::Float(_) | Value::Array(_))
+                        && !Self::range_claim_exhaustive(indexes, collection, field, op, value)
+                }
                 _ => false,
             }
         };

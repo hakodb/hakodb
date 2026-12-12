@@ -385,6 +385,111 @@ fn composite_only_ambiguous_matches_scan() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Shared seed for the range/bool-like shapes: one row per stored type.
+fn seed_mixed_scores(db: &Hako) {
+    let rows: [(&str, Value); 5] = [
+        ("b1", Value::Bool(true)),
+        ("s4", Value::String("4".into())),
+        ("s0005", Value::String("0005".into())),
+        ("i3", Value::Int(3)),
+        ("i7", Value::Int(7)),
+    ];
+    let mut batch = Vec::new();
+    for (id, score) in rows {
+        let mut d = HakoDoc::default();
+        d.insert("score", score);
+        batch.push(BatchMutation::Put {
+            collection: "recs".into(),
+            doc_id: id.into(),
+            doc: d,
+        });
+    }
+    db.write_batch(batch).expect("seed");
+    wait_quiescent(db);
+}
+
+/// #548: a range filter over an Int bound claims the tagged index range
+/// (`filters_empty`), but the scan's bridged compare disagrees on Bool
+/// and numeric-String rows in both directions. ORDER BY on the field
+/// is what rides the claiming range plan.
+#[test]
+fn range_bounds_match_scan_despite_bridge_types() {
+    let (ds, scan) = {
+        let dir = tmp("range548-scan");
+        let db = open_db(&dir);
+        seed_mixed_scores(&db);
+        (dir, db)
+    };
+    let (di, idx) = {
+        let dir = tmp("range548-idx");
+        let db = open_db(&dir);
+        seed_mixed_scores(&db);
+        db.create_index("recs", "score").expect("index");
+        wait_quiescent(&db);
+        (dir, db)
+    };
+
+    let cases: [(Operator, Value, Vec<&str>); 4] = [
+        // Bool(true) reads as 1 > 0 for the scan; the Bool group sorts
+        // before Int(0), so the tagged range drops it.
+        (Operator::Gt, Value::Int(0), vec!["b1", "i3", "i7", "s0005", "s4"]),
+        // 1 < 1 is false for the scan; the tagged range keeps the Bool group.
+        (Operator::Lt, Value::Int(1), vec![]),
+        // "4" reads as 4 < 5; the String group sorts after Int(5), dropped.
+        (Operator::Lt, Value::Int(5), vec!["b1", "i3", "s4"]),
+        // "0005" reads as 5, not > 5; the whole String group is inside.
+        (Operator::Gt, Value::Int(5), vec!["i7"]),
+    ];
+    for (op, bound, expected) in cases {
+        let q = || {
+            Query::new("recs")
+                .where_filter("score", op, bound.clone())
+                .order_by("score", true)
+        };
+        let mut truth: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+        truth.sort();
+        assert_eq!(
+            ids(&scan, q()),
+            truth,
+            "scan truth changed for {op:?} {bound:?} (test seed wrong)"
+        );
+        assert_eq!(
+            ids(&idx, q()),
+            truth,
+            "indexed range {op:?} {bound:?} must match the scan (the #548 hole)"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&ds);
+    let _ = std::fs::remove_dir_all(&di);
+}
+
+/// #542 (bool-like String): `Eq String("true")` keeps a stored
+/// `Bool(true)` under the scan's bridge rule; the exact-key claim
+/// probes only the String spelling and misses it.
+#[test]
+fn bool_like_string_eq_matches_scan() {
+    let (di, idx) = {
+        let dir = tmp("boollike-idx");
+        let db = open_db(&dir);
+        seed_mixed_scores(&db);
+        db.create_index("recs", "score").expect("index");
+        wait_quiescent(&db);
+        (dir, db)
+    };
+    let q = || {
+        Query::new("recs")
+            .where_filter("score", Operator::Eq, Value::String("true".into()))
+            .order_by("score", true)
+    };
+    assert_eq!(
+        ids(&idx, q()),
+        vec!["b1"],
+        "Eq String(\"true\") must keep the Bool(true) row (the bridge)"
+    );
+    let _ = std::fs::remove_dir_all(&di);
+}
+
 #[test]
 fn string_filter_stays_lexical_with_index() {
     // String vs String Eq is lexical in the scan semantics: "5" must NOT

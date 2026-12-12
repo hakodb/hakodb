@@ -2621,13 +2621,32 @@ impl ParallelQueryExecutor {
             // take the document sweep, or cross-type spellings vanish
             // from the count. The planner's flag check, reused here.
             && plan.filters.iter().all(|f| {
-                f.op != crate::query::filter::Operator::Eq
-                    || crate::query::planner::QueryPlanner::claim_exhaustive(
-                        indexes,
-                        &plan.collection,
-                        &f.field,
-                        &f.value,
-                    )
+                // #548: range claims (the #543 range lane below) fail
+                // closed on the same flags as the planner's range gate.
+                match &f.op {
+                    crate::query::filter::Operator::Eq => {
+                        crate::query::planner::QueryPlanner::claim_exhaustive(
+                            indexes,
+                            &plan.collection,
+                            &f.field,
+                            &f.value,
+                        )
+                    }
+                    crate::query::filter::Operator::Gt
+                    | crate::query::filter::Operator::Gte
+                    | crate::query::filter::Operator::Lt
+                    | crate::query::filter::Operator::Lte
+                    | crate::query::filter::Operator::Between => {
+                        crate::query::planner::QueryPlanner::range_claim_exhaustive(
+                            indexes,
+                            &plan.collection,
+                            &f.field,
+                            &f.op,
+                            &f.value,
+                        )
+                    }
+                    _ => true,
+                }
             })
         {
             // #543 (G3): a range filter on the aggregate's own field -
