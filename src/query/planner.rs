@@ -1100,6 +1100,34 @@ impl QueryPlanner {
         }
     }
 
+    /// #561: the aggregation fast path's own exhaustiveness claim.
+    ///
+    /// The fast path probes **one** exact key - the filter's own - and
+    /// folds that posting list, while the semantic compare joins `Int`
+    /// and `Float`: a stored `Float(5.0)` matches an `Eq Int(5)` filter.
+    /// So the field must hold no key of the OTHER numeric type, or those
+    /// rows vanish from the aggregate. (The ordinary query lane probes
+    /// every canonical alternative instead - the union - and is
+    /// unaffected.)
+    pub(crate) fn aggregation_eq_claim(
+        indexes: &IndexManager,
+        collection: &str,
+        field: &str,
+        value: &Value,
+    ) -> bool {
+        if !Self::claim_exhaustive(indexes, collection, field, value) {
+            return false;
+        }
+        let Some(sec) = indexes.secondary.get(collection).and_then(|m| m.get(field)) else {
+            return true;
+        };
+        match value {
+            Value::Int(_) => !sec.has_float_key(),
+            Value::Float(_) => !sec.has_int_key(),
+            _ => true,
+        }
+    }
+
     /// #548: can a RANGE claim with this bound serve the row set? The
     /// tagged key order (Bool < Int < Float < String) disagrees with the
     /// bridged semantic compare in both directions: any numeric String
