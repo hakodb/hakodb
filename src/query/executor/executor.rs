@@ -573,6 +573,20 @@ impl ParallelQueryExecutor {
         Ok(())
     }
 
+    /// True when **every row the scan yields is a match**: the index
+    /// answered every predicate and no matcher pass rides the plan.
+    ///
+    /// The offset may then skip the scan's own prefix (the deep-offset fast
+    /// path). A residual matcher (a `NOT` group, an `elemMatch`) makes the
+    /// scan yield **candidates**, so the offset must cut over the **matches**
+    /// instead - the scan may not skip anything (#553).
+    fn scan_rows_are_matches(plan: &QueryPlan) -> bool {
+        plan.filters_satisfied_by_index
+            && plan.or_groups.is_empty()
+            && plan.elem_match.is_empty()
+            && plan.not_groups.is_empty()
+    }
+
     pub fn new(workers: usize) -> Self {
         Self {
             workers: workers.max(1),
@@ -690,7 +704,15 @@ impl ParallelQueryExecutor {
         // Offset pushdown: for order-satisfied, index-satisfied bounded range
         // scans, skip the offset while walking the range so only page pointers
         // are cloned. All other scans keep the historical post-skip contract.
+        // #553: the SortedKeys scan applies the offset inside its own walk
+        // (over the RAW rows). That is the same offset only when every
+        // scanned row is a match: a residual matcher (a NOT group, an
+        // elemMatch) makes the scan yield candidates, and the offset must cut
+        // over the MATCHES instead.
         let mut offset_to_apply_later = match plan.scan {
+            ScanType::SortedKeys { .. } if !Self::scan_rows_are_matches(&plan) => {
+                plan.offset.unwrap_or(0)
+            }
             ScanType::SortedKeys { .. } => 0,
             _ => plan.offset.unwrap_or(0),
         };
@@ -3298,7 +3320,12 @@ impl ParallelQueryExecutor {
         // scans can skip the offset while walking the range. Otherwise the
         // projected lane materialised every skipped prefix entry and then
         // drained it — pure work for a page the caller never sees.
+        // #553: same rule as the decoded lane - the SortedKeys scan may skip
+        // its own prefix only when every row it yields is a match.
         let mut offset_to_apply_later = match plan.scan {
+            ScanType::SortedKeys { .. } if !Self::scan_rows_are_matches(&plan) => {
+                plan.offset.unwrap_or(0)
+            }
             ScanType::SortedKeys { .. } => 0,
             _ => plan.offset.unwrap_or(0),
         };
@@ -3674,6 +3701,12 @@ impl ParallelQueryExecutor {
                 if total == 0 {
                     return Ok(Vec::new());
                 }
+                // #553: the offset may skip RAW sorted keys only when every
+                // row the scan yields is a match. A residual matcher (a NOT
+                // group, an elemMatch) makes the scan yield candidates: the
+                // offset must cut over the matches, so the scan starts at
+                // the anchor and the caller applies the offset.
+                let raw_offset = if Self::scan_rows_are_matches(plan) { offset } else { None };
                 // Descending, optional upper cursor bound (planner
                 // guarantee): binary-search the anchor, walk backward —
                 // O(log N + limit), no sort pass needed.
@@ -3681,7 +3714,7 @@ impl ParallelQueryExecutor {
                     let (start, end) = match storage.sorted_key_range_reverse(
                         start_key.as_deref(),
                         *start_exclusive,
-                        offset,
+                        raw_offset,
                         limit,
                     ) {
                         Some(r) => r,
@@ -3703,7 +3736,7 @@ impl ParallelQueryExecutor {
                 let (start_pos, end_pos) = match storage.sorted_key_range(
                     start_key.as_deref(),
                     *start_exclusive,
-                    offset,
+                    raw_offset,
                     limit,
                 ) {
                     Some(r) => r,
