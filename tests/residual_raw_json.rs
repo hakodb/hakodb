@@ -237,7 +237,7 @@ fn index_satisfied_raw_and_json_keep_their_counts() {
 }
 
 #[test]
-fn residual_raw_declines_projection_cursor_and_non_eq() {
+fn residual_raw_declines_projection_and_non_eq_and_answers_the_cursor() {
     let d = dir("decline");
     let db = Hako::open(&d, config()).expect("open");
     seed(&db, 1000);
@@ -249,12 +249,20 @@ fn residual_raw_declines_projection_cursor_and_non_eq() {
     let json = db.query_json(projected).expect("projected json");
     assert!(!json.is_empty());
 
+    // #556: the cursor shape is no longer a decline. The cursor bounds ride
+    // the index range (#389/#550), so the scan's order IS the cursor's
+    // order and the byte-safe Eq predicate decides the residual filter
+    // without a decode. The lane must answer it - and answer it exactly
+    // like the decoded lane.
     let cursor = Query::new("records")
         .where_filter("name", Operator::Eq, Value::String("name-4".into()))
         .order_by("key", true)
         .start_after(vec![Value::String("0000000100".into())])
         .limit(10);
-    assert!(db.query_raw(cursor).is_err());
+    let decoded = ids(&db.query(cursor.clone()).expect("decoded"));
+    let raw = db.query_raw(cursor).expect("raw cursor");
+    let raw_ids: Vec<String> = raw.into_iter().map(|(id, _)| id).collect();
+    assert_eq!(raw_ids, decoded, "the raw cursor page must match the decoded one");
 
     let ne = Query::new("records")
         .where_filter("name", Operator::Ne, Value::String("name-4".into()))
