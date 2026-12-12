@@ -160,11 +160,13 @@ impl<'a> LiveCheck<'a> {
                 self.plan,
                 keys,
                 false,
+                self.storage.blob_manager.as_ref(),
             ),
             None => crate::query::executor::worker::matches_filters_view(
                 doc_id,
                 &bytes,
                 self.plan,
+                self.storage.blob_manager.as_ref(),
             ),
         }
     }
@@ -906,7 +908,7 @@ impl ParallelQueryExecutor {
                  results: &mut Vec<(String, RowRef)>| {
                     if !plan.projection.is_empty() {
                         // issue #234: selective decode; row cache is gated off for projections.
-                        if let Some(doc) = crate::query::executor::worker::unified_match_projected_doc(&id, bytes, &plan, &proj_prefixes) {
+                        if let Some(doc) = crate::query::executor::worker::unified_match_projected_doc(&id, bytes, &plan, &proj_prefixes, blob_manager) {
                             results.push((id, RowRef::Owned(doc)));
                         }
                     } else if plan.filters_satisfied_by_index {
@@ -918,7 +920,7 @@ impl ParallelQueryExecutor {
                             }
                             results.push((id, RowRef::Owned(doc)));
                         }
-                    } else if let Some(doc) = crate::query::executor::worker::unified_match_decode(&id, bytes, &plan) {
+                    } else if let Some(doc) = crate::query::executor::worker::unified_match_decode(&id, bytes, &plan, blob_manager) {
                         results.push((id, RowRef::Owned(doc)));
                     }
                 };
@@ -1277,18 +1279,20 @@ impl ParallelQueryExecutor {
         // instead of allocating two Vecs per candidate; non-byte-safe shapes
         // keep the generic matcher.
         let match_keys = crate::query::match_key::MatchKeys::compile_fast_eq(&plan.filters);
+        // #532: the guard moves above the closure so the matcher lanes can
+        // resolve blob links to their bytes (it was acquired just below).
+        let storage = storage_arc.read().unwrap();
         let filter_match = |id: &str, bytes: &[u8]| -> bool {
             if !need_match || (trust_scan && !stale()) {
                 return true;
             }
             match match_keys.as_ref() {
                 Some(keys) => crate::query::executor::worker::matches_filters_view_cached(
-                    id, bytes, plan, keys, false,
+                    id, bytes, plan, keys, false, storage.blob_manager.as_ref(),
                 ),
-                None => matches_filters_view(id, bytes, plan),
+                None => matches_filters_view(id, bytes, plan, storage.blob_manager.as_ref()),
             }
         };
-        let storage = storage_arc.read().unwrap();
         // Max-heap of the K best so far: peek is the worst kept; a better
         // arrival evicts it. (NOT Reverse: that would peak the best and
         // freeze the heap on the first K scanned.)
@@ -1394,7 +1398,7 @@ impl ParallelQueryExecutor {
             let Some(doc) = (if plan.projection.is_empty() {
                 HakoDoc::decode(&bytes)
             } else {
-                crate::query::executor::worker::unified_match_projected_doc(&e.id, &bytes, plan, &proj_prefixes)
+                crate::query::executor::worker::unified_match_projected_doc(&e.id, &bytes, plan, &proj_prefixes, storage.blob_manager.as_ref())
             }) else {
                 continue;
             };
@@ -1496,6 +1500,7 @@ impl ParallelQueryExecutor {
                 ctx.optimized,
                 ctx.keys,
                 &ctx.proj_prefixes,
+                ctx.storage.blob_manager.as_ref(),
             )
             .map(RowRef::Owned)
         };
@@ -1647,6 +1652,7 @@ impl ParallelQueryExecutor {
                         &plan,
                         &keys,
                         true,
+                        storage.blob_manager.as_ref(),
                     ) {
                         return Ok(true);
                     }
@@ -2805,7 +2811,7 @@ impl ParallelQueryExecutor {
                 // ponytail: shared read — view matching borrows, no clone.
                 if let Ok(Some(bytes)) = storage_engine.read_pointer_shared(&pointer) {
                     // Check if the document matches the WHERE filters first
-                    if matches_filters_view(&id, &bytes, &task.plan) {
+                    if matches_filters_view(&id, &bytes, &task.plan, storage_engine.blob_manager.as_ref()) {
                         if let Some(view) = HakoDocView::new(&bytes) {
                             for (i, op) in thread_ops.iter().enumerate() {
                                 match op {
@@ -3221,12 +3227,12 @@ impl ParallelQueryExecutor {
                 // the legacy projected contract.
                 let decode = |id: &str, bytes: &[u8]| -> Option<Option<Vec<(String, Value)>>> {
                     if !crate::query::executor::worker::matches_filters_view_cached(
-                        id, bytes, &plan, &keys, false,
+                        id, bytes, &plan, &keys, false, storage.blob_manager.as_ref(),
                     ) {
                         return None;
                     }
                     Some(crate::query::executor::worker::unified_match_projected(
-                        id, bytes, &plan,
+                        id, bytes, &plan, storage.blob_manager.as_ref(),
                     ))
                 };
                 let mut winners: Vec<(String, Option<Vec<(String, Value)>>)> =
@@ -3452,7 +3458,7 @@ impl ParallelQueryExecutor {
                 }
                 // ponytail: shared read — projected match borrows, no clone.
                 if let Ok(Some(bytes)) = storage_guard.read_pointer_shared(&pointer) {
-                    if let Some(mut fields) = crate::query::executor::worker::unified_match_projected(&id, &bytes, &plan) {
+                    if let Some(mut fields) = crate::query::executor::worker::unified_match_projected(&id, &bytes, &plan, blob_manager.as_ref()) {
                         storage_guard.projected_sidecar_put(&id, &fields);
                         if let Some(ref manager) = blob_manager {
                             for (_, val) in fields.iter_mut() {
@@ -4439,7 +4445,7 @@ impl ParallelQueryExecutor {
             // The key does not carry the value losslessly — fall back to the
             // document for this row.
             if let Some(doc) = crate::query::executor::worker::unified_match_projected_doc(
-                doc_id, &bytes, plan, &cover.prefixes,
+                doc_id, &bytes, plan, &cover.prefixes, storage.blob_manager.as_ref(),
             ) {
                 out.push((doc_id.to_string(), doc));
             }
