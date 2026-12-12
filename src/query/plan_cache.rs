@@ -403,10 +403,14 @@ fn hash_query(q: &Query, secondary_range_shape: bool) -> u64 {
     // ponytail: tag WHICH bound is set, not just its value â€” start_at=[k]
     // and start_after=[k] hash identically otherwise and share a plan
     // (inclusive vs exclusive), returning wrong rows.
-    if let Some(v) = &q.start_at { 0u8.hash(&mut h); for x in v { hash_value(x, &mut h); } }
-    if let Some(v) = &q.start_after { 1u8.hash(&mut h); for x in v { hash_value(x, &mut h); } }
-    if let Some(v) = &q.end_at { 2u8.hash(&mut h); for x in v { hash_value(x, &mut h); } }
-    if let Some(v) = &q.end_before { 3u8.hash(&mut h); for x in v { hash_value(x, &mut h); } }
+    // #545: the anchors are hashed DEEPLY - an array anchor hashes by its
+    // discriminant only in the shallow hash, so two different array
+    // anchors shared a plan (and the second query paged from the first
+    // query's anchor: the wrong rows).
+    if let Some(v) = &q.start_at { 0u8.hash(&mut h); for x in v { hash_value_deep(x, &mut h); } }
+    if let Some(v) = &q.start_after { 1u8.hash(&mut h); for x in v { hash_value_deep(x, &mut h); } }
+    if let Some(v) = &q.end_at { 2u8.hash(&mut h); for x in v { hash_value_deep(x, &mut h); } }
+    if let Some(v) = &q.end_before { 3u8.hash(&mut h); for x in v { hash_value_deep(x, &mut h); } }
 
     h.finish()
 }
@@ -643,6 +647,33 @@ mod tests {
         q2.limit = Some(5);
         let p2 = cache.get_or_compute(&q2, &idx, 1000, 4, true, true);
         assert!(!Arc::ptr_eq(&p1, &p2));
+    }
+
+    /// #545: an ARRAY-valued cursor anchor must not share a plan. The
+    /// anchor's items used to hash by their discriminant only, so two
+    /// different array anchors got the same key - and the second query
+    /// ran the first query's plan, with the first query's cursor window.
+    #[test]
+    fn an_array_valued_cursor_anchor_does_not_share_a_plan() {
+        let cache = PlanCache::default();
+        let idx = IndexManager::default();
+        let q = |v: i64| {
+            let mut q = Query::new("bench");
+            q.order_by.push(OrderBy { field: "id".into(), ascending: true });
+            q.start_at = Some(vec![Value::Array(vec![Value::Int(v)])]);
+            q.limit = Some(5);
+            q
+        };
+        let p1 = cache.get_or_compute(&q(1), &idx, 1000, 4, true, true);
+        let p2 = cache.get_or_compute(&q(2), &idx, 1000, 4, true, true);
+        assert!(
+            !Arc::ptr_eq(&p1, &p2),
+            "an array-valued cursor anchor must not share a plan"
+        );
+        // The same anchor still hits the cached plan: the key stays a pure
+        // function of the query shape (the cursor pages rely on it).
+        let p1_again = cache.get_or_compute(&q(1), &idx, 1000, 4, true, true);
+        assert!(Arc::ptr_eq(&p1, &p1_again));
     }
 
     #[test]
