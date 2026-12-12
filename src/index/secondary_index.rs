@@ -49,17 +49,33 @@ pub struct SecondaryIndex {
     /// numeric alternative probes. Same derived/monotonic contract.
     #[serde(skip)]
     has_bool_key: bool,
+    /// #560: does any key carry an Int? The index's key order keeps the
+    /// numeric types in separate TAG groups (`Int` before `Float`), while
+    /// the semantic compare (`compare_values`) and the ORDER BY sort
+    /// (`Value::cmp`) join them and compare them NUMERICALLY. A range
+    /// claim over a field that holds both numeric types therefore answers
+    /// the wrong rows, and the walk's order is not the numeric order.
+    /// Same derived/monotonic contract.
+    #[serde(skip)]
+    has_int_key: bool,
+    /// #560: does any key carry a Float? (see `has_int_key`.)
+    #[serde(skip)]
+    has_float_key: bool,
 }
 
-/// (#526 cross-type risk of one encoded key): a Bool key (tag 1), or a
-/// String key (tag 4: len-prefixed payload) whose payload parses as a
-/// number but is not that number's canonical rendering (the union probes
-/// the canonical spelling exactly, so "5" risks nothing for either an
-/// Int(5) or a Float(5.0) candidate). Anything else — including a
-/// truncated key — risks nothing.
-fn key_cross_type_risk(bytes: &[u8]) -> (bool, bool, bool) {
+/// (#526 cross-type risk of one encoded key; #560 the numeric TYPE it
+/// carries): a Bool key (tag 1), or a String key (tag 4: len-prefixed
+/// payload) whose payload parses as a number but is not that number's
+/// canonical rendering (the union probes the canonical spelling exactly,
+/// so "5" risks nothing for either an Int(5) or a Float(5.0) candidate).
+/// Anything else — including a truncated key — risks nothing.
+///
+/// Returns (noncanonical, any-numeric, boolean, int, float).
+fn key_cross_type_risk(bytes: &[u8]) -> (bool, bool, bool, bool, bool) {
     match bytes.first() {
-        Some(1) => (false, false, true),
+        Some(1) => (false, false, true, false, false),
+        Some(2) => (false, false, false, true, false),
+        Some(3) => (false, false, false, false, true),
         Some(4) => {
             let len = bytes
                 .get(1..5)
@@ -76,9 +92,9 @@ fn key_cross_type_risk(bytes: &[u8]) -> (bool, bool, bool) {
                         |i| (i.to_string() != s, true),
                     )
                 });
-            (noncanonical, numeric, false)
+            (noncanonical, numeric, false, false, false)
         }
-        _ => (false, false, false),
+        _ => (false, false, false, false, false),
     }
 }
 
@@ -91,11 +107,14 @@ impl<'de> Deserialize<'de> for SecondaryIndex {
         let doc_count = map.values().map(|ids| ids.len()).sum();
         let (mut has_noncanonical_numeric_string, mut has_numeric_string, mut has_bool_key) =
             (false, false, false);
+        let (mut has_int_key, mut has_float_key) = (false, false);
         for key in map.keys() {
-            let (noncanonical, numeric, boolean) = key_cross_type_risk(key.as_bytes());
+            let (noncanonical, numeric, boolean, int, float) = key_cross_type_risk(key.as_bytes());
             has_noncanonical_numeric_string |= noncanonical;
             has_numeric_string |= numeric;
             has_bool_key |= boolean;
+            has_int_key |= int;
+            has_float_key |= float;
         }
         Ok(Self {
             map,
@@ -103,6 +122,8 @@ impl<'de> Deserialize<'de> for SecondaryIndex {
             has_noncanonical_numeric_string,
             has_numeric_string,
             has_bool_key,
+            has_int_key,
+            has_float_key,
         })
     }
 }
@@ -137,11 +158,30 @@ impl SecondaryIndex {
         self.has_bool_key
     }
 
+    /// #560: any Int key in this index (see the field doc).
+    pub fn has_int_key(&self) -> bool {
+        self.has_int_key
+    }
+
+    /// #560: any Float key in this index (see the field doc).
+    pub fn has_float_key(&self) -> bool {
+        self.has_float_key
+    }
+
+    /// #560: does this index hold BOTH numeric types? Then its key order
+    /// (the Int group before the Float group) is not the numeric order
+    /// the semantic compare and the ORDER BY sort use.
+    pub fn has_mixed_numeric_keys(&self) -> bool {
+        self.has_int_key && self.has_float_key
+    }
+
     fn note_key(&mut self, bytes: &[u8]) {
-        let (noncanonical, numeric, boolean) = key_cross_type_risk(bytes);
+        let (noncanonical, numeric, boolean, int, float) = key_cross_type_risk(bytes);
         self.has_noncanonical_numeric_string |= noncanonical;
         self.has_numeric_string |= numeric;
         self.has_bool_key |= boolean;
+        self.has_int_key |= int;
+        self.has_float_key |= float;
     }
 
     pub fn insert(&mut self, key: IndexKey, doc_id: String) {
@@ -196,6 +236,8 @@ impl SecondaryIndex {
         self.has_noncanonical_numeric_string = false;
         self.has_numeric_string = false;
         self.has_bool_key = false;
+        self.has_int_key = false;
+        self.has_float_key = false;
     }
 }
 

@@ -614,7 +614,16 @@ impl QueryPlanner {
                         .filters
                         .iter()
                         .any(|f| f.field == first_order.field);
-                    if covers_all || rejects_missing || Self::has_cursor_bounds(query) {
+                    // #560: the index's key order keeps the Int keys and
+                    // the Float keys in separate tag groups, while the
+                    // ORDER BY sorts the two numeric types together,
+                    // numerically. On a field that holds both, the walk
+                    // serves the tag order (not the query's order) and
+                    // its range bounds are tag-scoped too - the route
+                    // must not serve such a field at all.
+                    if (covers_all || rejects_missing || Self::has_cursor_bounds(query))
+                        && !index.has_mixed_numeric_keys()
+                    {
                     // #250 follow-up: derive index bounds from filter
                     // ranges on the order field (e.g. `score BETWEEN a AND b
                     // ORDER BY score`).
@@ -1090,6 +1099,13 @@ impl QueryPlanner {
     /// it (needs has_int/has_float flags). Non-numeric bounds never
     /// reach the numeric arms, so they are not this class.
     ///
+    /// #560: the numeric TYPES are the same class: the index's key order
+    /// keeps the Int keys and the Float keys in separate tag groups,
+    /// while the compare (and the ORDER BY) join them numerically. A
+    /// bound of one type says nothing about the rows of the other type,
+    /// so a range claim over a field that holds both is not exhaustive
+    /// (the bounds are tag-scoped: the walk answers the wrong rows).
+    ///
     /// No secondary map → trusted: the claiming path this gate guards
     /// (`SecondaryIndexRange` with `filters_empty`) exists only when a
     /// secondary index does; composite-only range claims keep their
@@ -1104,8 +1120,23 @@ impl QueryPlanner {
         op: &Operator,
         value: &Value,
     ) -> bool {
-        fn bound_ok(sec: &crate::index::secondary_index::SecondaryIndex, op: &Operator, b: f64) -> bool {
+        /// The bound is numeric: `is_int` tells the two numeric types
+        /// apart (the index's tag order does not join them).
+        fn bound_ok(
+            sec: &crate::index::secondary_index::SecondaryIndex,
+            op: &Operator,
+            b: f64,
+            is_int: bool,
+        ) -> bool {
             if sec.has_numeric_string() {
+                return false;
+            }
+            // #560: the other numeric type's rows are outside the bound's
+            // tag group - the walk cannot see them.
+            if is_int && sec.has_float_key() {
+                return false;
+            }
+            if !is_int && sec.has_int_key() {
                 return false;
             }
             if sec.has_bool_key() {
@@ -1135,13 +1166,14 @@ impl QueryPlanner {
             Operator::Between => match value {
                 Value::Array(bounds) if bounds.len() == 2 => {
                     let num = |v: &Value| match v {
-                        Value::Int(i) => Some(*i as f64),
-                        Value::Float(f) => Some(*f),
+                        Value::Int(i) => Some((*i as f64, true)),
+                        Value::Float(f) => Some((*f, false)),
                         _ => None,
                     };
                     match (num(&bounds[0]), num(&bounds[1])) {
-                        (Some(lo), Some(hi)) => {
-                            bound_ok(sec, &Operator::Gte, lo) && bound_ok(sec, &Operator::Lte, hi)
+                        (Some((lo, lo_int)), Some((hi, hi_int))) => {
+                            bound_ok(sec, &Operator::Gte, lo, lo_int)
+                                && bound_ok(sec, &Operator::Lte, hi, hi_int)
                         }
                         _ => true,
                     }
@@ -1149,12 +1181,12 @@ impl QueryPlanner {
                 _ => true,
             },
             _ => {
-                let b = match value {
-                    Value::Int(i) => *i as f64,
-                    Value::Float(f) => *f,
+                let (b, is_int) = match value {
+                    Value::Int(i) => (*i as f64, true),
+                    Value::Float(f) => (*f, false),
                     _ => return true,
                 };
-                bound_ok(sec, op, b)
+                bound_ok(sec, op, b, is_int)
             }
         }
     }
