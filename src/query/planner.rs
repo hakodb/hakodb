@@ -1096,6 +1096,11 @@ impl QueryPlanner {
             Value::String(s) if crate::query::filter::parse_bool_like(s).is_some() => {
                 sec.is_some_and(|s| !s.has_bool_key())
             }
+            // #573: a Bool candidate reads as 0/1 against an Int, so a
+            // stored `Int(0)`/`Int(1)` matches it - and the alternatives
+            // union enumerates no numeric spelling for a Bool, so no
+            // exact-key probe can see that row.
+            Value::Bool(_) => sec.is_some_and(|s| !s.has_bridge_int_key()),
             _ => true,
         }
     }
@@ -1283,7 +1288,9 @@ impl QueryPlanner {
         or_groups: &[Vec<Filter>],
     ) -> bool {
         fn exact_risky(v: &Value) -> bool {
-            matches!(v, Value::Int(_) | Value::Float(_))
+            // #573: a Bool candidate is risky too - the bool bridge
+            // accepts the stored `Int(0)`/`Int(1)` rows.
+            matches!(v, Value::Int(_) | Value::Float(_) | Value::Bool(_))
                 || matches!(v, Value::String(s) if crate::query::filter::parse_bool_like(s).is_some())
         }
         let check = |field: &str, op: &Operator, value: &Value| -> bool {
