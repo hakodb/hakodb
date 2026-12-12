@@ -112,10 +112,7 @@ struct LiveCheck<'a> {
     plan: &'a QueryPlan,
     /// The prepared matcher - built on the first row that needs it (in the
     /// steady state no row does, so the scan pays nothing).
-    matcher: std::cell::OnceCell<(
-        QueryPlan,
-        Option<crate::query::match_key::MatchKeys>,
-    )>,
+    matcher: std::cell::OnceCell<Option<crate::query::match_key::MatchKeys>>,
     storage: &'a StorageEngine,
     pending: &'a std::sync::atomic::AtomicUsize,
 }
@@ -146,12 +143,11 @@ impl<'a> LiveCheck<'a> {
         if self.pending.load(std::sync::atomic::Ordering::Acquire) == 0 {
             return true;
         }
-        let (optimized, keys) = self.matcher.get_or_init(|| {
-            (
-                crate::query::executor::worker::prepare_optimized_plan(self.plan),
-                crate::query::match_key::MatchKeys::compile_fast_eq(&self.plan.filters),
-            )
-        });
+        // #513: the matcher is compiled once; the plan is borrowed (the
+        // prepared copy was a plain clone since #521).
+        let keys = self
+            .matcher
+            .get_or_init(|| crate::query::match_key::MatchKeys::compile_fast_eq(&self.plan.filters));
         let Ok(Some(bytes)) = self.storage.read_pointer_shared(ptr) else {
             // A row that cannot be read cannot be proven to match: drop it
             // (the pointer path drops an unreadable row too).
@@ -161,14 +157,14 @@ impl<'a> LiveCheck<'a> {
             Some(keys) => crate::query::executor::worker::matches_filters_view_cached(
                 doc_id,
                 &bytes,
-                optimized,
+                self.plan,
                 keys,
                 false,
             ),
             None => crate::query::executor::worker::matches_filters_view(
                 doc_id,
                 &bytes,
-                optimized,
+                self.plan,
             ),
         }
     }
@@ -873,7 +869,9 @@ impl ParallelQueryExecutor {
         {
             let storage_guard = storage_arc.read().unwrap();
             let blob_manager = storage_guard.blob_manager.as_ref();
-            let optimized_plan = crate::query::executor::worker::prepare_optimized_plan(&plan);
+            // #513: the plan is used as it is - `prepare_optimized_plan` is a
+            // plain copy since #521, and copying it per query allocated the
+            // plan's vectors and strings again.
             let mut results = Vec::with_capacity(doc_count);
 
             // ponytail: shared decode helper for both byte sources below.
@@ -908,7 +906,7 @@ impl ParallelQueryExecutor {
                  results: &mut Vec<(String, RowRef)>| {
                     if !plan.projection.is_empty() {
                         // issue #234: selective decode; row cache is gated off for projections.
-                        if let Some(doc) = crate::query::executor::worker::unified_match_projected_doc(&id, bytes, &optimized_plan, &proj_prefixes) {
+                        if let Some(doc) = crate::query::executor::worker::unified_match_projected_doc(&id, bytes, &plan, &proj_prefixes) {
                             results.push((id, RowRef::Owned(doc)));
                         }
                     } else if plan.filters_satisfied_by_index {
@@ -920,7 +918,7 @@ impl ParallelQueryExecutor {
                             }
                             results.push((id, RowRef::Owned(doc)));
                         }
-                    } else if let Some(doc) = crate::query::executor::worker::unified_match_decode(&id, bytes, &optimized_plan) {
+                    } else if let Some(doc) = crate::query::executor::worker::unified_match_decode(&id, bytes, &plan) {
                         results.push((id, RowRef::Owned(doc)));
                     }
                 };
@@ -1472,16 +1470,18 @@ impl ParallelQueryExecutor {
         };
         Self::check_cancel(cancel)?;
 
-        let optimized_plan = crate::query::executor::worker::prepare_optimized_plan(plan);
+        // #513: the plan is used as it is - `prepare_optimized_plan` is a
+        // plain copy since #521, and copying it per query allocated the
+        // plan's vectors and strings again.
         let defer = plan.defer_blobs;
 
         let storage = storage_arc.read().unwrap();
         let blob_manager = storage.blob_manager.as_ref();
 
         let ctx = ResidualCtx {
-            optimized: &optimized_plan,
+            optimized: plan,
             keys: &keys,
-            proj_prefixes: crate::document::value::projection_prefixes(&optimized_plan.projection),
+            proj_prefixes: crate::document::value::projection_prefixes(&plan.projection),
             storage: &storage,
             workers: self.workers,
             offset,
@@ -1617,7 +1617,6 @@ impl ParallelQueryExecutor {
                     "query requires index-satisfied filters (decode to match)".into(),
                 ));
             };
-            let optimized = crate::query::executor::worker::prepare_optimized_plan(&plan);
             let offset = plan.offset.unwrap_or(0);
             let limit = plan.limit;
 
@@ -1645,7 +1644,7 @@ impl ParallelQueryExecutor {
                     if !crate::query::executor::worker::matches_filters_view_cached(
                         id,
                         &bytes,
-                        &optimized,
+                        &plan,
                         &keys,
                         true,
                     ) {
@@ -3030,16 +3029,13 @@ impl ParallelQueryExecutor {
                 return Ok(page);
             }
             if let Some(keys) = crate::query::match_key::MatchKeys::compile_fast_eq(&plan.filters) {
-                let optimized = crate::query::executor::worker::prepare_optimized_plan(&plan);
                 let offset = plan.offset.unwrap_or(0);
                 let limit = plan.limit;
                 let storage = storage_arc.read().unwrap();
                 let ctx = ResidualCtx {
-                    optimized: &optimized,
+                    optimized: &plan,
                     keys: &keys,
-                    proj_prefixes: crate::document::value::projection_prefixes(
-                        &optimized.projection,
-                    ),
+                    proj_prefixes: crate::document::value::projection_prefixes(&plan.projection),
                     storage: &storage,
                     workers: self.workers,
                     offset,
@@ -3052,12 +3048,12 @@ impl ParallelQueryExecutor {
                 // the legacy projected contract.
                 let decode = |id: &str, bytes: &[u8]| -> Option<Option<Vec<(String, Value)>>> {
                     if !crate::query::executor::worker::matches_filters_view_cached(
-                        id, bytes, &optimized, &keys, false,
+                        id, bytes, &plan, &keys, false,
                     ) {
                         return None;
                     }
                     Some(crate::query::executor::worker::unified_match_projected(
-                        id, bytes, &optimized,
+                        id, bytes, &plan,
                     ))
                 };
                 let mut winners: Vec<(String, Option<Vec<(String, Value)>>)> =
@@ -3268,7 +3264,6 @@ impl ParallelQueryExecutor {
         // --- FAST PATH ---
             let storage_guard = storage_arc.read().unwrap();
             let blob_manager = storage_guard.blob_manager.clone();
-            let optimized_plan = crate::query::executor::worker::prepare_optimized_plan(&plan);
 
             for (id, pointer) in docs_to_process {
                 Self::check_cancel(cancel)?;
@@ -3284,7 +3279,7 @@ impl ParallelQueryExecutor {
                 }
                 // ponytail: shared read — projected match borrows, no clone.
                 if let Ok(Some(bytes)) = storage_guard.read_pointer_shared(&pointer) {
-                    if let Some(mut fields) = crate::query::executor::worker::unified_match_projected(&id, &bytes, &optimized_plan) {
+                    if let Some(mut fields) = crate::query::executor::worker::unified_match_projected(&id, &bytes, &plan) {
                         storage_guard.projected_sidecar_put(&id, &fields);
                         if let Some(ref manager) = blob_manager {
                             for (_, val) in fields.iter_mut() {

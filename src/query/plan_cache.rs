@@ -64,8 +64,13 @@ impl PlanCache {
             ));
         }
 
-        let secondary_only = self.secondary_only_fields(indexes, &query.collection);
-        let key = hash_query(query, &secondary_only);
+        // #513: the secondary-only set is consulted for ONE field (the ORDER
+        // BY's), so the cache hands out a bool - copying the set per query
+        // was an allocation (the set's strings) on every lookup.
+        let order_field = query.order_by.first().map(|o| o.field.as_str());
+        let secondary_range_shape =
+            self.secondary_only_contains(indexes, &query.collection, order_field);
+        let key = hash_query(query, secondary_range_shape);
         let now = Instant::now();
 
         // Fast path: read-only peek, no lock if no hit.
@@ -87,10 +92,25 @@ impl PlanCache {
         arc
     }
 
-    fn secondary_only_fields(&self, indexes: &IndexManager, collection: &str) -> HashSet<String> {
-        if let Some(cached) = self.secondary_only.lock().get(collection).cloned() {
-            return cached;
+    /// True when `field` is indexed ONLY by a secondary index (no composite
+    /// carries it) - the shape that makes a range filter rebindable (#524).
+    ///
+    /// The set is cached per collection; the lookup happens under the lock,
+    /// so the hot path copies nothing (#513).
+    fn secondary_only_contains(
+        &self,
+        indexes: &IndexManager,
+        collection: &str,
+        field: Option<&str>,
+    ) -> bool {
+        let Some(field) = field else { return false };
+        {
+            let guard = self.secondary_only.lock();
+            if let Some(fields) = guard.get(collection) {
+                return fields.contains(field);
+            }
         }
+        // The slow path: build the set once per collection.
         let fields: HashSet<String> = indexes
             .secondary
             .get(collection)
@@ -104,8 +124,9 @@ impl PlanCache {
                     .collect()
             })
             .unwrap_or_default();
-        self.secondary_only.lock().insert(collection.to_string(), fields.clone());
-        fields
+        let hit = fields.contains(field);
+        self.secondary_only.lock().insert(collection.to_string(), fields);
+        hit
     }
 
     /// Drop everything. Call after a schema change (index add/remove) so stale
@@ -224,13 +245,40 @@ impl Default for PlanCache {
 /// Hash a query's STRUCTURE â€” collection, filters (field+op+value), order,
 /// limit, offset, projection, cursor bounds. Anything that changes the plan.
 /// `aggregation` and `or_groups` included because both affect `ScanType`.
-fn hash_query(q: &Query, secondary_only: &HashSet<String>) -> u64 {
+fn hash_query(q: &Query, secondary_range_shape: bool) -> u64 {
     let mut h = DefaultHasher::new();
     q.collection.hash(&mut h);
     let order_field = q.order_by.first().map(|o| o.field.as_str());
-    let secondary_range_shape = order_field
-        .map(|field| secondary_only.contains(field))
-        .unwrap_or(false);
+
+    // #513: the section-presence bitmap. It says which of the seven
+    // sections carry content, and it is written BEFORE them - so two
+    // queries with a different section set differ at a FIXED offset
+    // (the collection's bytes are the same), whatever their content
+    // looks like. One byte instead of the ten marker bytes a plain
+    // query used to pay.
+    let mut sections = 0u8;
+    if !q.filters.is_empty() {
+        sections |= 1;
+    }
+    if !q.or_groups.is_empty() {
+        sections |= 2;
+    }
+    if !q.not_groups.is_empty() {
+        sections |= 4;
+    }
+    if !q.elem_match.is_empty() {
+        sections |= 8;
+    }
+    if !q.projection.is_empty() {
+        sections |= 16;
+    }
+    if !q.aggregations.is_empty() {
+        sections |= 32;
+    }
+    if !q.group_by.is_empty() {
+        sections |= 64;
+    }
+    sections.hash(&mut h);
 
     // #517: every section gets its own marker. The sections used to
     // hash as one flat sequence, so `filters = [f1, f2]` and
@@ -239,59 +287,74 @@ fn hash_query(q: &Query, secondary_only: &HashSet<String>) -> u64 {
     // query's rows. The markers are distinct from the cursor-bound
     // tags (0..3) below, and every section is written in order, so the
     // byte streams of two different shapes differ.
-    4u8.hash(&mut h); // the AND filters
-    for f in &q.filters {
-        f.field.hash(&mut h);
-        (f.op as u8).hash(&mut h);
-        let rebindable_range = secondary_range_shape
-            && order_field == Some(f.field.as_str())
-            && matches!(f.op,
-                crate::query::filter::Operator::Gt
-                | crate::query::filter::Operator::Gte
-                | crate::query::filter::Operator::Lt
-                | crate::query::filter::Operator::Lte);
-        if !rebindable_range {
-            hash_filter_value(&f.op, &f.value, &mut h);
-        }
-    }
-    5u8.hash(&mut h); // the OR groups
-    for g in &q.or_groups {
-        // The group's own length: `[[f1, f2]]` and `[[f1], [f2]]` are
-        // different plans (a multi-filter group falls back to the full
-        // scan, single-filter groups ride the index union).
-        g.len().hash(&mut h);
-        for f in g {
+    //
+    // #513: a marker is written only for a NON-EMPTY section. An empty
+    // section contributes nothing to the stream, so the marker only says
+    // WHICH section is non-empty - the distinction the fix needs. The
+    // bitmap above already separates two different section sets, so the
+    // marker is now a delimiter (it keeps the sections' CONTENT from
+    // running into each other), not a presence tag.
+    if !q.filters.is_empty() {
+        4u8.hash(&mut h); // the AND filters
+        for f in &q.filters {
             f.field.hash(&mut h);
             (f.op as u8).hash(&mut h);
-            hash_filter_value(&f.op, &f.value, &mut h);
+            let rebindable_range = secondary_range_shape
+                && order_field == Some(f.field.as_str())
+                && matches!(f.op,
+                    crate::query::filter::Operator::Gt
+                    | crate::query::filter::Operator::Gte
+                    | crate::query::filter::Operator::Lt
+                    | crate::query::filter::Operator::Lte);
+            if !rebindable_range {
+                hash_filter_value(&f.op, &f.value, &mut h);
+            }
+        }
+    }
+    if !q.or_groups.is_empty() {
+        5u8.hash(&mut h); // the OR groups
+        for g in &q.or_groups {
+            // The group's own length: `[[f1, f2]]` and `[[f1], [f2]]` are
+            // different plans (a multi-filter group falls back to the full
+            // scan, single-filter groups ride the index union).
+            g.len().hash(&mut h);
+            for f in g {
+                f.field.hash(&mut h);
+                (f.op as u8).hash(&mut h);
+                hash_filter_value(&f.op, &f.value, &mut h);
+            }
         }
     }
     // The negated groups (issue #503): a query that differs only by its
     // NOT groups must not share a plan - the groups decide rows, so the
     // plan's residual flag differs.
-    6u8.hash(&mut h); // the NOT groups
-    for g in &q.not_groups {
-        (match g.logic {
-            crate::query::filter::FilterLogic::And => 0u8,
-            crate::query::filter::FilterLogic::Or => 1u8,
-        })
-        .hash(&mut h);
-        g.filters.len().hash(&mut h);
-        for f in &g.filters {
-            f.field.hash(&mut h);
-            (f.op as u8).hash(&mut h);
-            hash_filter_value(&f.op, &f.value, &mut h);
+    if !q.not_groups.is_empty() {
+        6u8.hash(&mut h); // the NOT groups
+        for g in &q.not_groups {
+            (match g.logic {
+                crate::query::filter::FilterLogic::And => 0u8,
+                crate::query::filter::FilterLogic::Or => 1u8,
+            })
+            .hash(&mut h);
+            g.filters.len().hash(&mut h);
+            for f in &g.filters {
+                f.field.hash(&mut h);
+                (f.op as u8).hash(&mut h);
+                hash_filter_value(&f.op, &f.value, &mut h);
+            }
         }
     }
     // elemMatch clauses (F3): field + each sub-filter.
-    7u8.hash(&mut h); // the elemMatch clauses
-    for c in &q.elem_match {
-        c.field.hash(&mut h);
-        c.filters.len().hash(&mut h);
-        for f in &c.filters {
-            f.field.hash(&mut h);
-            (f.op as u8).hash(&mut h);
-            hash_filter_value(&f.op, &f.value, &mut h);
+    if !q.elem_match.is_empty() {
+        7u8.hash(&mut h); // the elemMatch clauses
+        for c in &q.elem_match {
+            c.field.hash(&mut h);
+            c.filters.len().hash(&mut h);
+            for f in &c.filters {
+                f.field.hash(&mut h);
+                (f.op as u8).hash(&mut h);
+                hash_filter_value(&f.op, &f.value, &mut h);
+            }
         }
     }
     for o in &q.order_by {
@@ -315,14 +378,26 @@ fn hash_query(q: &Query, secondary_only: &HashSet<String>) -> u64 {
     // projected query and a grouped query produced the SAME key: the
     // second query reused the first query's plan and answered with the
     // first query's document shape (fields missing).
-    8u8.hash(&mut h); // the projection
-    for p in &q.projection { p.hash(&mut h); }
-    9u8.hash(&mut h); // the aggregations
-    for a in &q.aggregations { hash_agg(a, &mut h); }
+    if !q.projection.is_empty() {
+        8u8.hash(&mut h); // the projection
+        for p in &q.projection {
+            p.hash(&mut h);
+        }
+    }
+    if !q.aggregations.is_empty() {
+        9u8.hash(&mut h); // the aggregations
+        for a in &q.aggregations {
+            hash_agg(a, &mut h);
+        }
+    }
     // The GROUP BY fields (issue #426): two queries that differ only by
     // their grouping must not share a plan.
-    10u8.hash(&mut h); // the GROUP BY fields
-    for g in &q.group_by { g.hash(&mut h); }
+    if !q.group_by.is_empty() {
+        10u8.hash(&mut h); // the GROUP BY fields
+        for g in &q.group_by {
+            g.hash(&mut h);
+        }
+    }
 
     // Cursor bounds â€” these change the index range and must invalidate.
     // ponytail: tag WHICH bound is set, not just its value â€” start_at=[k]
@@ -474,7 +549,7 @@ fn hash_agg(a: &crate::query::query::AggregateOp, h: &mut DefaultHasher) {
 mod tests {
     use super::*;
     use crate::query::query::{AggregateOp, Query};
-    use crate::query::filter::Operator;
+    use crate::query::filter::{Filter, Operator};
     use crate::query::order::OrderBy;
     use crate::document::value::Value;
     use crate::index::composite::definition::{CompositeIndexDefinition, SortDirection};
@@ -615,6 +690,42 @@ mod tests {
         // function of the query shape (the cursor/offset pages rely on it).
         let p_and_again = cache.get_or_compute(&and_q, &idx, 1000, 4, true, true);
         assert!(Arc::ptr_eq(&p_and, &p_and_again));
+    }
+
+    /// #513: the section markers are written only for a NON-EMPTY section.
+    /// The markers still separate the sections: the same predicate in the
+    /// AND filters, in an OR group, in a NOT group and in an elemMatch
+    /// clause are four different plans.
+    #[test]
+    fn the_same_predicate_in_four_sections_gives_four_plans() {
+        let cache = PlanCache::default();
+        let idx = IndexManager::default();
+        let f = Filter {
+            field: "a".into(),
+            op: Operator::Eq,
+            value: Value::Int(1),
+        };
+
+        let and_q = Query::new("bench").where_filter("a", Operator::Eq, Value::Int(1));
+        let or_q = Query::new("bench").or_where("a", Operator::Eq, Value::Int(1));
+        let not_q = Query::new("bench").where_not(vec![f.clone()]);
+        let elem_q = Query::new("bench").elem_match("a", vec![f.clone()]);
+
+        let p_and = cache.get_or_compute(&and_q, &idx, 1000, 4, true, true);
+        let p_or = cache.get_or_compute(&or_q, &idx, 1000, 4, true, true);
+        let p_not = cache.get_or_compute(&not_q, &idx, 1000, 4, true, true);
+        let p_elem = cache.get_or_compute(&elem_q, &idx, 1000, 4, true, true);
+
+        assert!(!Arc::ptr_eq(&p_and, &p_or), "the OR group must not reuse the AND plan");
+        assert!(!Arc::ptr_eq(&p_and, &p_not), "the NOT group must not reuse the AND plan");
+        assert!(!Arc::ptr_eq(&p_and, &p_elem), "the elemMatch must not reuse the AND plan");
+        assert!(!Arc::ptr_eq(&p_or, &p_not), "the NOT group must not reuse the OR plan");
+        assert!(!Arc::ptr_eq(&p_or, &p_elem), "the elemMatch must not reuse the OR plan");
+        assert!(!Arc::ptr_eq(&p_not, &p_elem), "the elemMatch must not reuse the NOT plan");
+
+        // The same shape still hits its own plan.
+        assert!(Arc::ptr_eq(&p_and, &cache.get_or_compute(&and_q, &idx, 1000, 4, true, true)));
+        assert!(Arc::ptr_eq(&p_not, &cache.get_or_compute(&not_q, &idx, 1000, 4, true, true)));
     }
 
     #[test]

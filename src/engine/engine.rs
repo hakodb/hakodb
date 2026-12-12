@@ -4427,8 +4427,61 @@ impl Hako {
         // reads it at scan time: a non-zero counter means an index update
         // is still in flight, so the tree can still carry a row's previous
         // value and the scan must verify the row it returns.
-        plan.index_pending = self.index_pending_counter(&query.collection);
+        //
+        // #513: only the paths that can READ a stale index entry need the
+        // counter. A plain storage walk (ORDER BY id, no filter) reads the
+        // documents themselves - it cannot be stale - so it pays neither the
+        // lookup nor the handle's clone.
+        plan.index_pending = if Self::plan_needs_pending_counter(&plan, query) {
+            self.index_pending_counter(&query.collection)
+        } else {
+            None
+        };
         plan
+    }
+
+    /// True when the plan's execution can read a stale index entry, i.e.
+    /// when the pending index-op counter (#444) must ride the plan.
+    ///
+    /// The counter is consulted in exactly four places, and each one's
+    /// **precondition** implies one of these clauses - so the guard is
+    /// structural, not a guess about the planner:
+    ///
+    /// - the live re-check of a scan that trusts the index (#444) and the
+    ///   TopN lane's matcher pass: both need a scan that is satisfied by
+    ///   the index (`filters_satisfied_by_index`) **and** a matcher pass
+    ///   (the filters, the OR/NOT groups, the elemMatch clauses). The
+    ///   scan's candidates came from the tree, so the tree can be stale.
+    ///   A filterless plan is satisfied by the index vacuously - it reads
+    ///   no tree, so it needs no counter;
+    /// - the index-only aggregation and the grouped count: they read the
+    ///   postings;
+    /// - the covering read: a `CompositeIndexRange` scan - i.e. any scan
+    ///   that is not a storage walk.
+    ///
+    /// A storage walk reads the documents themselves - it cannot be stale -
+    /// so it pays neither the lookup nor the handle's clone. That holds
+    /// for a filtered storage walk too: the filter is checked against the
+    /// document, not against the tree.
+    fn plan_needs_pending_counter(
+        plan: &crate::query::plan::QueryPlan,
+        query: &Query,
+    ) -> bool {
+        (plan.filters_satisfied_by_index
+            && (!plan.filters.is_empty()
+                || !plan.or_groups.is_empty()
+                || !plan.not_groups.is_empty()
+                || !plan.elem_match.is_empty()))
+            // The index-only aggregation counts the postings.
+            || !query.aggregations.is_empty()
+            // The grouped count reads the postings too.
+            || !query.group_by.is_empty()
+            // A scan that reads an index tree can carry a stale entry.
+            || !matches!(
+                plan.scan,
+                crate::query::plan::ScanType::SortedKeys { .. }
+                    | crate::query::plan::ScanType::FullCollection
+            )
     }
 
     /// The not-ready plan WITHOUT the IndexManager (#511).
@@ -4664,10 +4717,13 @@ impl Hako {
         }
 
         // SIMPLE CALL: No blob_file or encryption passed here!
+        // #513: the plan is moved, not copied - the executor owns it and the
+        // caller does not use it again (the copy allocated the plan's vectors
+        // and strings per query).
         let results = self.executor.execute_with_cancel(
             shard_arc,
             indexes.as_deref(),
-            plan.clone(),
+            plan,
             cancel,
             Some(self),
         )?;
@@ -6279,7 +6335,7 @@ impl Hako {
 
         let res = self
             .executor
-            .execute_aggregation(shard_arc, &indexes, plan.clone(), &query.aggregations);
+            .execute_aggregation(shard_arc, &indexes, plan, &query.aggregations);
 
         self.record_audit(AuditEntry {
             op: AccessOp::Query,
@@ -6343,7 +6399,7 @@ impl Hako {
 
         let res = self.executor.execute_grouped_aggregation(
             &indexes,
-            plan.clone(),
+            plan,
             &query.aggregations,
             &query.group_by,
         );
@@ -11764,6 +11820,112 @@ mod index_lock_scope_tests {
 
         drop(guard);
         pending.store(0, Ordering::Release);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #513: the pending index-op counter (#444) rides only the plans that
+    /// can READ a stale index entry.
+    ///
+    /// The counter is the guard against an index update that is still in
+    /// flight: the tree can carry a row's previous value, so a path that
+    /// answers from the tree without reading the row must not answer.
+    /// A storage walk reads the documents themselves - it cannot be stale -
+    /// so it pays neither the lookup nor the handle's clone. Every path
+    /// that CAN read a stale entry keeps the counter: a scan that trusts
+    /// the index (`filters_satisfied_by_index`), the aggregations (they
+    /// read the postings) and any scan that reads an index tree.
+    ///
+    /// The rows are numerous enough for the planner's index heuristic
+    /// (`collection_rows / workers > 50`), so the filtered plan really is
+    /// an index-served one - the test asserts the scan it got.
+    #[test]
+    fn the_pending_counter_rides_only_the_plans_that_read_an_index() {
+        let d = dir();
+        let db = Hako::open(
+            &d,
+            HakoConfig {
+                durability_mode: DurabilityMode::Manual,
+                background_maintenance: false,
+                ..Default::default()
+            },
+        )
+        .expect("open");
+        const ROWS: usize = 400;
+        for i in 0..ROWS {
+            let mut doc = HakoDoc::default();
+            doc.insert("tenant", Value::String(format!("t{:02}", i % 4)));
+            doc.insert("id", Value::Int(i as i64));
+            db.put_owned("records", &format!("r{i:04}"), doc).expect("put");
+        }
+        db.create_index("records", "tenant").expect("index");
+        assert!(db.await_quiescent(Duration::from_secs(30)), "quiescence");
+
+        // The collection's pending counter (the entry the lookup reads).
+        {
+            let mut map = db.index_inflight_by_collection.write().unwrap();
+            map.entry("records".to_string())
+                .or_insert_with(|| Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        }
+
+        let indexes = db.indexes.read().unwrap();
+        let plan_of = |q: &Query| db.plan_for(q, &indexes, ROWS, 4, true, false);
+
+        // A plain storage walk: no counter (the scan reads the documents).
+        let walk = plan_of(&Query::new("records").order_by("id", true));
+        assert!(
+            matches!(
+                walk.scan,
+                crate::query::plan::ScanType::SortedKeys { .. }
+                    | crate::query::plan::ScanType::FullCollection
+            ),
+            "the walk must be a storage walk (the test's premise): {:?}",
+            walk.scan
+        );
+        assert!(
+            walk.index_pending.is_none(),
+            "a storage walk cannot read a stale index entry: it must not carry the counter"
+        );
+
+        // A filtered storage walk: still no counter (the filter is checked
+        // against the document, not against the tree).
+        let residual = plan_of(
+            &Query::new("records").where_eq("nosuchfield", Value::String("x".into())),
+        );
+        assert!(
+            matches!(
+                residual.scan,
+                crate::query::plan::ScanType::SortedKeys { .. }
+                    | crate::query::plan::ScanType::FullCollection
+            ),
+            "the unindexed filter must stay a storage walk (the test's premise)"
+        );
+        assert!(
+            residual.index_pending.is_none(),
+            "a residual storage walk reads the documents: it must not carry the counter"
+        );
+
+        // An index-served filter: the counter (the postings can lag).
+        let filtered = plan_of(
+            &Query::new("records").where_eq("tenant", Value::String("t01".into())),
+        );
+        assert!(
+            filtered.filters_satisfied_by_index,
+            "the indexed filter must be served by the index (the test's premise)"
+        );
+        assert!(
+            filtered.index_pending.is_some(),
+            "an index-served filter must keep the counter"
+        );
+
+        // The index-only aggregation: the counter (it counts the postings).
+        let aggregated = plan_of(&Query::new("records").aggregate(
+            crate::query::query::AggregateOp::Count,
+        ));
+        assert!(
+            aggregated.index_pending.is_some(),
+            "the index-only aggregation must keep the counter"
+        );
+
         let _ = std::fs::remove_dir_all(&d);
     }
 }

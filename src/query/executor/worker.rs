@@ -74,7 +74,6 @@ pub fn run_task(task: QueryTask) -> Vec<(String, HakoDoc)> {
     let storage_guard = task.storage.as_ref().unwrap().read().unwrap();
     let blob_manager = storage_guard.blob_manager.as_ref();
 
-    let optimized_plan = prepare_optimized_plan(&task.plan);
     let proj_prefixes = crate::document::value::projection_prefixes(&task.plan.projection);
 
     for (id, pointer) in task.docs {
@@ -83,13 +82,13 @@ pub fn run_task(task: QueryTask) -> Vec<(String, HakoDoc)> {
         // blob inflation happens once below, concurrently (see execute()).
         match pointer {
             crate::storage::engine::Pointer::Inlined(shared) => {
-                decode_row(id, &shared, &task.plan, &optimized_plan, &proj_prefixes, &mut out);
+                decode_row(id, &shared, &task.plan, &proj_prefixes, &mut out);
             }
             other => {
                 // ponytail: shared read (see run_task above) â€” decode
                 // borrows, no per-row clone.
                 if let Ok(Some(bytes)) = storage_guard.read_pointer_shared(&other) {
-                    decode_row(id, &bytes, &task.plan, &optimized_plan, &proj_prefixes, &mut out);
+                    decode_row(id, &bytes, &task.plan, &proj_prefixes, &mut out);
                 }
             }
         }
@@ -117,7 +116,6 @@ fn decode_row(
     id: String,
     bytes: &[u8],
     plan: &crate::query::plan::QueryPlan,
-    optimized_plan: &crate::query::plan::QueryPlan,
     prefixes: &[&str],
     out: &mut Vec<(String, HakoDoc)>,
 ) {
@@ -125,7 +123,7 @@ fn decode_row(
     // Skeletons only â€” the caller inflates once, concurrently (see above).
     if !plan.projection.is_empty() {
         // issue #234: decode only projected/filter/order fields.
-        if let Some(doc) = unified_match_projected_doc(&id, bytes, optimized_plan, prefixes) {
+        if let Some(doc) = unified_match_projected_doc(&id, bytes, plan, prefixes) {
             out.push((id, doc));
         }
     } else if plan.filters_satisfied_by_index {
@@ -134,7 +132,7 @@ fn decode_row(
         }
     } else {
         // Slower Path: Query contains filters that the index couldn't verify
-        if let Some(doc) = unified_match_decode(&id, bytes, optimized_plan) {
+        if let Some(doc) = unified_match_decode(&id, bytes, plan) {
             out.push((id, doc));
         }
     }
@@ -145,15 +143,13 @@ pub fn run_task_projected(task: QueryTask) -> Vec<(String, Vec<(String, Value)>)
     let storage_guard = task.storage.as_ref().unwrap().read().unwrap();
     let blob_manager = storage_guard.blob_manager.clone();
 
-    let optimized_plan = prepare_optimized_plan(&task.plan);
-
     for (id, pointer) in task.docs {
-        if optimized_plan.filters_satisfied_by_index
-            && optimized_plan.or_groups.is_empty()
-            && optimized_plan.elem_match.is_empty()
-            && optimized_plan.not_groups.is_empty()
+        if task.plan.filters_satisfied_by_index
+            && task.plan.or_groups.is_empty()
+            && task.plan.elem_match.is_empty()
+            && task.plan.not_groups.is_empty()
         {
-            if let Some(cached) = storage_guard.projected_sidecar_get(&id, &optimized_plan.projection) {
+            if let Some(cached) = storage_guard.projected_sidecar_get(&id, &task.plan.projection) {
                 out.push((id, cached));
                 continue;
             }
@@ -161,7 +157,7 @@ pub fn run_task_projected(task: QueryTask) -> Vec<(String, Vec<(String, Value)>)
         // ponytail: shared read â€” the projected match borrows, no clone.
         if let Ok(Some(bytes)) = storage_guard.read_pointer_shared(&pointer) {
             // HIGH PERFORMANCE: Single-pass filtering and partial decoding.
-            if let Some(fields) = unified_match_projected(&id, &bytes, &optimized_plan) {
+            if let Some(fields) = unified_match_projected(&id, &bytes, &task.plan) {
                 storage_guard.projected_sidecar_put(&id, &fields);
                 out.push((id, fields));
             }
@@ -196,21 +192,6 @@ pub fn run_task_projected(task: QueryTask) -> Vec<(String, Vec<(String, Value)>)
 #[inline]
 pub(crate) fn doc_has_links(doc: &HakoDoc) -> bool {
     doc.fields.iter().any(|(_, v)| matches!(v, Value::BlobLink { .. }))
-}
-
-/// The plan the matcher works on.
-///
-/// #521: the numeric `id` rewrite is **gone**. It turned the numeric
-/// pattern into a string before the comparison, so the comparison was
-/// **textual** and the cross-type numeric rule never applied to the id
-/// field (`id Gt Int(9)` missed the id `"10"`, `id Eq Int(5)` missed the
-/// id `"05"`). The numeric comparison now happens in the matcher
-/// (`matches_id_flexible`), where the id is already a `&str` - so the
-/// answer is numeric **and** no `Value::String` is allocated per row.
-///
-/// The copy stays: the call sites keep the original plan immutable.
-pub(crate) fn prepare_optimized_plan(plan: &crate::query::plan::QueryPlan) -> crate::query::plan::QueryPlan {
-    plan.clone()
 }
 
 /// Unified decoder for full documents. Combines filter checking with object construction.
