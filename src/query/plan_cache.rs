@@ -296,10 +296,21 @@ fn hash_query(q: &Query, secondary_range_shape: bool) -> u64 {
     // running into each other), not a presence tag.
     if !q.filters.is_empty() {
         4u8.hash(&mut h); // the AND filters
+        // #550: a query with cursor bounds keeps the range filter's value
+        // in the key: the scan's bounds are the INTERSECTION of the
+        // filter's bound and the cursor's anchor, and the rebind does not
+        // rewrite the scan's bounds when a cursor is present (the anchor
+        // is in the key, the filter's value would not be) - a stale bound
+        // would answer the wrong rows.
+        let has_cursor_bounds = q.start_at.is_some()
+            || q.start_after.is_some()
+            || q.end_at.is_some()
+            || q.end_before.is_some();
         for f in &q.filters {
             f.field.hash(&mut h);
             (f.op as u8).hash(&mut h);
             let rebindable_range = secondary_range_shape
+                && !has_cursor_bounds
                 && order_field == Some(f.field.as_str())
                 && matches!(f.op,
                     crate::query::filter::Operator::Gt
