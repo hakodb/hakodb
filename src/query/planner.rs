@@ -1162,9 +1162,9 @@ impl QueryPlanner {
         op: &Operator,
         value: &Value,
     ) -> bool {
-        /// The bound is numeric: `is_int` tells the two numeric types
-        /// apart (the index's tag order does not join them).
-        fn bound_ok(
+        /// A numeric bound: `is_int` tells the two numeric types apart
+        /// (the index's tag order does not join them).
+        fn numeric_bound_ok(
             sec: &crate::index::secondary_index::SecondaryIndex,
             op: &Operator,
             b: f64,
@@ -1199,6 +1199,32 @@ impl QueryPlanner {
             }
             true
         }
+        /// One bound of the claim.
+        fn bound_ok(
+            sec: &crate::index::secondary_index::SecondaryIndex,
+            op: &Operator,
+            value: &Value,
+        ) -> bool {
+            match value {
+                Value::Int(i) => numeric_bound_ok(sec, op, *i as f64, true),
+                Value::Float(f) => numeric_bound_ok(sec, op, *f, false),
+                // #562: a String bound. The numeric-string bridge and the
+                // bool-like bridge reach rows the index's String-tag range
+                // cannot see (the range is built in the String group).
+                Value::String(s) => {
+                    if (s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok())
+                        && (sec.has_int_key() || sec.has_float_key())
+                    {
+                        return false;
+                    }
+                    if crate::query::filter::parse_bool_like(s).is_some() && sec.has_bool_key() {
+                        return false;
+                    }
+                    true
+                }
+                _ => true,
+            }
+        }
         let sec = indexes
             .secondary
             .get(collection)
@@ -1207,29 +1233,28 @@ impl QueryPlanner {
         match op {
             Operator::Between => match value {
                 Value::Array(bounds) if bounds.len() == 2 => {
-                    let num = |v: &Value| match v {
-                        Value::Int(i) => Some((*i as f64, true)),
-                        Value::Float(f) => Some((*f, false)),
-                        _ => None,
-                    };
-                    match (num(&bounds[0]), num(&bounds[1])) {
-                        (Some((lo, lo_int)), Some((hi, hi_int))) => {
-                            bound_ok(sec, &Operator::Gte, lo, lo_int)
-                                && bound_ok(sec, &Operator::Lte, hi, hi_int)
-                        }
-                        _ => true,
-                    }
+                    bound_ok(sec, &Operator::Gte, &bounds[0])
+                        && bound_ok(sec, &Operator::Lte, &bounds[1])
                 }
                 _ => true,
             },
-            _ => {
-                let (b, is_int) = match value {
-                    Value::Int(i) => (*i as f64, true),
-                    Value::Float(f) => (*f, false),
-                    _ => return true,
-                };
-                bound_ok(sec, op, b, is_int)
+            _ => bound_ok(sec, op, value),
+        }
+    }
+
+    /// #562: does this bound bridge to a type the index's tag order keeps
+    /// apart? A numeric String bridges to the numeric rows (the compare
+    /// parses it), a bool-like String to the Bool rows.
+    fn bridged_bound(value: &Value) -> bool {
+        match value {
+            Value::Int(_) | Value::Float(_) => true,
+            Value::String(s) => {
+                s.parse::<i64>().is_ok()
+                    || s.parse::<f64>().is_ok()
+                    || crate::query::filter::parse_bool_like(s).is_some()
             }
+            Value::Array(bounds) => bounds.iter().any(Self::bridged_bound),
+            _ => false,
         }
     }
 
@@ -1263,7 +1288,7 @@ impl QueryPlanner {
                     _ => false,
                 },
                 Operator::Gt | Operator::Gte | Operator::Lt | Operator::Lte | Operator::Between => {
-                    matches!(value, Value::Int(_) | Value::Float(_) | Value::Array(_))
+                    Self::bridged_bound(value)
                         && !Self::range_claim_exhaustive(indexes, collection, field, op, value)
                 }
                 _ => false,
