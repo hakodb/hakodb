@@ -506,15 +506,26 @@ impl QueryPlanner {
                                 // next tuple: an exclusive bound skips the
                                 // group, an inclusive one keeps it - the
                                 // rule the secondary index path follows.
-                                let start = match (&query.start_at, &query.start_after) {
-                                    (Some(v), _) => Bound::Included(build_cursor_range(&idx.definition, v, false)),
-                                    (_, Some(v)) => Bound::Excluded(build_cursor_range(&idx.definition, v, true)),
-                                    _ => Bound::Unbounded,
-                                };
-                                let end = match (&query.end_at, &query.end_before) {
-                                    (Some(v), _) => Bound::Included(build_cursor_range(&idx.definition, v, true)),
-                                    (_, Some(v)) => Bound::Excluded(build_cursor_range(&idx.definition, v, false)),
-                                    _ => Bound::Unbounded,
+                                //
+                                // #550: the cursor's bounds are DIRECTIONAL:
+                                // the anchor names the page's FIRST row in
+                                // the ORDER BY's direction. When the tree's
+                                // order is the query's order the cursor's
+                                // lower bound is the range's lower bound;
+                                // when the tree runs the other way (the
+                                // leading field's direction differs -
+                                // `reverse_scan`) they swap - and the
+                                // sentinel moves with the side.
+                                let (start, end) = if reverse_scan {
+                                    (
+                                        Self::cursor_bound(&idx.definition, &query.end_at, &query.end_before, true),
+                                        Self::cursor_bound(&idx.definition, &query.start_at, &query.start_after, false),
+                                    )
+                                } else {
+                                    (
+                                        Self::cursor_bound(&idx.definition, &query.start_at, &query.start_after, true),
+                                        Self::cursor_bound(&idx.definition, &query.end_at, &query.end_before, false),
+                                    )
                                 };
                                 (
                                     vec![(start, end)],
@@ -573,19 +584,39 @@ impl QueryPlanner {
                     if covers_all || rejects_missing || Self::has_cursor_bounds(query) {
                     // #250 follow-up: derive index bounds from filter
                     // ranges on the order field (e.g. `score BETWEEN a AND b
-                    // ORDER BY score`). Existing cursor bounds still win if
-                    // present (they are explicit user pagination).
+                    // ORDER BY score`).
+                    //
+                    // #550: the cursor's bounds do not REPLACE the filter's
+                    // bounds - they INTERSECT them. The page is the rows the
+                    // filter accepts, at/after the anchor; replacing the
+                    // filter's bound dropped the filter (the range path
+                    // then marks it "satisfied by the index", so nothing
+                    // re-checked it) and answered rows the query rejects.
+                    //
+                    // The cursor's bounds are also DIRECTIONAL: the anchor
+                    // names the page's FIRST row in the ORDER BY's
+                    // direction, so in a descending scan the cursor's lower
+                    // bound is the range's UPPER bound (the index's tree is
+                    // in the value order; the descending query walks it
+                    // backwards).
                     let (filter_start, filter_end) = Self::secondary_filter_bounds(query, &first_order.field);
-                    let start = match (&query.start_at, &query.start_after) {
+                    let cursor_lower = match (&query.start_at, &query.start_after) {
                         (Some(v), _) if !v.is_empty() => Bound::Included(IndexKey::from(crate::index::index_key::encode_scalar(&v[0]))),
                         (_, Some(v)) if !v.is_empty() => Bound::Excluded(IndexKey::from(crate::index::index_key::encode_scalar(&v[0]))),
-                        _ => filter_start,
+                        _ => Bound::Unbounded,
                     };
-                    let end = match (&query.end_at, &query.end_before) {
+                    let cursor_upper = match (&query.end_at, &query.end_before) {
                         (Some(v), _) if !v.is_empty() => Bound::Included(IndexKey::from(crate::index::index_key::encode_scalar(&v[0]))),
                         (_, Some(v)) if !v.is_empty() => Bound::Excluded(IndexKey::from(crate::index::index_key::encode_scalar(&v[0]))),
-                        _ => filter_end,
+                        _ => Bound::Unbounded,
                     };
+                    let (cursor_start, cursor_end) = if first_order.ascending {
+                        (cursor_lower, cursor_upper)
+                    } else {
+                        (cursor_upper, cursor_lower)
+                    };
+                    let start = Self::tighter_lower(filter_start, cursor_start);
+                    let end = Self::tighter_upper(filter_end, cursor_end);
 
                     let order_satisfied = query.order_by.len() == 1;
                     let mut filters_empty = query.filters.is_empty() && query.or_groups.is_empty();
@@ -1129,6 +1160,72 @@ impl QueryPlanner {
             }
         }
         (start, end)
+    }
+
+    /// #550: the cursor's bound for one side of a composite range.
+    ///
+    /// The tie group (the documents that share the anchor's tuple) is kept
+    /// by an INCLUSIVE bound and skipped by an EXCLUSIVE one. The sentinel
+    /// (`tuple + 0xFF`) marks the group's far end: at the range's LOWER
+    /// end the inclusive bound keeps the group WITHOUT the sentinel, at
+    /// the UPPER end it keeps it WITH the sentinel.
+    ///
+    /// `lower`: the bound is the range's lower end.
+    fn cursor_bound(
+        def: &CompositeIndexDefinition,
+        at: &Option<Vec<Value>>,
+        after: &Option<Vec<Value>>,
+        lower: bool,
+    ) -> Bound<OrderKey> {
+        match (at, after) {
+            (Some(v), _) => Bound::Included(build_cursor_range(def, v, !lower)),
+            (_, Some(v)) => Bound::Excluded(build_cursor_range(def, v, lower)),
+            _ => Bound::Unbounded,
+        }
+    }
+
+    /// #550: the tighter of two lower bounds (the intersection): the
+    /// greater key wins, and an EXCLUSIVE bound beats an INCLUSIVE one on
+    /// the same key.
+    fn tighter_lower(a: Bound<IndexKey>, b: Bound<IndexKey>) -> Bound<IndexKey> {
+        match (a, b) {
+            (Bound::Unbounded, x) => x,
+            (x, Bound::Unbounded) => x,
+            (Bound::Included(x), Bound::Included(y)) => {
+                if x >= y { Bound::Included(x) } else { Bound::Included(y) }
+            }
+            (Bound::Included(x), Bound::Excluded(y)) => {
+                if x > y { Bound::Included(x) } else { Bound::Excluded(y) }
+            }
+            (Bound::Excluded(x), Bound::Included(y)) => {
+                if y > x { Bound::Included(y) } else { Bound::Excluded(x) }
+            }
+            (Bound::Excluded(x), Bound::Excluded(y)) => {
+                if x >= y { Bound::Excluded(x) } else { Bound::Excluded(y) }
+            }
+        }
+    }
+
+    /// #550: the tighter of two upper bounds (the intersection): the
+    /// lesser key wins, and an EXCLUSIVE bound beats an INCLUSIVE one on
+    /// the same key.
+    fn tighter_upper(a: Bound<IndexKey>, b: Bound<IndexKey>) -> Bound<IndexKey> {
+        match (a, b) {
+            (Bound::Unbounded, x) => x,
+            (x, Bound::Unbounded) => x,
+            (Bound::Included(x), Bound::Included(y)) => {
+                if x <= y { Bound::Included(x) } else { Bound::Included(y) }
+            }
+            (Bound::Included(x), Bound::Excluded(y)) => {
+                if x < y { Bound::Included(x) } else { Bound::Excluded(y) }
+            }
+            (Bound::Excluded(x), Bound::Included(y)) => {
+                if y < x { Bound::Included(y) } else { Bound::Excluded(x) }
+            }
+            (Bound::Excluded(x), Bound::Excluded(y)) => {
+                if x <= y { Bound::Excluded(x) } else { Bound::Excluded(y) }
+            }
+        }
     }
 
     /// #250: composite `(eq_prefix..., order_field)` with a single range
