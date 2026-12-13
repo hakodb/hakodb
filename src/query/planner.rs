@@ -1097,7 +1097,10 @@ impl QueryPlanner {
     /// its Int/Float alternatives are probed exactly. A bool-like String
     /// candidate ("true"/"false", #542) keeps stored Bool rows the scan
     /// accepts but no exact key probes — gated on `has_bool_key`.
-    /// No secondary map means no flags to trust: fail closed.
+    /// #590: no secondary map means no flags to trust - but only a field
+    /// an index CLAIMS can hide a row: the secondary union (the flags) or
+    /// a composite KEY field (the prefix probe). A field no index claims
+    /// is a post-scan filter everywhere, so the claim holds there.
     pub(crate) fn claim_exhaustive(
         indexes: &IndexManager,
         collection: &str,
@@ -1108,21 +1111,44 @@ impl QueryPlanner {
             .secondary
             .get(collection)
             .and_then(|m| m.get(field));
+        // #590: without a secondary index there are no flags - but the
+        // claim is about the fields an INDEX claims the value for. The
+        // composite prefix probe is the only other claimer, and it claims
+        // a KEY field; every other route evaluates the filter post-scan
+        // (the semantic compare - the same one the index-time predicates
+        // use), so a field no index claims cannot hide a row.
+        let no_claimer = !Self::composite_claims_field(indexes, collection, field);
         match value {
-            Value::Int(i) => sec.is_some_and(|s| {
+            Value::Int(i) => sec.map_or(no_claimer, |s| {
                 !s.has_noncanonical_numeric_string() && !((*i == 0 || *i == 1) && s.has_bool_key())
             }),
-            Value::Float(_) => sec.is_some_and(|s| !s.has_noncanonical_numeric_string()),
+            Value::Float(_) => sec.map_or(no_claimer, |s| !s.has_noncanonical_numeric_string()),
             Value::String(s) if crate::query::filter::parse_bool_like(s).is_some() => {
-                sec.is_some_and(|s| !s.has_bool_key())
+                sec.map_or(no_claimer, |s| !s.has_bool_key())
             }
             // #573: a Bool candidate reads as 0/1 against an Int, so a
             // stored `Int(0)`/`Int(1)` matches it - and the alternatives
             // union enumerates no numeric spelling for a Bool, so no
             // exact-key probe can see that row.
-            Value::Bool(_) => sec.is_some_and(|s| !s.has_bridge_int_key()),
+            Value::Bool(_) => sec.map_or(no_claimer, |s| !s.has_bridge_int_key()),
             _ => true,
         }
+    }
+
+    /// #590: does a composite index claim this field's value? Only a KEY
+    /// field: the prefix probe (`try_plan_composite_eq`) claims the
+    /// candidate's value there, and it enumerates the same closure as the
+    /// secondary union (no numeric spelling for a Bool, the canonical
+    /// spellings only for a number) - so a composite key field hides the
+    /// same rows the union hides. A composite index's FILTER group is not
+    /// a claim: the predicate is evaluated with the semantic compare
+    /// (`CompositeIndexDefinition::filter_passes`), the same compare the
+    /// query's filter uses.
+    fn composite_claims_field(indexes: &IndexManager, collection: &str, field: &str) -> bool {
+        indexes
+            .composite
+            .indexes_for_collection(collection)
+            .any(|idx| idx.definition.fields.iter().any(|f| f.field == field))
     }
 
     /// #561: the aggregation fast path's own exhaustiveness claim.
