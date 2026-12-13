@@ -69,8 +69,14 @@ pub struct SecondaryIndex {
     /// contract.
     #[serde(skip)]
     has_string_key: bool,
+    /// #573: does any key carry an `Int(0)` or an `Int(1)`? The semantic
+    /// compare reads a Bool as 0/1 against an Int (`compare_values`'s
+    /// bool/int bridge), so those two values are the only Int keys an
+    /// `Eq Bool` candidate can match - and no exact-key probe of the Bool
+    /// key can see them. Same derived/monotonic contract.
+    #[serde(skip)]
+    has_bridge_int_key: bool,
 }
-
 /// (#526 cross-type risk of one encoded key; #560 the numeric TYPE it
 /// carries): a Bool key (tag 1), or a String key (tag 4: len-prefixed
 /// payload) whose payload parses as a number but is not that number's
@@ -106,6 +112,20 @@ fn key_cross_type_risk(bytes: &[u8]) -> (bool, bool, bool, bool, bool, bool) {
     }
 }
 
+/// #573: does this key carry an `Int(0)` or an `Int(1)`? The semantic
+/// compare reads a Bool as 0/1 against an Int (`compare_values`'s
+/// bool/int bridge), so those two values are the only Int keys an
+/// `Eq Bool` candidate can match - and no exact-key probe of the Bool key
+/// can see them.
+fn is_bridge_int_key(bytes: &[u8]) -> bool {
+    bytes.first() == Some(&2)
+        && bytes
+            .get(1..9)
+            .and_then(|b| <[u8; 8]>::try_from(b).ok())
+            .map(i64::from_be_bytes)
+            .is_some_and(|v| v == 0 || v == 1)
+}
+
 /// The load path rebuilds the derived count (#476). The bytes are the
 /// map's bytes: a one-field struct serializes like its field, so a
 /// snapshot written before the count existed still loads.
@@ -115,7 +135,8 @@ impl<'de> Deserialize<'de> for SecondaryIndex {
         let doc_count = map.values().map(|ids| ids.len()).sum();
         let (mut has_noncanonical_numeric_string, mut has_numeric_string, mut has_bool_key) =
             (false, false, false);
-        let (mut has_int_key, mut has_float_key, mut has_string_key) = (false, false, false);
+        let (mut has_int_key, mut has_float_key, mut has_string_key, mut has_bridge_int_key) =
+            (false, false, false, false);
         for key in map.keys() {
             let (noncanonical, numeric, boolean, int, float, string) =
                 key_cross_type_risk(key.as_bytes());
@@ -125,6 +146,7 @@ impl<'de> Deserialize<'de> for SecondaryIndex {
             has_int_key |= int;
             has_float_key |= float;
             has_string_key |= string;
+            has_bridge_int_key |= is_bridge_int_key(key.as_bytes());
         }
         Ok(Self {
             map,
@@ -135,6 +157,7 @@ impl<'de> Deserialize<'de> for SecondaryIndex {
             has_int_key,
             has_float_key,
             has_string_key,
+            has_bridge_int_key,
         })
     }
 }
@@ -179,6 +202,11 @@ impl SecondaryIndex {
         self.has_float_key
     }
 
+    /// #573: any `Int(0)`/`Int(1)` key in this index (see the field doc).
+    pub fn has_bridge_int_key(&self) -> bool {
+        self.has_bridge_int_key
+    }
+
     /// #560: does this index hold BOTH numeric types? Then its key order
     /// (the Int group before the Float group) is not the numeric order
     /// the semantic compare and the ORDER BY sort use.
@@ -199,6 +227,7 @@ impl SecondaryIndex {
         self.has_int_key |= int;
         self.has_float_key |= float;
         self.has_string_key |= string;
+        self.has_bridge_int_key |= is_bridge_int_key(bytes);
     }
 
     pub fn insert(&mut self, key: IndexKey, doc_id: String) {
@@ -256,6 +285,7 @@ impl SecondaryIndex {
         self.has_int_key = false;
         self.has_float_key = false;
         self.has_string_key = false;
+        self.has_bridge_int_key = false;
     }
 }
 
