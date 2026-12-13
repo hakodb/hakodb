@@ -1779,9 +1779,13 @@ impl ParallelQueryExecutor {
         plan.scan_limit.is_none()
             && !plan.filters.is_empty()
             && !plan.filters_satisfied_by_index
-            && plan.or_groups.is_empty()
-            && plan.elem_match.is_empty()
-            && plan.not_groups.is_empty()
+            // #579 (#407 G7): an OR group, an elemMatch clause and a NOT
+            // group are matcher passes - but the per-row matcher DECIDES
+            // them (the per-group result vector, the element pass, the
+            // negated-group pass - the same passes the legacy matcher
+            // runs), so the lane may serve them. They used to be refused
+            // here, which sent every such query to the materialising path
+            // (every candidate materialised and decoded).
             // #407 G4: the veto is only needed when the PLAN still carries
             // the window (the legacy pipeline applies it in PHASE 6; the
             // fused lane does not). The index paths that bake the bounds
@@ -3121,9 +3125,9 @@ impl ParallelQueryExecutor {
         plan.scan_limit.is_none()
             && !plan.filters.is_empty()
             && !plan.filters_satisfied_by_index
-            && plan.or_groups.is_empty()
-            && plan.elem_match.is_empty()
-            && plan.not_groups.is_empty()
+            // #579 (#407 G7): the OR groups, the elemMatch clauses and the
+            // NOT groups are decided by the same per-row matcher (see
+            // `residual_filter_eligible`).
             && !plan.has_cursor_bounds
             && (plan.order_by.is_empty() || plan.order_by_satisfied)
             && !(matches!(plan.scan, ScanType::SortedKeys { .. }) && plan.offset.unwrap_or(0) > 0)
@@ -3141,6 +3145,18 @@ impl ParallelQueryExecutor {
         storage_arc: Arc<RwLock<StorageEngine>>,
         plan: &QueryPlan,
     ) -> Result<Option<Vec<(String, Vec<(String, Value)>)>>> {
+        // #579: the sidecar answers the AND conjuncts only - a matcher pass
+        // (an OR group, an elemMatch clause, a NOT group) decides rows the
+        // dense arrays cannot see, so the sidecar must not serve them. (The
+        // caller's gate used to refuse those shapes; now that the gate
+        // admits them, the guard lives here, where the doc comment says it
+        // is.)
+        if !plan.or_groups.is_empty()
+            || !plan.elem_match.is_empty()
+            || !plan.not_groups.is_empty()
+        {
+            return Ok(None);
+        }
         if plan.filters.len() != 1 || plan.projection.is_empty() {
             return Ok(None);
         }
@@ -4626,6 +4642,44 @@ mod tests {
     /// the bounds. The veto is only needed when the plan still carries the
     /// window - the legacy pipeline applies it in PHASE 6, the fused lane
     /// does not.
+    /// #579 (#407 G7): the OR groups, the elemMatch clauses and the NOT
+    /// groups are matcher passes - but the per-row matcher decides them,
+    /// so the lane serves them. They used to be refused here, which sent
+    /// every such query to the materialising path (every candidate
+    /// materialised and decoded).
+    #[test]
+    fn the_matcher_pass_shapes_are_eligible() {
+        let name_eq = Filter {
+            field: "name".into(),
+            op: Operator::Eq,
+            value: crate::document::value::Value::String("name-7".into()),
+        };
+
+        let mut plan = residual_plan(Vec::new());
+        plan.or_groups.push(vec![name_eq.clone()]);
+        assert!(ParallelQueryExecutor::residual_filter_eligible(&plan));
+        assert!(ParallelQueryExecutor::raw_residual_eligible(&plan));
+        assert!(ParallelQueryExecutor::projected_residual_eligible(&plan));
+
+        let mut plan = residual_plan(Vec::new());
+        plan.elem_match.push(crate::query::query::ElemMatch {
+            field: "tags".into(),
+            filters: vec![name_eq.clone()],
+        });
+        assert!(ParallelQueryExecutor::residual_filter_eligible(&plan));
+        assert!(ParallelQueryExecutor::raw_residual_eligible(&plan));
+        assert!(ParallelQueryExecutor::projected_residual_eligible(&plan));
+
+        let mut plan = residual_plan(Vec::new());
+        plan.not_groups.push(crate::query::filter::FilterGroup {
+            logic: crate::query::filter::FilterLogic::And,
+            filters: vec![name_eq],
+        });
+        assert!(ParallelQueryExecutor::residual_filter_eligible(&plan));
+        assert!(ParallelQueryExecutor::raw_residual_eligible(&plan));
+        assert!(ParallelQueryExecutor::projected_residual_eligible(&plan));
+    }
+
     #[test]
     fn a_cursor_page_whose_scan_carries_the_bounds_is_eligible() {
         // The bounds ride the walk: the planner cleared the window.
