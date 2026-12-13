@@ -30,6 +30,8 @@ fn effective_config_reflects_live_setters() {
     assert_eq!(initial["durability_mode"], "interval");
     assert_eq!(initial["commit_trigger_mode"], "legacy");
     assert_eq!(initial["group_commit_interval_ms"], 5);
+    // #585: open-time blob threshold is reported (engine default 16 KiB).
+    assert_eq!(initial["value_blob_threshold_bytes"], 16 * 1024);
 
     // Changing the interval must not change the trigger mode implicitly.
     db.set_group_commit_interval_ms_all(30);
@@ -52,10 +54,13 @@ fn explicit_strict_config_is_reported_at_open() {
         durability_mode: DurabilityMode::Interval,
         commit_trigger_mode: CommitTriggerMode::StrictTime,
         group_commit_interval_ms: 30,
+        value_blob_threshold_bytes: 1_048_576,
         ..Default::default()
     };
     let db = Hako::open(&d, cfg).expect("open");
     let report = db.effective_config();
+    // #585: a non-default open-time threshold reports verbatim.
+    assert_eq!(report["value_blob_threshold_bytes"], 1_048_576);
     assert_eq!(report["commit_trigger_mode"], "strict-time");
     assert_eq!(report["group_commit_max_ops"], 128);
     let _ = std::fs::remove_dir_all(&d);

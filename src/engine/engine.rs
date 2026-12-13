@@ -6290,6 +6290,18 @@ impl Hako {
             "group_commit_interval_ms": interval_ms,
             "group_commit_max_ops": max_ops,
             "query_workers": self.config.query_workers,
+            // Static open-time config (#585): reported so downstream
+            // (hakobackend [engine] knobs) can verify overrides took
+            // effect — no public config getter exists and `config` is
+            // pub(crate). The encryption key is never reported.
+            "value_blob_threshold_bytes": self.config.value_blob_threshold_bytes,
+            "mmap_size": self.config.mmap_size,
+            "page_size": self.config.page_size,
+            "page_cache_capacity": self.config.page_cache_capacity,
+            "auto_compaction_threshold_bytes": self.config.auto_compaction_threshold_bytes,
+            "max_inlined_memory_bytes": self.config.max_inlined_memory_bytes,
+            "wal_reserve_bytes": self.config.wal_reserve_bytes,
+            "columnar_sidecar": self.config.columnar_sidecar,
             "compression": { "enabled": self.config.use_compression, "level": self.config.compression_level },
             "maintenance": {
                 "background": self.config.background_maintenance,
