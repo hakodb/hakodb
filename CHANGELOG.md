@@ -2,6 +2,153 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.25.7 - The query answers the same rows the sweep answers
+
+Thirty-four rounds, each on its own pull request, each with its own
+measurement. Thirty-eight pull requests in all - the rounds plus the
+contributor guide, the FFI symbol rename that rode the LIKE round, a stale
+test assertion and the session's standing rules.
+
+The FFI gains three symbols (`hk_query_where_like`,
+`hk_query_where_ends_with`, `hk_query_where_not_json`); nothing else
+changes in the ABI, the Rust API is additive only, the document format
+stays v5 and the sync protocol does not change. **The results do change**:
+this round fixes a family of wrong-answer bugs.
+
+**The plan-cache family** (a cached plan answered a *different* query)
+
+- **The cache key ignored the OR groups** (#517) - two queries that
+  differed only in their OR groups shared a plan, so the second query
+  answered the first one's rows.
+- **The cache key ignored the projection** (#522) - a projected query and
+  its unprojected twin shared a plan.
+- **The cache key hashed the projection, not the GROUP BY fields** (#522)
+  - the grouped and the plain query collided.
+- **The cache key hashed the value, not the contents** (#523) - a Binary
+  or Map value hashed by its pointer, so two different values collided.
+- **The rebind rewrote the scan but not the predicate** (#524) - a cached
+  plan's scan bounds moved to the new range while its filter stayed on the
+  old one.
+- **The cache key collided on an array-valued cursor anchor** (#545) - the
+  anchor's pointer, not its contents.
+
+**The planner family** (the plan itself was wrong)
+
+- **An OR group was planned as an exact index lookup** (#516) - a group
+  with a non-`Eq` operator probed one exact key and answered with the
+  rows of that key alone.
+- **A numeric id pattern matched a string-only operator** (#518) - and an
+  id filter compared its numeric pattern **lexically** (#521), so `id > 9`
+  answered with `id > "10"`'s rows.
+- **An elemMatch clause was cut by the LIMIT** (#508) - the TopN lane
+  stopped at the candidates, not at the matches.
+- **The composite walk could serve the row set** (#505) - the tree's
+  dropped documents (the ones missing an indexed field) were exactly the
+  documents the query rejects.
+
+**The candidate-budget family** (the page was cut over the *candidates*)
+
+- **The id-order scan's offset cut over the raw rows** (#553) - the
+  offset skipped rows, not matches, so the page came back short.
+- **The composite prefix-order plan cut over the candidates** (#554) - the
+  same shape on the composite route.
+- **The full-text scan truncated its candidates before the residual
+  filter** (#564) - the same shape on the FTS route.
+- **An OR group truncated the scan's candidates** (#582) - the same shape
+  on the OR route.
+
+**The index-claim family** (the index's exhaustiveness claim was not
+exhaustive - the index route hid rows the sweep answers)
+
+- **The numeric-alternatives union was not exhaustive** (#526, #535) -
+  the union probed the canonical spellings only, so a stored `"0005"`
+  vanished from an `Eq Int(5)` answer.
+- **A numeric range over a mixed Int/Float field** (#560) - the index's
+  tag order keeps the two types apart, the compare joins them.
+- **The aggregation fast path answered from one numeric key** (#561) -
+  and from one numeric **spelling** (#570).
+- **A String bound over a numeric field** (#562) - and a Bool bound
+  (#569).
+- **An `Eq` filter with a Bool value lost the Int(0)/Int(1) rows** (#573)
+  - the bool bridge accepts them, the union enumerates no numeric
+  spelling for a Bool.
+- **The gate failed closed for every field without a secondary index**
+  (#590) - the sweep is the correct answer, but it is the slow one, and
+  it dropped the composite route that could have served the query. The
+  gate now fails closed only for the fields an index actually claims.
+
+**The cursor family**
+
+- **The fused residual lane declined a cursor page whose scan carried the
+  bounds** (#549) - the cursor page fell to the materialising path.
+- **A cursor page's range bounds did not meet the filter's bound** (#550)
+  - the page could run past the filter's range, and it ignored the ORDER
+  BY's direction.
+
+**The aggregation family**
+
+- **The index-only aggregation over a range filter** (#543) - a new lane.
+- **The aggregation fast path answered a query with an elemMatch
+  clause** (#555) - the fast path counts the postings, so it cannot
+  decide an element-level predicate.
+
+**The new capabilities**
+
+- **The logical NOT** (#503) - a negated filter group, with its FFI symbol
+  (`hk_query_where_not_json`).
+- **The null and exists operators** (#504) - `isNull`, `isNotNull`,
+  `exists`.
+- **The LIKE pattern and the EndsWith suffix operators** (#507) - with
+  their FFI symbols (`hk_query_where_like`, `hk_query_where_ends_with`).
+
+**The config**
+
+- **effective_config() omitted the static open-time knobs** (#585) - the
+  blob threshold, the mmap size, the page size, the page cache, the
+  compaction threshold, the inlined-memory cap, the WAL reserve and the
+  columnar sidecar flag are now reported, so a downstream that sets them
+  can verify the override took effect. The encryption key is never
+  reported.
+
+**The perf**
+
+- **The query path paid for work it could not use** (#513) - the hot
+  path's allocations and locks.
+- **A query that cannot touch the index waited for the index lock**
+  (#511).
+- **A pushed scan page disqualified the fused lane** (#578) - the rule
+  is now structural (a candidate budget may only ride a plan whose every
+  candidate is a match).
+- **The OR groups, the elemMatch clauses and the NOT groups ride the
+  fused lane** (#579) - the matcher already decides those shapes; the
+  gate's refusal was the only thing keeping them out.
+
+**The evidence**
+
+- Each round measured its own shape on the box: the probe A/B (five
+  rounds, both orders, interleaved; the medians and the CV) + the null
+  control (the base side twice) + the 17 lanes, warm and cold. The
+  verdict is the **row set**: the base answered the wrong rows in every
+  wrong-answer round (the short page, the lost Int rows, the wrong
+  count, the wrong sum, the dropped OR-group rows).
+- The lane parity, every round: the checksums are identical on both
+  sides (17/17 OK, warm and cold). Where a lane flagged outside the
+  +/-5% band, the change's own route never touches that lane (the point
+  reads, the cursor page, the write path, the full-text route), and the
+  base-against-itself null control measures the box's own spread on the
+  same lanes.
+- The full test suite green on every round (the websocket-sync room-choice
+  test is skipped by the repo's standing rule - it starts local servers
+  and hangs in the sandbox) and `cargo clippy --all-targets` with zero
+  warnings on every round.
+
+**The source-level note**: the `SecondaryIndex` gains eight flag getters
+(`has_int_key`, `has_float_key`, `has_bool_key`, `has_string_key`,
+`has_numeric_string`, `has_noncanonical_numeric_string`,
+`has_bridge_int_key`, `has_mixed_numeric_keys`) and `Query` gains the
+`where_is_null`, `where_is_not_null`, `where_exists`, `where_not` and
+`where_not_any` builders - all additive.
+
 ### v0.25.6 - The index speaks the value order and the cursor speaks the whole key space
 
 Twenty-two rounds, no change to the FFI/ABI (the generated `hakodb.h` is
