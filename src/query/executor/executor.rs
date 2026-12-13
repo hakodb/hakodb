@@ -1803,15 +1803,7 @@ impl ParallelQueryExecutor {
     /// materialising pipeline remains the fallback for every other kind
     /// (union, FTS, vector, traverse, cursor): semantics are unchanged.
     fn residual_scan_supported(scan: &ScanType) -> bool {
-        matches!(
-            scan,
-            ScanType::FullCollection
-                | ScanType::SortedKeys { .. }
-                | ScanType::SecondaryIndex { .. }
-                | ScanType::SecondaryIndexRange { .. }
-                | ScanType::CompositeIndex { .. }
-                | ScanType::CompositeIndexRange { .. }
-        )
+        crate::query::plan::residual_capable_scan(scan)
     }
 
     /// Borrow-scoped walk over the scan sources the fused residual lane can
