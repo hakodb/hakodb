@@ -30,3 +30,13 @@
 - Do NOT run `cargo fmt` in this repo: it rewrites line endings and reformats whole files, destroying minimal diffs. Keep edits targeted; rely on the surrounding style.
 - Run `cargo clippy --all-targets` before push; zero warnings. CI does not gate on clippy, so this is the only check.
 - Clear all compiler and clippy warnings before `cargo publish`.
+
+## Tests
+- Skip the websocket-sync test `cloud_sync_rooms::clients_choose_which_server_to_sync_to` by default: `cargo test --no-fail-fast -- --skip clients_choose_which_server_to_sync_to`. It starts local websocket servers and hangs in this sandbox (it ran for 55 min on 2026-12-12 and had to be killed). Run it only when the task is about cloud/socket sync, and say so in the report.
+- `--no-fail-fast` for the full suite: cargo stops at the first failing test binary, so one failure hides every target after it.
+
+## Reasoning & Execution Guardrails
+- **Bounded Chain of Thought:** Use concise, bulleted chain-of-thought reasoning to plan before acting, then immediately execute a tool call or output the response. Do not re-derive settled steps or loop through exhaustive edge-case checks before taking a concrete action.
+- **Act, Don't Narrate:** Never state what tool you are going to run in plain text without invoking the tool in the same turn.
+- **2-Strike Loop Breaker:** Never repeat the exact same tool call, file read, or shell command with identical arguments. If an approach or command fails twice without new evidence, stop reasoning about it, summarize the blocker in 2 sentences, and either switch to a different diagnostic approach or ask the user for clarification.
+- **Incremental Verification:** Do not attempt to solve the entire multi-file problem in a single reasoning pass. Form a minimal hypothesis, inspect or edit one target, and use the tool output to guide the next thought step.
