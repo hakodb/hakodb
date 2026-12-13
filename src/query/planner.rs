@@ -1162,6 +1162,15 @@ impl QueryPlanner {
         op: &Operator,
         value: &Value,
     ) -> bool {
+        /// #569: a Bool BOUND. The Bool tag group is the FIRST one, so
+        /// the range starts there and sweeps every later group, while the
+        /// compare bridges only Bool -> Int (as 0/1) and REJECTS a String
+        /// row against a Bool bound (the String-vs-Bool arm fails the
+        /// bool bridge). The claim holds only when the field holds
+        /// neither Int rows (the bridge's window) nor String rows.
+        fn bool_bound_ok(sec: &crate::index::secondary_index::SecondaryIndex) -> bool {
+            !(sec.has_int_key() || sec.has_string_key())
+        }
         /// A numeric bound: `is_int` tells the two numeric types apart
         /// (the index's tag order does not join them).
         fn numeric_bound_ok(
@@ -1208,6 +1217,8 @@ impl QueryPlanner {
             match value {
                 Value::Int(i) => numeric_bound_ok(sec, op, *i as f64, true),
                 Value::Float(f) => numeric_bound_ok(sec, op, *f, false),
+                // #569: a Bool bound (see `bool_bound_ok`).
+                Value::Bool(_) => bool_bound_ok(sec),
                 // #562: a String bound. The numeric-string bridge and the
                 // bool-like bridge reach rows the index's String-tag range
                 // cannot see (the range is built in the String group).
@@ -1244,10 +1255,11 @@ impl QueryPlanner {
 
     /// #562: does this bound bridge to a type the index's tag order keeps
     /// apart? A numeric String bridges to the numeric rows (the compare
-    /// parses it), a bool-like String to the Bool rows.
+    /// parses it), a bool-like String to the Bool rows, a Bool to the Int
+    /// rows (as 0/1).
     fn bridged_bound(value: &Value) -> bool {
         match value {
-            Value::Int(_) | Value::Float(_) => true,
+            Value::Int(_) | Value::Float(_) | Value::Bool(_) => true,
             Value::String(s) => {
                 s.parse::<i64>().is_ok()
                     || s.parse::<f64>().is_ok()
