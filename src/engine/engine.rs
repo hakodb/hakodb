@@ -19,7 +19,7 @@ use crate::index::manager::IndexManager;
 use crate::index::service::IndexingService;
 use crate::index::storage::index_storage::IndexStorage;
 use crate::index::traverse::TraverseSpec;
-use crate::query::executor::executor::ParallelQueryExecutor;
+use crate::query::executor::executor::{ParallelQueryExecutor, MAX_GROUP_COUNT};
 use crate::query::join::{Join, JoinRow};
 use crate::query::plan_cache::PlanCache;
 use crate::query::query::{AggregateOp, Query};
@@ -6586,6 +6586,17 @@ impl Hako {
         &self,
         query: Query,
     ) -> Result<Vec<crate::query::query::GroupRow>> {
+        self.execute_grouped_aggregation_capped(query, MAX_GROUP_COUNT)
+    }
+
+    /// The grouped aggregation with an explicit group cap (#600): the
+    /// production path uses [`MAX_GROUP_COUNT`]; the cap is a parameter so
+    /// the bound can be exercised without a million groups.
+    pub(crate) fn execute_grouped_aggregation_capped(
+        &self,
+        query: Query,
+        max_groups: usize,
+    ) -> Result<Vec<crate::query::query::GroupRow>> {
         // Issue #503: an empty NOT group is refused loudly (the decoded
         // funnel refuses it the same way).
         Self::refuse_empty_not_groups(&query)?;
@@ -6645,6 +6656,7 @@ impl Hako {
             plan,
             &query.aggregations,
             &query.group_by,
+            max_groups,
         );
 
         self.record_audit(AuditEntry {
@@ -12102,6 +12114,45 @@ mod grouped_aggregation_tests {
         assert_eq!(rows.len(), 4, "the four tenants");
         let total: f64 = rows.iter().map(|r| r.values["count"]).sum();
         assert_eq!(total, 40.0, "every document is in a group");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #600: the grouped aggregation's **group cap** fails loudly. A
+    /// grouping over more distinct keys than the cap is an error - never a
+    /// wrong answer - and a grouping just under the cap still answers.
+    #[test]
+    fn the_group_cap_fails_loudly() {
+        let d = dir();
+        let db = Arc::new(
+            Hako::open(
+                &d,
+                HakoConfig {
+                    durability_mode: DurabilityMode::Manual,
+                    background_maintenance: false,
+                    ..Default::default()
+                },
+            )
+            .expect("open"),
+        );
+        for i in 0..8 {
+            let mut doc = HakoDoc::default();
+            doc.insert("tenant", Value::String(format!("t{i:02}")));
+            db.put_owned("records", &format!("r{i:02}"), doc).expect("put");
+        }
+        // The document path (no index): the group map is the bounded one.
+        let rows = db
+            .execute_grouped_aggregation_capped(Query::new("records").group_by("tenant"), 8)
+            .expect("under the cap");
+        assert_eq!(rows.len(), 8, "the eight tenants");
+
+        // Over the cap: the loud error, with the way out.
+        let err = db
+            .execute_grouped_aggregation_capped(Query::new("records").group_by("tenant"), 4)
+            .expect_err("over the cap");
+        let msg = err.to_string();
+        assert!(msg.contains("too many groups"), "{msg}");
+        assert!(msg.contains("lower-cardinality"), "{msg}");
 
         let _ = std::fs::remove_dir_all(&d);
     }
