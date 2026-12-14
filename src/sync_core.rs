@@ -163,7 +163,7 @@ pub async fn apply_replicated_batch(
                 // Deletes bump versions too: Hako::get serves from doc_cache
                 // on version match, so an unbumped delete leaves the live
                 // doc cached FOREVER (stale reads after replicated deletes).
-                affected_keys.push(Arc::from(crate::engine::engine::version_key(&collection, &key)));
+                affected_keys.push(Arc::from(key.as_str()));
                 // Hybrid-clock watermark (issue #80): accepted remote ts
                 // raises the floor so local stamps never go backwards.
                 db.observe_remote_ts(remote_ts);
@@ -185,7 +185,7 @@ pub async fn apply_replicated_batch(
                 let skeleton_bytes = doc.encode();
                 accepted_ops.push(WalOp::PutInlined { key: key.clone(), value: skeleton_bytes });
                 index_puts.push((key.clone(), Some(doc)));
-                affected_keys.push(Arc::from(crate::engine::engine::version_key(&collection, &key)));
+                affected_keys.push(Arc::from(key.as_str()));
                 // Hybrid-clock watermark (issue #80): see the delete arm.
                 db.observe_remote_ts(ts);
             }
@@ -256,7 +256,7 @@ pub async fn apply_replicated_batch(
     }
 
     // 3. PHASE 3: NOTIFY LOCAL SYSTEM.
-    db.bump_versions_by_keys(affected_keys);
+    db.bump_versions_by_keys(&collection, affected_keys);
 
     // 4. PHASE 4: hand to the indexer.
     let mut put_idx = 0usize;

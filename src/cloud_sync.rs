@@ -915,11 +915,7 @@ impl CloudSync {
             shard.flush_pending_sorted(&mut pending_sorted);
         }
 
-        db.bump_versions_by_keys(
-            keys.iter()
-                .map(|k| Arc::from(crate::engine::engine::version_key(collection, k)))
-                .collect(),
-        );
+        db.bump_versions_by_keys(collection, keys);
 
         if !index_puts.is_empty() {
             db.enqueue_index_update(

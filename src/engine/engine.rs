@@ -725,14 +725,31 @@ impl Default for RetryPolicy {
     }
 }
 
-/// Slot key for `doc_versions` and tx read-sets (#136): doc ids are
-/// per-collection namespaces, so versions key on the (collection, id)
-/// composite — same `\0` separator as the doc-cache keys. Bare-id
-/// keying shared one version slot across collections, causing false
-/// serializable conflicts when a tx touched the same id in two
-/// collections (consumer-confirmed via hakobackend batch/tx).
+/// Read-set key for the tx read-sets (#136): doc ids are per-collection
+/// namespaces, so a read-set entry names the (collection, id) pair —
+/// same `\0` separator as the doc-cache keys. Bare-id keying shared one
+/// version slot across collections, causing false serializable conflicts
+/// when a tx touched the same id in two collections (consumer-confirmed
+/// via hakobackend batch/tx).
+///
+/// The **version slots** themselves are per collection in the map
+/// (`doc_versions`: collection -> doc id -> version), so the write path
+/// never builds this string — the read-set is the only place that needs
+/// one key per read.
 pub(crate) fn version_key(collection: &str, doc_id: &str) -> String {
     format!("{collection}\0{doc_id}")
+}
+
+/// The version buckets of the engine (#136): 32 shards, each a
+/// collection -> (doc id -> version) map.
+type VersionSlots = HashMap<Arc<str>, HashMap<Arc<str>, u64>>;
+
+/// The version bucket of a doc id (#136): the id alone — the collection
+/// is the outer map's key, so the same id in two collections shares a
+/// bucket but never a slot.
+#[inline]
+fn version_bucket(doc_id: &str) -> usize {
+    (fxhash::hash64(doc_id) % 32) as usize
 }
 
 /// The public **doc id** of a version slot key: the part after the
@@ -956,7 +973,17 @@ pub struct Hako {
     tx_lock: Mutex<()>,
     listeners: Mutex<HashMap<String, Vec<Sender<ChangeEvent>>>>,
     // doc_versions: RwLock<HashMap<String, u64>>,
-    pub(crate) doc_versions: Vec<RwLock<HashMap<Arc<str>, u64>>>,
+    /// The version slots (#136): **per collection**, sharded 32 ways.
+    ///
+    /// The outer key is the collection, the inner key the doc id: a doc
+    /// id is a per-collection namespace, so one bare id must never share
+    /// a slot across collections (the false serializable conflict). The
+    /// nested map keeps the pre-#136 cost: the doc id is the inner key
+    /// (the same `Arc<str>` the write path already holds — no per-
+    /// document key building) and the collection costs one map probe.
+    /// The version slots of one bucket (#136): collection -> doc id ->
+    /// version.
+    pub(crate) doc_versions: Vec<RwLock<VersionSlots>>,
     global_version: AtomicU64,
     /// Hybrid-clock watermark (issue #80): the highest doc timestamp this
     /// engine has ever emitted OR accepted from the wire. Local writes stamp
@@ -1647,7 +1674,7 @@ impl Hako {
 
         let mut doc_versions = Vec::with_capacity(32);
         for _ in 0..32 {
-            doc_versions.push(RwLock::new(HashMap::<Arc<str>, u64>::new()));
+            doc_versions.push(RwLock::new(VersionSlots::new()));
         }
         // 5. Assemble and Return
         let db = Self {
@@ -2181,12 +2208,19 @@ impl Hako {
                 if matches!(ptr, Pointer::Deleted { .. }) {
                     continue;
                 }
-                let key = version_key(&logical, id);
-                let bucket = (fxhash::hash64(&key) % 32) as usize;
-                self.doc_versions[bucket].write().unwrap().insert(
-                    Arc::from(key),
-                    self.global_version.fetch_add(1, Ordering::Relaxed),
-                );
+                // The collection's own slot map (the id alone is the key).
+                let bucket = version_bucket(id);
+                let mut shard = self.doc_versions[bucket].write().unwrap();
+                if !shard.contains_key(logical.as_str()) {
+                    shard.insert(Arc::from(logical.as_str()), HashMap::new());
+                }
+                shard
+                    .get_mut(logical.as_str())
+                    .expect("the collection's map is there")
+                    .insert(
+                        Arc::from(id.as_str()),
+                        self.global_version.fetch_add(1, Ordering::Relaxed),
+                    );
             }
         }
         Ok((shard_arc, true))
@@ -2997,22 +3031,11 @@ impl Hako {
                 // bump left `get()->current_version()` windows where the new
                 // version paired with the old document (silent lost update).
                 let t_ver = Instant::now();
-                let vkeys: Vec<Arc<str>> = work
-                    .keys
-                    .iter()
-                    .map(|k| Arc::from(version_key(&col_name, k)))
-                    .collect();
-                self.bump_versions_by_keys(vkeys);
-                let deleted_v: HashSet<Arc<str>> = work
-                    .deleted
-                    .iter()
-                    .map(|k| Arc::from(version_key(&col_name, k)))
-                    .collect();
-                let live_v: HashSet<Arc<str>> = live_keys
-                    .iter()
-                    .map(|k| Arc::from(version_key(&col_name, k)))
-                    .collect();
-                self.clear_versions_by_keys(&deleted_v, &live_v);
+                // The slots are per collection: the doc ids the batch
+                // already holds are the keys — no per-document key
+                // building (#136).
+                self.bump_versions_by_keys(&col_name, work.keys.clone());
+                self.clear_versions_by_keys(&col_name, &work.deleted, &live_keys);
                 WRITE_STATS.versions_ns.fetch_add(t_ver.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
                 // #444: queue the index update INSIDE the shard write lock.
@@ -3332,7 +3355,7 @@ impl Hako {
                 shard.total_pending_blob_bytes.fetch_add(b_bytes, Ordering::Relaxed);
                 // F5 linearization: bump inside the shard lock like all
                 // other write paths.
-                self.bump_versions_by_keys(vec![Arc::from(version_key(dst, &key_arc))]);
+                self.bump_versions_by_keys(dst, vec![key_arc.clone()]);
             }
             // Indexer gets the put (secondary/FTS/composite would
             // otherwise miss the moved doc until backfill). Same
@@ -3393,7 +3416,7 @@ impl Hako {
             self.delete(src, id)?;
             // The delete drops the bare-key version; the doc is still live
             // at dst, so restore a version for the moved identity.
-            self.bump_versions_by_keys(vec![Arc::from(version_key(dst, &key_arc))]);
+            self.bump_versions_by_keys(dst, vec![key_arc.clone()]);
             self.trigger_blob_flush.store(true, Ordering::Release);
             report.moved.push(id.clone());
         }
@@ -5801,7 +5824,9 @@ impl Hako {
 
     /// Version slot for one (collection, doc_id) pair (#136).
     pub fn current_version_in(&self, collection: &str, doc_id: &str) -> Option<u64> {
-        self.current_version(&version_key(collection, doc_id))
+        let bucket = version_bucket(doc_id);
+        let shard = self.doc_versions[bucket].read().unwrap();
+        shard.get(collection)?.get(doc_id).copied()
     }
 
     /// Version slot lookup.
@@ -5817,32 +5842,30 @@ impl Hako {
     /// [`Hako::current_version_in`]: the bare lookup cannot tell two
     /// collections that share an id apart.
     pub fn current_version(&self, key: &str) -> Option<u64> {
-        if key.contains('\0') {
-            let bucket = (fxhash::hash64(key) % 32) as usize;
-            let shard = self.doc_versions[bucket].read().unwrap();
-            return shard.get(key).copied();
+        if let Some((collection, doc_id)) = key.rsplit_once('\0') {
+            return self.current_version_in(collection, doc_id);
         }
         // The legacy bare-id lookup: the id across the collections.
-        let collections: Vec<String> = self.shards.read().unwrap().keys().cloned().collect();
         let mut best: Option<u64> = None;
-        for col in collections {
-            let composite = version_key(&col, key);
-            let bucket = (fxhash::hash64(&composite) % 32) as usize;
-            let slot = self.doc_versions[bucket].read().unwrap();
-            if let Some(v) = slot.get(composite.as_str()).copied() {
-                best = Some(best.map_or(v, |b: u64| b.max(v)));
+        for bucket in &self.doc_versions {
+            let shard = bucket.read().unwrap();
+            for slots in shard.values() {
+                if let Some(v) = slots.get(key).copied() {
+                    best = Some(best.map_or(v, |b: u64| b.max(v)));
+                }
             }
         }
         best
     }
 
-    pub(crate) fn bump_versions_by_keys(&self, keys: Vec<Arc<str>>) {
+    /// Bump the version slots of `collection`'s documents (#136).
+    pub(crate) fn bump_versions_by_keys(&self, collection: &str, keys: Vec<Arc<str>>) {
         // Group by bucket first: one lock acquisition per touched bucket
         // instead of one per document. A key's own version stays unique and
         // monotonic; only the order across unrelated keys changes.
         let mut grouped: [Vec<Arc<str>>; 32] = std::array::from_fn(|_| Vec::new());
         for key in keys {
-            let bucket = (fxhash::hash64(&key) % 32) as usize;
+            let bucket = version_bucket(&key);
             grouped[bucket].push(key);
         }
         for (bucket, keys) in grouped.into_iter().enumerate() {
@@ -5850,8 +5873,15 @@ impl Hako {
                 continue;
             }
             let mut shard = self.doc_versions[bucket].write().unwrap();
+            // The collection's own slot map in this bucket: created with
+            // the collection's first document here (one entry per
+            // collection per bucket).
+            if !shard.contains_key(collection) {
+                shard.insert(Arc::from(collection), HashMap::new());
+            }
+            let slots = shard.get_mut(collection).expect("the collection's map is there");
             for key in keys {
-                shard.insert(key, self.global_version.fetch_add(1, Ordering::Relaxed));
+                slots.insert(key, self.global_version.fetch_add(1, Ordering::Relaxed));
             }
         }
     }
@@ -5861,6 +5891,7 @@ impl Hako {
     /// commit check must compare against None too, not a historical version.
     fn clear_versions_by_keys(
         &self,
+        collection: &str,
         keys: &HashSet<Arc<str>>,
         keep: &HashSet<Arc<str>>,
     ) {
@@ -5868,9 +5899,11 @@ impl Hako {
             if keep.contains(key) {
                 continue;
             }
-            let bucket = (fxhash::hash64(&key) % 32) as usize;
+            let bucket = version_bucket(key);
             if let Ok(mut shard) = self.doc_versions[bucket].write() {
-                shard.remove(key.as_ref());
+                if let Some(slots) = shard.get_mut(collection) {
+                    slots.remove(key.as_ref());
+                }
             }
         }
     }
