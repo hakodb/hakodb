@@ -7041,6 +7041,88 @@ impl Hako {
         })
     }
 
+    /// The **reference join** (#605, study #409 stage 3): the outer row's
+    /// field holds a `Value::Reference { collection, doc_id }` and the
+    /// inner row is the referenced document.
+    ///
+    /// The reference must point **into the join's inner collection**: a
+    /// reference to another collection is not a match (the inner side of
+    /// a join is a named collection, and the access check is made once,
+    /// up front - the same rule the other join shapes follow). A deleted
+    /// target is **no match**: the reference is the outer row's
+    /// **current** value and the target is read at that moment, so there
+    /// is no stale edge here.
+    ///
+    /// The LIMIT/OFFSET cut the **joined** rows, and the outer scan is
+    /// windowed, exactly as in the keyed and the hashed shapes (one outer
+    /// scan, three inner strategies).
+    ///
+    /// The **consistency model**: the outer row and the referenced
+    /// document are read at different moments (a torn view between the
+    /// two sides) - the same model the keyed join documents.
+    ///
+    /// ```no_run
+    /// use hakodb::query::join::Join;
+    /// use hakodb::query::query::Query;
+    ///
+    /// # fn f(db: &hakodb::engine::Hako) -> hakodb::error::Result<()> {
+    /// // the outer row's `author_ref` field holds a Reference value
+    /// let join = Join::by_reference("authors", "author_ref");
+    /// let rows = db.join_references(Query::new("books"), join)?;
+    /// # Ok(()) }
+    /// ```
+    pub fn join_references(&self, query: Query, join: Join) -> Result<Vec<JoinRow>> {
+        self.join_references_with_cancel(query, join, None)
+    }
+
+    /// [`Self::join_references`] with cooperative cancellation: the token is
+    /// checked before the outer scan and before every inner read.
+    pub fn join_references_with_cancel(
+        &self,
+        query: Query,
+        join: Join,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Vec<JoinRow>> {
+        if !self.allowed(&join.collection, AccessOp::Query) {
+            return Err(self.deny(AccessOp::Query, &join.collection, None));
+        }
+
+        self.validate_join(&query, &join)?;
+
+        // The reference shape joins on the outer row's reference value: an
+        // inner field plays no role.
+        if !join.on_inner.is_empty() {
+            return Err(crate::error::HakoError::QueryError(
+                "join_references: the reference shape joins on the outer row's reference field, \
+                 not on an inner field"
+                    .into(),
+            ));
+        }
+
+        self.join_outer_scan(query, &join, cancel, |key, budget, out| {
+            out.clear();
+            if budget == 0 {
+                return Ok(());
+            }
+            let Value::Reference { collection, doc_id } = key else {
+                return Ok(()); // no reference, no match
+            };
+            // The reference must point into the join's inner collection.
+            if collection != &join.collection {
+                return Ok(());
+            }
+            let Some(mut doc) = self.get(&join.collection, doc_id)? else {
+                return Ok(()); // the target is gone
+            };
+            // The caller asked for a few inner fields: drop the rest.
+            if !join.fields.is_empty() {
+                crate::document::value::prune_fields_owned(&mut doc.fields, &join.fields);
+            }
+            out.push((doc_id.clone(), doc));
+            Ok(())
+        })
+    }
+
     /// The hash join's build side (#603): the inner collection is scanned
     /// once and its rows are grouped by the inner field's byte-exact
     /// encoded value - the same encoding the secondary index uses, so the

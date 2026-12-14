@@ -57,6 +57,32 @@ impl Join {
         }
     }
 
+    /// The join's **reference** shape (issue #605, study #409 stage 3):
+    /// the outer row's `on_outer` field holds a
+    /// `Value::Reference { collection, doc_id }` and the inner row is the
+    /// referenced document.
+    ///
+    /// The struct carries no mode - its fields are public, so a new field
+    /// would break every literal construction (and the release would stop
+    /// being a patch). The shape therefore lives in the method the join
+    /// is used with: `Hako::join_references` reads the key as a
+    /// **reference**, `Hako::join` reads it as an id string.
+    ///
+    /// ```
+    /// use hakodb::query::join::Join;
+    ///
+    /// // the outer row's `author_ref` field holds a Reference value
+    /// let join = Join::by_reference("authors", "author_ref");
+    /// ```
+    pub fn by_reference(collection: &str, on_outer: &str) -> Self {
+        Join {
+            collection: collection.to_string(),
+            on_inner: String::new(),
+            on_outer: on_outer.to_string(),
+            fields: Vec::new(),
+        }
+    }
+
     /// Keep only these fields of the inner document (empty = all of them).
     pub fn with_fields(mut self, fields: &[&str]) -> Self {
         self.fields = fields.iter().map(|f| f.to_string()).collect();
