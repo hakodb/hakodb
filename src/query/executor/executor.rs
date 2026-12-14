@@ -37,6 +37,12 @@ static NO_INDEXES: std::sync::OnceLock<IndexManager> = std::sync::OnceLock::new(
 /// query answered from a composite index's bytes instead of the documents.
 static COVERING_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Composite-grouping firings since process start (#599): one increment per
+/// grouped aggregation answered from a composite index's tree instead of
+/// the documents.
+static COMPOSITE_GROUPINGS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Parallel residual-lane chunks since process start (#399 P2): one increment
 /// per candidate chunk the workers filtered.
 static RESIDUAL_PARALLEL_RUNS: std::sync::atomic::AtomicUsize =
@@ -101,6 +107,12 @@ pub fn covering_read_runs() -> usize {
     COVERING_READS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// How many grouped aggregations the composite index answered (#599): the
+/// engagement proof for the index-only grouping.
+pub fn composite_grouping_runs() -> usize {
+    COMPOSITE_GROUPINGS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// One group's accumulators (issue #595, #408 stage 2).
 struct GroupAcc {
     /// The group key's values - owned once per **group**, not per row.
@@ -147,21 +159,28 @@ impl GroupAcc {
                 Value::Float(v) => v,
                 _ => continue,
             };
-            self.seen[i] += 1.0;
-            match op {
-                AggregateOp::Sum(_) | AggregateOp::Avg(_) => self.values[i] += num,
-                AggregateOp::Min(_) => {
-                    if self.seen[i] == 1.0 || num < self.values[i] {
-                        self.values[i] = num;
-                    }
+            self.fold_value(i, op, num);
+        }
+    }
+
+    /// Fold one **numeric** op value into the group. The index-only paths
+    /// (the composite grouping, #599) have the value but no document, so
+    /// the numeric fold is shared with the document path.
+    fn fold_value(&mut self, i: usize, op: &AggregateOp, num: f64) {
+        self.seen[i] += 1.0;
+        match op {
+            AggregateOp::Sum(_) | AggregateOp::Avg(_) => self.values[i] += num,
+            AggregateOp::Min(_) => {
+                if self.seen[i] == 1.0 || num < self.values[i] {
+                    self.values[i] = num;
                 }
-                AggregateOp::Max(_) => {
-                    if self.seen[i] == 1.0 || num > self.values[i] {
-                        self.values[i] = num;
-                    }
-                }
-                AggregateOp::Count => {}
             }
+            AggregateOp::Max(_) => {
+                if self.seen[i] == 1.0 || num > self.values[i] {
+                    self.values[i] = num;
+                }
+            }
+            AggregateOp::Count => {}
         }
     }
 
@@ -3309,6 +3328,34 @@ impl ParallelQueryExecutor {
         } else {
             ops.to_vec()
         };
+        // The groups: the composite index-only path (stage 3, #599) answers
+        // from the tree when it can; otherwise the documents are swept.
+        let groups = match self.group_composite(indexes, &plan, &ops, group_fields, &storage_arc)
+        {
+            Some(groups) => groups,
+            None => self.group_scan(storage_arc, indexes, plan.clone(), &ops, group_fields)?,
+        };
+        Ok(Self::group_rows(
+            groups,
+            &ops,
+            group_fields,
+            primary,
+            ascending,
+            &plan,
+        ))
+    }
+
+    /// The groups over the **documents**: the plan's scan yields the
+    /// candidates, the matcher decides the rows, and every row is folded
+    /// into its group. One map per task, merged by the group key.
+    fn group_scan(
+        &self,
+        storage_arc: Arc<RwLock<StorageEngine>>,
+        indexes: &IndexManager,
+        plan: QueryPlan,
+        ops: &[AggregateOp],
+        group_fields: &[String],
+    ) -> Result<HashMap<Vec<u8>, GroupAcc>> {
         let docs: Vec<(String, Pointer)> = {
             let storage = storage_arc.read().unwrap();
             self.execute_single_scan(&storage, indexes, &plan, &plan.scan, None, None, false)?
@@ -3326,7 +3373,7 @@ impl ParallelQueryExecutor {
                 plan: plan.clone(),
                 storage: Some(storage_arc.clone()),
             };
-            groups = Self::group_task(task, &ops, group_fields);
+            groups = Self::group_task(task, ops, group_fields);
         } else {
             let optimal_workers = self.workers.min((doc_count / 500).max(1));
             let tasks = shard_tasks(
@@ -3338,7 +3385,7 @@ impl ParallelQueryExecutor {
             let (tx, rx) = std::sync::mpsc::channel();
             for task in tasks {
                 let thread_tx = tx.clone();
-                let thread_ops = ops.clone();
+                let thread_ops = ops.to_vec();
                 let thread_fields = group_fields.to_vec();
                 thread::spawn(move || {
                     let _ = thread_tx.send(Self::group_task(task, &thread_ops, &thread_fields));
@@ -3348,7 +3395,7 @@ impl ParallelQueryExecutor {
             while let Ok(partial) = rx.recv() {
                 for (key, acc) in partial {
                     match groups.get_mut(&key) {
-                        Some(existing) => existing.merge(acc, &ops),
+                        Some(existing) => existing.merge(acc, ops),
                         None => {
                             groups.insert(key, acc);
                         }
@@ -3356,7 +3403,21 @@ impl ParallelQueryExecutor {
                 }
             }
         }
+        Ok(groups)
+    }
 
+    /// The groups as rows: the group key's values and the op values, then
+    /// the order, the cursor window and the page. **Shared** by the
+    /// document path and the composite index-only path - the two produce
+    /// the same groups, so the rest of the answer must be the same code.
+    fn group_rows(
+        groups: HashMap<Vec<u8>, GroupAcc>,
+        ops: &[AggregateOp],
+        group_fields: &[String],
+        primary: usize,
+        ascending: bool,
+        plan: &QueryPlan,
+    ) -> Vec<crate::query::query::GroupRow> {
         // The rows: the group key's values and the op values.
         let mut rows: Vec<crate::query::query::GroupRow> = groups
             .into_values()
@@ -3439,7 +3500,188 @@ impl ParallelQueryExecutor {
         // LIMIT/OFFSET apply to the groups.
         let offset = plan.offset.unwrap_or(0);
         let limit = plan.limit.unwrap_or(usize::MAX);
-        Ok(rows.into_iter().skip(offset).take(limit).collect())
+        rows.into_iter().skip(offset).take(limit).collect()
+    }
+
+    /// **Stage 3** (#599, study #408 Option C): the groups over a
+    /// **composite index** - no document read.
+    ///
+    /// The composite tree carries its fields' values in the key bytes, so a
+    /// grouping whose group field **and** aggregate fields live in one
+    /// composite can be answered from the tree alone.
+    ///
+    /// The shape: the group fields are the composite's **leading** fields
+    /// (the tree is ordered by them, so the groups are contiguous), the
+    /// aggregate fields are the composite's fields, and the query carries
+    /// **no filter** (a filter would need the tree's range or the
+    /// document - the first is a type-domain hazard, the second is the
+    /// document path).
+    ///
+    /// The guards are all **wrong-answer** guards, not speed knobs:
+    /// * the tree must not be stale: no index update in flight (#444);
+    /// * the composite must cover **every** document: its row count must
+    ///   equal the collection's document count. A composite holds only the
+    ///   documents that carry **every** indexed field, so a partial
+    ///   coverage would answer a different question than the sweep (a
+    ///   smaller group set, a smaller count);
+    /// * a unique+dense composite materialises a missing field as NULL, so
+    ///   its key can hold a value the document does not have - it cannot
+    ///   answer;
+    /// * the group value must be **lossless** in the key: a Map, an Array,
+    ///   a Reference or a BlobLink encodes as a bare type tag, so two
+    ///   different values would collapse into one group. The `Null` tag
+    ///   is declined too: the key folds a `ServerTimestamp` into it, so
+    ///   the key cannot tell the two apart. The path declines the whole
+    ///   shape when it sees one (the document path's JSON fallback groups
+    ///   them apart);
+    /// * no OR / NOT / elemMatch groups and no cursor bounds: those need
+    ///   the document.
+    ///
+    /// `None` means "this shape is not mine" - the caller keeps the
+    /// document path. It never means "the answer is unknown".
+    fn group_composite(
+        &self,
+        indexes: &IndexManager,
+        plan: &QueryPlan,
+        ops: &[AggregateOp],
+        group_fields: &[String],
+        storage_arc: &Arc<RwLock<StorageEngine>>,
+    ) -> Option<HashMap<Vec<u8>, GroupAcc>> {
+        // A stale tree cannot answer (#444).
+        if index_update_in_flight(plan) {
+            return None;
+        }
+        // The document-side shapes the tree cannot decide.
+        if !plan.filters.is_empty()
+            || !plan.or_groups.is_empty()
+            || !plan.elem_match.is_empty()
+            || !plan.not_groups.is_empty()
+            || plan.has_cursor_bounds
+        {
+            return None;
+        }
+        // The op fields: the aggregate's own fields must be in the
+        // composite (the tree carries their values).
+        let mut op_fields: Vec<&str> = Vec::new();
+        for op in ops {
+            if let AggregateOp::Sum(f) | AggregateOp::Avg(f) | AggregateOp::Min(f) | AggregateOp::Max(f) =
+                op
+            {
+                op_fields.push(f.as_str());
+            }
+        }
+        // The collection's document count: the coverage guard compares it
+        // with the composite's row count.
+        let doc_count = storage_arc.read().unwrap().count_prefix("");
+
+        for idx in indexes.indexes_for_collection(&plan.collection) {
+            let def = &idx.definition;
+            // A unique+dense composite materialises a missing field as NULL
+            // (the covering read declines it for the same reason).
+            if def.unique && !def.sparse {
+                continue;
+            }
+            // The coverage guard: the composite must hold EVERY document.
+            if idx.doc_count() != doc_count {
+                continue;
+            }
+            // The group fields are the composite's leading fields.
+            if def.fields.len() < group_fields.len() {
+                continue;
+            }
+            if !def.fields[..group_fields.len()]
+                .iter()
+                .zip(group_fields.iter())
+                .all(|(f, g)| f.field == *g)
+            {
+                continue;
+            }
+            // The op fields must be in the composite.
+            if !op_fields
+                .iter()
+                .all(|f| def.fields.iter().any(|cf| cf.field == *f))
+            {
+                continue;
+            }
+            let groups = Self::group_composite_walk(idx, ops, group_fields);
+            if groups.is_some() {
+                // The counter fires only when the tree answered - a
+                // declined shape is the document path's work.
+                COMPOSITE_GROUPINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            return groups;
+        }
+        None
+    }
+
+    /// The composite tree walk: the groups over the tree's entries.
+    ///
+    /// The tree is ordered by the composite's fields, so the entries that
+    /// share the leading fields are **contiguous**: the group value is
+    /// decoded once per group (not once per row), and the group boundary
+    /// is a byte comparison of the leading fields' encoded span.
+    fn group_composite_walk(
+        idx: &crate::index::composite::composite_index::CompositeIndex,
+        ops: &[AggregateOp],
+        group_fields: &[String],
+    ) -> Option<HashMap<Vec<u8>, GroupAcc>> {
+        let def = &idx.definition;
+        let mut groups: HashMap<Vec<u8>, GroupAcc> = HashMap::new();
+        // The wanted field indexes: the leading ones (the group fields).
+        let wanted: Vec<usize> = (0..group_fields.len()).collect();
+        let mut key_values: Vec<Value> = Vec::new();
+        for key in idx.tree.keys() {
+            let bytes = key.as_bytes();
+            // The group's span: the leading fields' encoded bytes.
+            let Some(span) = crate::index::composite::key_encoder::composite_leading_span(
+                def,
+                bytes,
+                group_fields.len(),
+            ) else {
+                // A value that is not lossless in the key (a Map, an Array,
+                // a Reference, a BlobLink - or the Null tag, which folds a
+                // ServerTimestamp into it): the path declines the shape.
+                return None;
+            };
+            // The group's accumulator: the map owns the key it keeps, so
+            // the lookup borrows the span (no allocation per row).
+            if !groups.contains_key(span) {
+                // A new group: the values are decoded once per group.
+                key_values.clear();
+                if !crate::index::composite::key_encoder::decode_composite_values(
+                    def,
+                    bytes,
+                    &wanted,
+                    &mut key_values,
+                ) {
+                    return None;
+                }
+                groups.insert(
+                    span.to_vec(),
+                    GroupAcc::new(key_values.clone(), ops.len()),
+                );
+            }
+            let acc = groups.get_mut(span).expect("the group is there");
+            acc.count += 1.0;
+            for (i, op) in ops.iter().enumerate() {
+                let field = match op {
+                    AggregateOp::Count => continue,
+                    AggregateOp::Sum(f)
+                    | AggregateOp::Avg(f)
+                    | AggregateOp::Min(f)
+                    | AggregateOp::Max(f) => f.as_str(),
+                };
+                // The numeric value from the key bytes (the same rule as
+                // the document path: the numeric fields only).
+                let Some(num) = crate::index::composite::key_encoder::decode_composite_numeric(
+                    def, bytes, 0, field,
+                ) else {
+                    continue;
+                };
+                acc.fold_value(i, op, num);
+            }
+        }
+        Some(groups)
     }
 
     /// One task's groups: the candidate rows are matched and folded into the
