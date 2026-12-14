@@ -22,7 +22,7 @@ use crate::index::traverse::TraverseSpec;
 use crate::query::executor::executor::ParallelQueryExecutor;
 use crate::query::join::{Join, JoinRow};
 use crate::query::plan_cache::PlanCache;
-use crate::query::query::Query;
+use crate::query::query::{AggregateOp, Query};
 use crate::query::builder::Collection;
 use crate::storage::wal::WalOp;
 use crate::storage::crypto::EncryptionContext;
@@ -6376,17 +6376,30 @@ impl Hako {
             return Err(self.deny(AccessOp::Query, &query.collection, None));
         }
 
-        // The grouped count reads the index directly, so it must not run
-        // against a partial index (the create/recover backfill window) and
-        // it must not miss a write whose index update is still queued.
-        // Stage 1 has no scan fallback, so wait for the index (bounded) and
-        // fail closed if it does not settle.
-        self.await_index_ready(
-            &query.collection,
-            "grouped aggregation: the index is still backfilling; \
-             await quiescence before the grouped count",
-            None,
-        )?;
+        // The index-only shape (stage 1) reads the posting lists directly,
+        // so it must not run against a partial index (the create/recover
+        // backfill window) and it must not miss a write whose index update
+        // is still queued. Stage 1 has no scan fallback, so wait for the
+        // index (bounded) and fail closed if it does not settle.
+        //
+        // #595 (stage 2): the general shape reads the DOCUMENTS, so it does
+        // not need the index to be settled - the planner's own gate keeps it
+        // off a partial index (it plans a full scan instead).
+        let index_only_shape = (query.aggregations.is_empty()
+            || matches!(query.aggregations.as_slice(), [AggregateOp::Count]))
+            && query.group_by.len() == 1
+            && query.filters.is_empty()
+            && query.or_groups.is_empty()
+            && query.elem_match.is_empty()
+            && query.not_groups.is_empty();
+        if index_only_shape {
+            self.await_index_ready(
+                &query.collection,
+                "grouped aggregation: the index is still backfilling; \
+                 await quiescence before the grouped count",
+                None,
+            )?;
+        }
 
         let Some(shard_arc) = self.try_get_shard_on_disk(&query.collection)? else {
             return Ok(Vec::new());
@@ -6410,6 +6423,7 @@ impl Hako {
         plan.cursor_window = crate::query::planner::QueryPlanner::cursor_window(&query);
 
         let res = self.executor.execute_grouped_aggregation(
+            shard_arc,
             &indexes,
             plan,
             &query.aggregations,

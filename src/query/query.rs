@@ -209,7 +209,8 @@ impl Query {
     }
 
     /// Group the aggregation by `field` (issue #426). Stage 1: one field
-    /// with a secondary index, counted from the posting lists.
+    /// with a secondary index, counted from the posting lists. Stage 2
+    /// (#595): any field, any filter, any aggregate - a hash grouping.
     ///
     /// The grouped result is ordered by the group key (ascending) unless
     /// the query carries an ORDER BY on the same field; `LIMIT`/`OFFSET`

@@ -101,6 +101,116 @@ pub fn covering_read_runs() -> usize {
     COVERING_READS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// One group's accumulators (issue #595, #408 stage 2).
+struct GroupAcc {
+    /// The group key's values - owned once per **group**, not per row.
+    key: Vec<Value>,
+    /// The rows in the group.
+    count: f64,
+    /// The per-op folded value: the sum (`Sum`/`Avg`), the min (`Min`), the
+    /// max (`Max`).
+    values: Vec<f64>,
+    /// The per-op rows that carried the field: the `Avg`'s denominator and
+    /// the `Min`/`Max`'s "seen" flag (a group with no such row has no
+    /// min/max - the flat aggregation's rule).
+    seen: Vec<f64>,
+}
+
+impl GroupAcc {
+    fn new(key: Vec<Value>, ops: usize) -> Self {
+        GroupAcc {
+            key,
+            count: 0.0,
+            values: vec![0.0; ops],
+            seen: vec![0.0; ops],
+        }
+    }
+
+    /// Fold one row into the group. The op fields are read from the view,
+    /// so a row costs no decoded document.
+    fn fold(&mut self, ops: &[AggregateOp], view: &HakoDocView) {
+        self.count += 1.0;
+        for (i, op) in ops.iter().enumerate() {
+            let field = match op {
+                AggregateOp::Count => continue,
+                AggregateOp::Sum(f)
+                | AggregateOp::Avg(f)
+                | AggregateOp::Min(f)
+                | AggregateOp::Max(f) => f,
+            };
+            // The numeric fields only - the flat aggregation's rule.
+            let Some(value) = view.get_path(field) else {
+                continue;
+            };
+            let num = match value {
+                Value::Int(v) => v as f64,
+                Value::Float(v) => v,
+                _ => continue,
+            };
+            self.seen[i] += 1.0;
+            match op {
+                AggregateOp::Sum(_) | AggregateOp::Avg(_) => self.values[i] += num,
+                AggregateOp::Min(_) => {
+                    if self.seen[i] == 1.0 || num < self.values[i] {
+                        self.values[i] = num;
+                    }
+                }
+                AggregateOp::Max(_) => {
+                    if self.seen[i] == 1.0 || num > self.values[i] {
+                        self.values[i] = num;
+                    }
+                }
+                AggregateOp::Count => {}
+            }
+        }
+    }
+
+    /// Fold another task's group into this one (the merge by group key).
+    fn merge(&mut self, other: GroupAcc, ops: &[AggregateOp]) {
+        self.count += other.count;
+        for (i, op) in ops.iter().enumerate() {
+            if other.seen[i] == 0.0 {
+                continue;
+            }
+            match op {
+                AggregateOp::Count => {}
+                AggregateOp::Sum(_) | AggregateOp::Avg(_) => {
+                    self.values[i] += other.values[i];
+                    self.seen[i] += other.seen[i];
+                }
+                AggregateOp::Min(_) => {
+                    if self.seen[i] == 0.0 || other.values[i] < self.values[i] {
+                        self.values[i] = other.values[i];
+                    }
+                    self.seen[i] += other.seen[i];
+                }
+                AggregateOp::Max(_) => {
+                    if self.seen[i] == 0.0 || other.values[i] > self.values[i] {
+                        self.values[i] = other.values[i];
+                    }
+                    self.seen[i] += other.seen[i];
+                }
+            }
+        }
+    }
+}
+
+/// The group key's encoding for one value (issue #595): the scalar
+/// encoding (the index's own key encoding) plus the JSON form for the
+/// composite values - the scalar encoding carries only a tag for a Map or
+/// an Array, so two different maps would collapse into one group.
+fn encode_group_value(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::Map(_) | Value::Array(_) => {
+            out.push(0xFF);
+            let json = serde_json::to_vec(&value.to_json()).unwrap_or_default();
+            out.extend((json.len() as u32).to_be_bytes());
+            out.extend(&json);
+        }
+        _ => crate::index::index_key::encode_scalar_into(value, out),
+    }
+}
+
 /// The live re-check of an index scan that cannot trust the tree (#444).
 ///
 /// The index is **eventually consistent**: the worker applies an update
@@ -3054,19 +3164,18 @@ impl ParallelQueryExecutor {
         Ok(final_results)
     }
 
-    /// Stage 1 of the grouped aggregation (issue #426): `COUNT(*)` grouped by
-    /// a **secondary-indexed** field, answered from the posting lists - no
-    /// document is read.
+    /// A **grouped** aggregation (issue #595, #408 stage 2).
     ///
-    /// The count of a group is the number of documents that carry the group
-    /// field with that value: a document **without** the field is in no
-    /// group (the index does not hold it).
+    /// **Stage 1** (issue #426): `COUNT(*)` grouped by a secondary-indexed
+    /// field, answered from the index's posting lists - no document is read.
     ///
-    /// The groups come back ordered by the group key (ascending) unless the
-    /// query carries an ORDER BY on the same field; `LIMIT`/`OFFSET` apply
-    /// to the **groups**.
+    /// **Stage 2** (issue #595): the general hash grouping - any filter, any
+    /// group field, any aggregate op. The candidate set is the plan's scan
+    /// and the rows are matched by the same matcher, so the groups count the
+    /// rows the flat aggregation would count.
     pub fn execute_grouped_aggregation(
         &self,
+        storage_arc: Arc<RwLock<StorageEngine>>,
         indexes: &IndexManager,
         plan: QueryPlan,
         ops: &[AggregateOp],
@@ -3074,81 +3183,251 @@ impl ParallelQueryExecutor {
     ) -> Result<Vec<crate::query::query::GroupRow>> {
         use crate::error::HakoError;
         let _inflight = InflightGuard::take();
-        // Stage 1: one Count, one group field, no filters. An empty op list
-        // means the grouped count (the stage 1 shape).
-        let count_only = ops.is_empty() || matches!(ops, [AggregateOp::Count]);
-        if !count_only {
-            return Err(HakoError::QueryError(
-                "grouped aggregation: stage 1 supports COUNT(*) only".into(),
-            ));
-        }
-        let Some(field) = group_fields.first() else {
+        if group_fields.is_empty() {
             return Err(HakoError::QueryError(
                 "grouped aggregation: no GROUP BY field".into(),
             ));
-        };
-        if group_fields.len() > 1 {
-            return Err(HakoError::QueryError(
-                "grouped aggregation: stage 1 supports one GROUP BY field".into(),
-            ));
         }
-        if !plan.filters.is_empty()
-            || !plan.or_groups.is_empty()
-            || !plan.elem_match.is_empty()
-            || !plan.not_groups.is_empty()
+        // The order: the group key (the default) or the query's ORDER BY on
+        // one of the group fields.
+        let (primary, ascending) = Self::group_order(&plan, group_fields)?;
+        // Stage 1: COUNT(*), one indexed group field, no filter - the index
+        // answers it without reading a document.
+        if group_fields.len() == 1
+            && (ops.is_empty() || matches!(ops, [AggregateOp::Count]))
+            && plan.filters.is_empty()
+            && plan.or_groups.is_empty()
+            && plan.elem_match.is_empty()
+            && plan.not_groups.is_empty()
         {
-            return Err(HakoError::QueryError(
-                "grouped aggregation: stage 1 supports no filters".into(),
-            ));
-        }
-        let Some(index) = indexes
-            .secondary
-            .get(&plan.collection)
-            .and_then(|m| m.get(field.as_str()))
-        else {
-            return Err(HakoError::QueryError(
-                format!("grouped aggregation: `{field}` has no secondary index"),
-            ));
-        };
+            if let Some(index) = indexes
+                .secondary
+                .get(&plan.collection)
+                .and_then(|m| m.get(group_fields[0].as_str()))
+            {
+                let mut groups: Vec<(crate::document::value::Value, f64)> = Vec::new();
+                for (key, ids) in index.get_map() {
+                    let Some(value) = crate::index::index_key::decode_scalar(key.as_bytes()) else {
+                        continue;
+                    };
+                    groups.push((value, ids.len() as f64));
+                }
 
-        // The groups: the index's posting lists.
-        let mut groups: Vec<(crate::document::value::Value, f64)> = Vec::new();
-        for (key, ids) in index.get_map() {
-            let Some(value) = crate::index::index_key::decode_scalar(key.as_bytes()) else {
-                continue;
-            };
-            groups.push((value, ids.len() as f64));
-        }
+                // The order: by the group key (the default), or the query's
+                // ORDER BY on the same field.
+                groups.sort_by(|a, b| group_value_cmp(&a.0, &b.0));
+                if !ascending {
+                    groups.reverse();
+                }
+                // #487: the cursor window over the group key space (the
+                // groups' ORDER BY field IS the GROUP BY field). The grouped
+                // executor reads the posting lists - the bounds baked into
+                // the plan's index scan never reach it.
+                if let Some(window) = &plan.cursor_window {
+                    let group_field = group_fields[0].as_str();
+                    groups.retain(|(value, _)| {
+                        window.keeps(&plan.order_by, |f| {
+                            if f == group_field {
+                                value.clone()
+                            } else {
+                                Value::Null
+                            }
+                        })
+                    });
+                }
 
-        // The order: by the group key (the default), or the query's ORDER BY
-        // on the same field.
-        let ascending = match plan.order_by.as_slice() {
-            [] => true,
-            [o] if o.field == *field => o.ascending,
-            _ => {
-                return Err(HakoError::QueryError(
-                    "grouped aggregation: stage 1 supports an ORDER BY on the group field only"
-                        .into(),
-                ))
+                // LIMIT/OFFSET apply to the groups.
+                let offset = plan.offset.unwrap_or(0);
+                let limit = plan.limit.unwrap_or(usize::MAX);
+                return Ok(groups
+                    .into_iter()
+                    .skip(offset)
+                    .take(limit)
+                    .map(|(value, count)| crate::query::query::GroupRow {
+                        key: vec![(group_fields[0].clone(), value)],
+                        values: [("count".to_string(), count)].into_iter().collect(),
+                    })
+                    .collect());
             }
-        };
-        groups.sort_by(|a, b| group_value_cmp(&a.0, &b.0));
-        if !ascending {
-            groups.reverse();
         }
-        // #487: the cursor window over the group key space (the groups'
-        // ORDER BY field is the GROUP BY field). The grouped executor
-        // reads the posting lists - the bounds baked into the plan's
-        // index scan never reach it.
-        if let Some(window) = &plan.cursor_window {
-            let group_field = field.as_str();
-            groups.retain(|(value, _)| {
-                window.keeps(&plan.order_by, |f| {
-                    if f == group_field {
-                        value.clone()
-                    } else {
-                        Value::Null
+        // Stage 2: the general hash grouping.
+        self.grouped_general(
+            storage_arc,
+            indexes,
+            plan,
+            ops,
+            group_fields,
+            primary,
+            ascending,
+        )
+    }
+
+    /// The grouped result's order (issue #595): the ORDER BY names one of
+    /// the group fields (or none - the group key's own order), and the
+    /// direction. The other group fields break the ties, ascending.
+    fn group_order(plan: &QueryPlan, group_fields: &[String]) -> Result<(usize, bool)> {
+        use crate::error::HakoError;
+        match plan.order_by.as_slice() {
+            [] => Ok((0, true)),
+            [o] => group_fields
+                .iter()
+                .position(|f| f == &o.field)
+                .map(|at| (at, o.ascending))
+                .ok_or_else(|| {
+                    HakoError::QueryError(
+                        "grouped aggregation: the ORDER BY must name a GROUP BY field".into(),
+                    )
+                }),
+            _ => Err(HakoError::QueryError(
+                "grouped aggregation: one ORDER BY field only".into(),
+            )),
+        }
+    }
+
+    /// Stage 2 of the grouped aggregation (issue #595): the general hash
+    /// grouping over the rows the plan's scan yields.
+    ///
+    /// The candidate set is the plan's scan (the one the flat aggregation
+    /// sweeps) and the rows are matched by the same matcher, so the groups
+    /// count the rows the flat aggregation would count. The query's
+    /// LIMIT/OFFSET cut over the **groups**, so the scan is not bounded by
+    /// them.
+    fn grouped_general(
+        &self,
+        storage_arc: Arc<RwLock<StorageEngine>>,
+        indexes: &IndexManager,
+        plan: QueryPlan,
+        ops: &[AggregateOp],
+        group_fields: &[String],
+        primary: usize,
+        ascending: bool,
+    ) -> Result<Vec<crate::query::query::GroupRow>> {
+        // An empty op list means the grouped count (stage 1's convention).
+        let ops: Vec<AggregateOp> = if ops.is_empty() {
+            vec![AggregateOp::Count]
+        } else {
+            ops.to_vec()
+        };
+        let docs: Vec<(String, Pointer)> = {
+            let storage = storage_arc.read().unwrap();
+            self.execute_single_scan(&storage, indexes, &plan, &plan.scan, None, None, false)?
+        };
+        let doc_count = docs.len();
+
+        // The groups: one map per task, merged by the group key.
+        let mut groups: HashMap<Vec<u8>, GroupAcc> = HashMap::new();
+        if doc_count < 1000 || self.workers <= 1 {
+            let task = QueryTask {
+                docs,
+                plan: plan.clone(),
+                storage: Some(storage_arc.clone()),
+            };
+            groups = Self::group_task(task, &ops, group_fields);
+        } else {
+            let optimal_workers = self.workers.min((doc_count / 500).max(1));
+            let tasks = shard_tasks(
+                docs,
+                optimal_workers,
+                plan.clone(),
+                Some(storage_arc.clone()),
+            );
+            let (tx, rx) = std::sync::mpsc::channel();
+            for task in tasks {
+                let thread_tx = tx.clone();
+                let thread_ops = ops.clone();
+                let thread_fields = group_fields.to_vec();
+                thread::spawn(move || {
+                    let _ = thread_tx.send(Self::group_task(task, &thread_ops, &thread_fields));
+                });
+            }
+            drop(tx);
+            while let Ok(partial) = rx.recv() {
+                for (key, acc) in partial {
+                    match groups.get_mut(&key) {
+                        Some(existing) => existing.merge(acc, &ops),
+                        None => {
+                            groups.insert(key, acc);
+                        }
                     }
+                }
+            }
+        }
+
+        // The rows: the group key's values and the op values.
+        let mut rows: Vec<crate::query::query::GroupRow> = groups
+            .into_values()
+            .map(|acc| {
+                let mut values: std::collections::HashMap<String, f64> =
+                    std::collections::HashMap::new();
+                for (i, op) in ops.iter().enumerate() {
+                    match op {
+                        AggregateOp::Count => {
+                            values.insert("count".to_string(), acc.count);
+                        }
+                        AggregateOp::Sum(field) => {
+                            values.insert(format!("sum_{field}"), acc.values[i]);
+                        }
+                        AggregateOp::Avg(field) => {
+                            let avg = if acc.seen[i] > 0.0 {
+                                acc.values[i] / acc.seen[i]
+                            } else {
+                                0.0
+                            };
+                            values.insert(format!("avg_{field}"), avg);
+                        }
+                        AggregateOp::Min(field) => {
+                            if acc.seen[i] > 0.0 {
+                                values.insert(format!("min_{field}"), acc.values[i]);
+                            }
+                        }
+                        AggregateOp::Max(field) => {
+                            if acc.seen[i] > 0.0 {
+                                values.insert(format!("max_{field}"), acc.values[i]);
+                            }
+                        }
+                    }
+                }
+                crate::query::query::GroupRow {
+                    key: acc
+                        .key
+                        .into_iter()
+                        .zip(group_fields.iter())
+                        .map(|(value, field)| (field.clone(), value))
+                        .collect(),
+                    values,
+                }
+            })
+            .collect();
+
+        // The order: the ORDER BY field, then the other group fields (the
+        // tiebreak), ascending.
+        rows.sort_by(|a, b| {
+            let cmp = group_value_cmp(&a.key[primary].1, &b.key[primary].1);
+            let cmp = if ascending { cmp } else { cmp.reverse() };
+            if cmp != std::cmp::Ordering::Equal {
+                return cmp;
+            }
+            for i in 0..group_fields.len() {
+                if i == primary {
+                    continue;
+                }
+                let cmp = group_value_cmp(&a.key[i].1, &b.key[i].1);
+                if cmp != std::cmp::Ordering::Equal {
+                    return cmp;
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+
+        // The cursor window over the group key space.
+        if let Some(window) = &plan.cursor_window {
+            rows.retain(|row| {
+                window.keeps(&plan.order_by, |field| {
+                    group_fields
+                        .iter()
+                        .position(|g| g == field)
+                        .and_then(|i| row.key.get(i).map(|(_, value)| value.clone()))
+                        .unwrap_or(Value::Null)
                 })
             });
         }
@@ -3156,15 +3435,72 @@ impl ParallelQueryExecutor {
         // LIMIT/OFFSET apply to the groups.
         let offset = plan.offset.unwrap_or(0);
         let limit = plan.limit.unwrap_or(usize::MAX);
-        Ok(groups
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .map(|(value, count)| crate::query::query::GroupRow {
-                key: vec![(field.clone(), value)],
-                values: [("count".to_string(), count)].into_iter().collect(),
-            })
-            .collect())
+        Ok(rows.into_iter().skip(offset).take(limit).collect())
+    }
+
+    /// One task's groups: the candidate rows are matched and folded into the
+    /// per-group accumulators.
+    fn group_task(
+        task: QueryTask,
+        ops: &[AggregateOp],
+        group_fields: &[String],
+    ) -> HashMap<Vec<u8>, GroupAcc> {
+        let mut groups: HashMap<Vec<u8>, GroupAcc> = HashMap::new();
+        let storage_engine = task.storage.as_ref().unwrap().read().unwrap();
+        // The key's scratch: reused per row (the map owns the key it keeps).
+        let mut key: Vec<u8> = Vec::new();
+        let mut field_bytes: Vec<u8> = Vec::new();
+        let mut key_values: Vec<Value> = Vec::new();
+        for (id, pointer) in task.docs {
+            let Ok(Some(bytes)) = storage_engine.read_pointer_shared(&pointer) else {
+                continue;
+            };
+            if !matches_filters_view(&id, &bytes, &task.plan) {
+                continue;
+            }
+            let Some(view) = HakoDocView::new(&bytes) else {
+                continue;
+            };
+            // The group key: the group fields' values. A document without
+            // one of them is in no group.
+            key.clear();
+            key_values.clear();
+            let mut complete = true;
+            for field in group_fields {
+                // The pseudo-fields the filters and the ORDER BY know: the
+                // document key and the document's logical time. They are
+                // not document fields, so the view cannot carry them.
+                let value = match field.as_str() {
+                    "id" => Value::String(id.clone()),
+                    "_time" => Value::Int(i64::from_le_bytes(
+                        bytes[2..10].try_into().unwrap_or([0; 8]),
+                    )),
+                    _ => match view.get_path(field) {
+                        Some(value) => value,
+                        None => {
+                            complete = false;
+                            break;
+                        }
+                    },
+                };
+                field_bytes.clear();
+                encode_group_value(&value, &mut field_bytes);
+                // The length prefix, so two fields cannot run into each
+                // other ("ab" + "c" vs "a" + "bc").
+                key.extend((field_bytes.len() as u32).to_be_bytes());
+                key.extend_from_slice(&field_bytes);
+                key_values.push(value);
+            }
+            if !complete {
+                continue;
+            }
+            if !groups.contains_key(key.as_slice()) {
+                groups.insert(key.clone(), GroupAcc::new(key_values.clone(), ops.len()));
+            }
+            let acc = groups.get_mut(key.as_slice()).expect("the group is there");
+            acc.fold(ops, &view);
+        }
+        groups
     }
 
     #[allow(clippy::type_complexity)]

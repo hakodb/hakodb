@@ -8,7 +8,8 @@
 //! * the groups come back ordered by the group key (ascending) unless the
 //!   query carries an ORDER BY on the same field;
 //! * `LIMIT`/`OFFSET` apply to the **groups**;
-//! * the shapes stage 1 does not support fail with a clear error.
+//! * the shapes stage 1 does not support are stage 2's job (issue #595 -
+//!   `tests/group_by_general.rs`).
 
 use hakodb::config::{DurabilityMode, HakoConfig};
 use hakodb::document::hako_doc::HakoDoc;
@@ -167,55 +168,41 @@ fn limit_and_offset_apply_to_the_groups() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// The shapes stage 1 does not support fail with a clear error.
+/// #595: the shapes stage 1 refused are stage 2's job now - they answer
+/// through the general hash grouping (`tests/group_by_general.rs`). The
+/// stage-1 shape itself (the index's posting lists) is unchanged, and the
+/// two paths must agree (`tests/group_by_general.rs`).
 #[test]
-fn the_unsupported_shapes_fail_loudly() {
-    let d = dir("unsupported");
+fn the_stage_two_shapes_answer() {
+    let d = dir("stage2");
     let db = open(&d);
 
-    // A filter (stage 2's job).
-    let err = db
-        .execute_grouped_aggregation(
-            Query::new("records")
-                .group_by("tenant")
-                .where_filter("score", Operator::Gte, Value::Int(10)),
-        )
-        .expect_err("a filter must be refused");
-    assert!(
-        err.to_string().contains("no filters"),
-        "the error must say what is wrong: {err}"
+    // A filter (stage 1 refused it).
+    let rows = group_count(
+        &db,
+        Query::new("records")
+            .group_by("tenant")
+            .where_filter("score", Operator::Gte, Value::Int(10)),
     );
+    let total: f64 = rows.iter().map(|r| r.values["count"]).sum();
+    assert_eq!(total, 30.0, "the 30 rows with a score of 10 or more");
 
-    // A field without an index.
-    let err = db
-        .execute_grouped_aggregation(Query::new("records").group_by("score"))
-        .expect_err("an unindexed field must be refused");
-    assert!(
-        err.to_string().contains("no secondary index"),
-        "the error must say what is wrong: {err}"
-    );
-
-    // An aggregate other than Count.
+    // An aggregate other than Count (stage 1 refused it).
     let mut q = Query::new("records").group_by("tenant");
     q.aggregations = vec![AggregateOp::Sum("score".into())];
-    let err = db
-        .execute_grouped_aggregation(q)
-        .expect_err("a Sum must be refused");
+    let rows = db.execute_grouped_aggregation(q).expect("grouped");
+    assert_eq!(rows.len(), 4, "the four tenants");
     assert!(
-        err.to_string().contains("COUNT(*) only"),
-        "the error must say what is wrong: {err}"
+        rows.iter().all(|r| r.values.contains_key("sum_score")),
+        "every group carries the sum: {rows:?}"
     );
 
-    // Two group fields.
-    let err = db
-        .execute_grouped_aggregation(
-            Query::new("records").group_by("tenant").group_by("score"),
-        )
-        .expect_err("two group fields must be refused");
-    assert!(
-        err.to_string().contains("one GROUP BY field"),
-        "the error must say what is wrong: {err}"
+    // Two group fields (stage 1 refused it).
+    let rows = group_count(
+        &db,
+        Query::new("records").group_by("tenant").group_by("score"),
     );
+    assert_eq!(rows.len(), 40, "the tenant x score pairs");
 
     let _ = std::fs::remove_dir_all(&d);
 }
