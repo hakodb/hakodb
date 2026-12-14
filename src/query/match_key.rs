@@ -14,13 +14,19 @@
 //! * `Operator::Eq` only. `Ne` keeps the semantic comparator because a byte
 //!   miss proves "different bytes", not "different value" - cross-type values
 //!   such as `Int(7)` and `String("7")` compare equal semantically.
-//! * Only [`byte_safe`] values participate. `Float` is excluded
+//! * Only [`byte_safe`] values get a **byte key**. `Float` is excluded
 //!   (`-0.0 == 0.0` on different bits); `Map`/`Array` are excluded because their
 //!   field order is not canonical.
 //! * Only an **exact storage tag** match may take the byte verdict. If the
 //!   stored value uses another tag (e.g. stored `Int`, filter `String("7")`),
 //!   the matcher falls back to [`crate::query::filter::compare_values`]. A miss
 //!   must never become a rejection on its own.
+//!
+//! #580 (#407 G8): the **lane** admits four families, each with its own
+//! deciding pass. A dotted path, an `id` / `_time` filter and a `Float` value
+//! keep an **empty slot** (the matcher decides them: the Map descent, the
+//! header metadata, the semantic comparator), so the fused lane may serve a
+//! predicate list that the byte key alone cannot decide.
 //!
 //! An empty key slot means "no byte verdict for this conjunct": the matcher
 //! decides it with the semantic comparator (issue #418), so a plan built by
@@ -116,18 +122,19 @@ pub fn encode_for_filter(op: &Operator, v: &Value) -> Option<MatchKey> {
 /// * values must be [`byte_safe`] (no `Float` bit aliasing, no `Map`/`Array`
 ///   field-order ambiguity).
 ///
-/// This is the narrow gate: it is the whole-list form of [`has_byte_safe_eq`].
+/// This is the narrow gate: every predicate must be decided by the bytes
+/// alone (`preverify_eq`) - no semantic fallback.
 #[inline]
 pub fn can_preverify(filters: &[Filter]) -> bool {
-    filters.iter().all(byte_safe_eq)
+    filters.iter().all(preverify_eq)
 }
 
-/// True when **at least one** predicate can be decided by comparing encoded
-/// bytes (issue #418).
+/// True when **at least one** predicate may ride the byte lane (issue #418,
+/// #580).
 ///
-/// The fused residual lane needs one byte-safe `Eq` conjunct to earn its
-/// dispatch; the semantic matcher decides the rest. A predicate list that
-/// holds no such conjunct keeps the legacy materialising path.
+/// The fused residual lane needs one `Eq` conjunct to earn its dispatch; the
+/// matcher decides the rest. A predicate list that holds no such conjunct keeps
+/// the legacy materialising path.
 #[inline]
 pub fn has_byte_safe_eq(filters: &[Filter]) -> bool {
     filters.iter().any(byte_safe_eq)
@@ -138,12 +145,47 @@ pub fn has_byte_safe_eq(filters: &[Filter]) -> bool {
 /// (ordering and membership need `compare_values`), and a [`byte_safe`]
 /// value (no `Float` bit aliasing, no `Map`/`Array` field-order ambiguity).
 #[inline]
-fn byte_safe_eq(f: &Filter) -> bool {
+fn preverify_eq(f: &Filter) -> bool {
     !f.field.contains('.')
         && f.field != "id"
         && f.field != "_time"
         && f.op == Operator::Eq
         && byte_safe(&f.value)
+}
+
+/// One `Eq` predicate the byte lane may decide (#580, #407 G8).
+///
+/// The four admitted families, each with its own deciding pass:
+///
+/// * a plain field with a byte-safe value - the byte key decides it;
+/// * a dotted path - the matcher descends the Map (`view.get_path`);
+/// * `id` / `_time` - the header metadata decides them;
+/// * a `Float` value - the semantic comparator decides it (there is no
+///   canonical byte form: `-0.0 == 0.0`).
+///
+/// `Map`/`Array` values stay out: their byte form is not canonical, so only
+/// the materialising path may decide them.
+#[inline]
+fn byte_safe_eq(f: &Filter) -> bool {
+    f.op == Operator::Eq && !matches!(f.value, Value::Map(_) | Value::Array(_))
+}
+
+/// The byte key for a predicate, or `None` when the byte compare may not
+/// decide it.
+///
+/// Only a **plain field** with a byte-safe value gets a key. The other
+/// admitted families (#580) keep an empty slot, and the matcher reads an
+/// empty slot as "decide this conjunct semantically":
+///
+/// * a dotted path - the matcher descends the Map;
+/// * `id` / `_time` - the header metadata decides them;
+/// * a `Float` value - the semantic comparator decides it.
+#[inline]
+fn encode_for_predicate(f: &Filter) -> Option<MatchKey> {
+    if f.field.contains('.') || f.field == "id" || f.field == "_time" {
+        return None;
+    }
+    encode_for_filter(&f.op, &f.value)
 }
 
 /// Per-fused-page key list, parallel to `QueryPlan::filters`.
@@ -167,7 +209,7 @@ impl MatchKeys {
         }
         let mut keys = Vec::with_capacity(filters.len());
         for f in filters {
-            keys.push(encode_for_filter(&f.op, &f.value).unwrap_or_default());
+            keys.push(encode_for_predicate(f).unwrap_or_default());
         }
         Some(Self { filters: keys })
     }
@@ -295,5 +337,71 @@ mod tests {
         };
         assert!(!has_byte_safe_eq(std::slice::from_ref(&gte_filter)));
         assert!(MatchKeys::compile_fast_eq(&[gte_filter]).is_none());
+    }
+
+    /// #580 (#407 G8): the lane admits the four families - the dotted path,
+    /// `id`, `_time` and the `Float` value - each with its own deciding pass.
+    /// The **key** stays empty for them: the matcher decides them.
+    #[test]
+    fn the_lane_admits_the_four_families() {
+        let dotted = Filter {
+            field: "profile.city".into(),
+            op: Operator::Eq,
+            value: Value::String("Bandung".into()),
+        };
+        let id = Filter {
+            field: "id".into(),
+            op: Operator::Eq,
+            value: Value::String("k1".into()),
+        };
+        let time = Filter {
+            field: "_time".into(),
+            op: Operator::Eq,
+            value: Value::Int(7),
+        };
+        let float = Filter {
+            field: "score".into(),
+            op: Operator::Eq,
+            value: Value::Float(1.5),
+        };
+        for f in [&dotted, &id, &time, &float] {
+            assert!(
+                has_byte_safe_eq(std::slice::from_ref(f)),
+                "the lane must admit {:?}",
+                f.field
+            );
+            let keys = MatchKeys::compile_fast_eq(std::slice::from_ref(f)).expect("the lane compiles");
+            assert!(keys.filters[0].is_empty(), "{} has no byte key", f.field);
+            // ... and the strict gate still refuses them: the byte compare
+            // alone may not decide them.
+            assert!(!can_preverify(std::slice::from_ref(f)), "{}", f.field);
+        }
+    }
+
+    /// A `Map`/`Array` value has no canonical byte form: only the
+    /// materialising path may decide it.
+    #[test]
+    fn a_map_or_an_array_value_keeps_the_legacy_path() {
+        for v in [Value::Map(Vec::new()), Value::Array(Vec::new())] {
+            let f = Filter {
+                field: "a".into(),
+                op: Operator::Eq,
+                value: v,
+            };
+            assert!(!has_byte_safe_eq(std::slice::from_ref(&f)));
+            assert!(MatchKeys::compile_fast_eq(&[f]).is_none());
+        }
+    }
+
+    /// The plain field keeps its byte key - the lane's fast path.
+    #[test]
+    fn a_plain_field_keeps_its_byte_key() {
+        let f = Filter {
+            field: "a".into(),
+            op: Operator::Eq,
+            value: Value::String("x".into()),
+        };
+        let keys = MatchKeys::compile_fast_eq(&[f]).expect("the lane compiles");
+        assert!(!keys.filters[0].is_empty(), "the plain field has a byte key");
     }
 }
