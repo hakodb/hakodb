@@ -179,6 +179,29 @@ impl Query {
         self.where_filter(field, Operator::Between, Value::Array(vec![lo, hi]))
     }
 
+    /// **Every element** of the array at `field` satisfies the predicate
+    /// (issue #612): `op` is applied to each element with the same
+    /// comparator the inline path uses (`Contains`, `Gt`, `Eq`, ...).
+    ///
+    /// The field must carry an **array**; a missing field, a non-array
+    /// value and an **empty** array fail closed.
+    pub fn where_array_all(self, field: &str, op: Operator, value: Value) -> Self {
+        self.where_filter(
+            field,
+            Operator::ArrayAll,
+            crate::query::filter::array_all_predicate(op, value),
+        )
+    }
+
+    /// The array at `field` contains **every** value of `values` (issue
+    /// #612) - the mirror of `ArrayContainsAny`.
+    ///
+    /// The membership test is `ArrayContainsAny`'s (the values compare
+    /// equal); an **empty** list fails closed.
+    pub fn where_array_contains_all(self, field: &str, values: Vec<Value>) -> Self {
+        self.where_filter(field, Operator::ArrayContainsAll, Value::Array(values))
+    }
+
     /// `NOT (filters...)` - the filters are AND-combined, then negated
     /// (issue #503).
     ///

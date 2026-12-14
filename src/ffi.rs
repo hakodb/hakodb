@@ -395,31 +395,11 @@ fn hako_doc_from_json(raw: *const c_char) -> Result<HakoDoc, String> {
 }
 
 fn parse_filter_op(name: &str) -> Result<Operator, String> {
-    Ok(match name {
-        "eq" => Operator::Eq,
-        "ne" => Operator::Ne,
-        "gt" => Operator::Gt,
-        "gte" => Operator::Gte,
-        "lt" => Operator::Lt,
-        "lte" => Operator::Lte,
-        "match" => Operator::Match,
-        "match_prefix" => Operator::MatchPrefix,
-        "contains" => Operator::Contains,
-        "starts_with" => Operator::StartsWith,
-        "in" => Operator::In,
-        "array_contains" => Operator::ArrayContains,
-        "array_contains_any" => Operator::ArrayContainsAny,
-        "array_all_eq" => Operator::ArrayAllEq,
-        "not_in" => Operator::NotIn,
-        "between" => Operator::Between,
-        "is_null" => Operator::IsNull,
-        "is_not_null" => Operator::IsNotNull,
-        "exists" => Operator::Exists,
-        // #507: the pattern and the suffix operators.
-        "like" => Operator::Like,
-        "ends_with" => Operator::EndsWith,
-        other => return Err(format!("unknown filter op `{other}`")),
-    })
+    // #612: the shared lookup - the filter grammar and the `array_all`
+    // element predicate resolve their operator through the same function,
+    // so the two can never disagree.
+    crate::query::filter::op_from_name(name)
+        .ok_or_else(|| format!("unknown filter op `{name}`"))
 }
 
 /// `[{"field":"qty","op":"gt","value":2}, ...]` -> filters (F3 elemMatch).
@@ -2485,6 +2465,75 @@ pub extern "C" fn hk_query_where_array_contains_any(
     q.query.filters.push(crate::query::filter::Filter {
         field: f,
         op: Operator::ArrayContainsAny,
+        value: Value::Array(array_inner.items),
+    });
+    0
+}
+
+/// #612: **every element** of the array at `field` satisfies the
+/// predicate `op` - the same op names the filter grammar uses
+/// (`"contains"`, `"gt"`, `"eq"`, ...).
+///
+/// `value_json` is the predicate's right-hand side (a JSON value). The
+/// field must carry an **array**; a missing field, a non-array value and
+/// an **empty** array fail closed.
+#[no_mangle]
+pub extern "C" fn hk_query_where_array_all(
+    query: *mut HK_Query,
+    field: *const c_char,
+    op: *const c_char,
+    value_json: *const c_char,
+) -> i32 {
+    if query.is_null() {
+        return set_last_error_err("null query handle");
+    }
+    let f = match cstr_to_string(field) {
+        Ok(v) => v,
+        Err(e) => return set_last_error_err(e),
+    };
+    let op_name = match cstr_to_string(op) {
+        Ok(v) => v,
+        Err(e) => return set_last_error_err(e),
+    };
+    let Some(op) = crate::query::filter::op_from_name(&op_name) else {
+        return set_last_error_err(format!("unknown filter op `{op_name}`"));
+    };
+    let raw = match parse_json_arg(value_json, "value") {
+        Ok(v) => v,
+        Err(e) => return set_last_error_err(e),
+    };
+    let q = unsafe { &mut *query };
+    q.query.filters.push(crate::query::filter::Filter {
+        field: f,
+        op: Operator::ArrayAll,
+        value: crate::query::filter::array_all_predicate(op, json_to_value(&raw)),
+    });
+    clear_last_error();
+    0
+}
+
+/// #612: the array at `field` contains **every** value of the array - the
+/// mirror of `hk_query_where_array_contains_any`.
+///
+/// Takes ownership of the HK_Array and frees it.
+#[no_mangle]
+pub extern "C" fn hk_query_where_array_contains_all(
+    query: *mut HK_Query,
+    field: *const c_char,
+    array: *mut HK_Array,
+) -> i32 {
+    if query.is_null() || array.is_null() {
+        return -1;
+    }
+    let q = unsafe { &mut *query };
+    let f = match cstr_to_string(field) {
+        Ok(v) => v,
+        Err(e) => return set_last_error_err(e),
+    };
+    let array_inner = unsafe { Box::from_raw(array) };
+    q.query.filters.push(crate::query::filter::Filter {
+        field: f,
+        op: Operator::ArrayContainsAll,
         value: Value::Array(array_inner.items),
     });
     0
