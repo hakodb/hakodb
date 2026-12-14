@@ -981,8 +981,11 @@ pub struct Hako {
     /// nested map keeps the pre-#136 cost: the doc id is the inner key
     /// (the same `Arc<str>` the write path already holds — no per-
     /// document key building) and the collection costs one map probe.
-    /// The version slots of one bucket (#136): collection -> doc id ->
-    /// version.
+    ///
+    /// shortcut: that probe is the serializable-tx lane's only cost
+    /// (+6% warm, +13% cold: two lookups per patched document). A flat
+    /// per-collection map with a cheap handle would remove it; upgrade
+    /// when a flat layout is worth the rewrite.
     pub(crate) doc_versions: Vec<RwLock<VersionSlots>>,
     global_version: AtomicU64,
     /// Hybrid-clock watermark (issue #80): the highest doc timestamp this
