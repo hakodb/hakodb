@@ -3708,7 +3708,14 @@ impl ParallelQueryExecutor {
             let Ok(Some(bytes)) = storage_engine.read_pointer_shared(&pointer) else {
                 continue;
             };
-            if !matches_filters_view(&id, &bytes, &task.plan) {
+            if !matches_filters_view(
+                &id,
+                &bytes,
+                &task.plan,
+                &mut crate::query::executor::worker::BlobCtx::new(
+                    storage_engine.blob_manager.as_ref(),
+                ),
+            ) {
                 continue;
             }
             let Some(view) = HakoDocView::new(&bytes) else {
