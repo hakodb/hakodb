@@ -6948,7 +6948,7 @@ impl Hako {
     /// inner) instead of O(outer x inner).
     ///
     /// The build side is O(inner rows) in memory, so it is bounded by
-    /// [`MAX_JOIN_BUILD_ROWS`]; past the bound the join **fails loudly**
+    /// `MAX_JOIN_BUILD_ROWS` (100k rows); past the bound the join **fails loudly**
     /// (never a wrong answer).
     ///
     /// **The consistency model**: the inner side is read **once**, at the
