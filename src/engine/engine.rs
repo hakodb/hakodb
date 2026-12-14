@@ -286,6 +286,17 @@ const ROW_CACHE_CAP: usize = 512;
 /// window doubles when the page is not full yet.
 const MIN_JOIN_OUTER_ROWS: usize = 256;
 
+/// The hash join's build-side bound (#603, study #409 stage 2): the inner
+/// side is held in memory as one entry per row, so the number of rows is
+/// the memory. 100k rows is the ceiling - the build side holds whole
+/// documents, so 1M rows would be gigabytes. Past it the join fails
+/// loudly (never a wrong answer).
+const MAX_JOIN_BUILD_ROWS: usize = 100_000;
+
+/// The hash join's build side (#603): the inner rows grouped by the inner
+/// field's byte-exact encoded value.
+type HashJoinBuild = HashMap<Vec<u8>, Vec<(String, HakoDoc)>>;
+
 /// Storage for [`ROW_CACHE_CAP`]: map for O(1) probes, `order` for FIFO
 /// eviction (pop oldest, insert newest).
 #[derive(Default)]
@@ -6753,25 +6764,11 @@ impl Hako {
             return Err(self.deny(AccessOp::Query, &join.collection, None));
         }
 
-        // The outer side must be a plain row query: an aggregate or a
-        // grouped count has no rows to join.
-        if !query.aggregations.is_empty() || !query.group_by.is_empty() {
-            return Err(crate::error::HakoError::QueryError(
-                "join: the outer query must not carry an aggregate or a GROUP BY".into(),
-            ));
-        }
-        // The outer projection must keep the join key - the projection
-        // drops the fields the caller did not ask for, and a dropped key
-        // would silently turn every row into a non-match.
-        if !query.projection.is_empty() && !query.projection.contains(&join.on_outer) {
-            return Err(crate::error::HakoError::QueryError(format!(
-                "join: the outer query's projection must include the join key `{}`",
-                join.on_outer
-            )));
-        }
+        self.validate_join(&query, &join)?;
 
         // The inner side must be keyed: a join on an inner field without an
-        // index would be a cross product in disguise.
+        // index would be a cross product in disguise. (The hash join
+        // #603 is the shape for an unindexed inner field.)
         if !join.on_inner.is_empty() {
             let has_index = self
                 .indexes
@@ -6795,6 +6792,44 @@ impl Hako {
             )?;
         }
 
+        self.join_outer_scan(query, &join, cancel, |key, budget, out| {
+            self.inner_matches(&join, key, budget, cancel, out)
+        })
+    }
+
+    /// The join's shared validation: the outer side must be a plain row
+    /// query, and the outer projection must keep the join key.
+    fn validate_join(&self, query: &Query, join: &Join) -> Result<()> {
+        // The outer side must be a plain row query: an aggregate or a
+        // grouped count has no rows to join.
+        if !query.aggregations.is_empty() || !query.group_by.is_empty() {
+            return Err(crate::error::HakoError::QueryError(
+                "join: the outer query must not carry an aggregate or a GROUP BY".into(),
+            ));
+        }
+        // The outer projection must keep the join key - the projection
+        // drops the fields the caller did not ask for, and a dropped key
+        // would silently turn every row into a non-match.
+        if !query.projection.is_empty() && !query.projection.contains(&join.on_outer) {
+            return Err(crate::error::HakoError::QueryError(format!(
+                "join: the outer query's projection must include the join key `{}`",
+                join.on_outer
+            )));
+        }
+        Ok(())
+    }
+
+    /// The join's outer scan, shared by the keyed and the hashed shapes:
+    /// the outer rows are materialised in windows (the outer shard's lock
+    /// is released), the inner side answers the key, and the LIMIT/OFFSET
+    /// cut the JOINED rows.
+    fn join_outer_scan(
+        &self,
+        query: Query,
+        join: &Join,
+        cancel: Option<&CancelToken>,
+        mut inner: impl FnMut(&Value, usize, &mut Vec<(String, HakoDoc)>) -> Result<()>,
+    ) -> Result<Vec<JoinRow>> {
         // The limit/offset count the JOINED rows: they are taken off the
         // outer query and applied after the join.
         let limit = query.limit.unwrap_or(usize::MAX);
@@ -6853,7 +6888,7 @@ impl Hako {
                 if budget == 0 {
                     break; // the page is full
                 }
-                self.inner_matches(&join, key, budget, cancel, &mut matches)?;
+                inner(key, budget, &mut matches)?;
                 if matches.is_empty() {
                     continue;
                 }
@@ -6911,6 +6946,150 @@ impl Hako {
         // page never held them.
         joined.truncate(limit);
         Ok(joined)
+    }
+
+    /// The **hash join** (#603, study #409 stage 2): the inner side is
+    /// scanned **once** into a hash map keyed by the inner field's
+    /// byte-exact encoded value, and every outer row probes the map.
+    ///
+    /// The inner field need **not** be indexed - that is the point of this
+    /// shape: the keyed join refuses an unindexed inner field, because a
+    /// per-outer-row scan would be a cross product in disguise. The
+    /// hashed shape reads the inner side once, so the work is O(outer +
+    /// inner) instead of O(outer x inner).
+    ///
+    /// The build side is O(inner rows) in memory, so it is bounded by
+    /// `MAX_JOIN_BUILD_ROWS` (100k rows); past the bound the join **fails loudly**
+    /// (never a wrong answer).
+    ///
+    /// **The consistency model**: the inner side is read **once**, at the
+    /// start of the join; the outer side is scanned afterwards. The two
+    /// sides can disagree (a torn view) - the same model the keyed join
+    /// documents ("each inner read sees the current state"), stated once
+    /// more because the build side's read is a single point in time.
+    ///
+    /// The inner rows of one outer key are the map's bucket (the inner
+    /// collection's own order); the keyed join's order is the posting
+    /// list's order. The two shapes answer the same **set** of rows.
+    ///
+    /// ```no_run
+    /// use hakodb::query::join::Join;
+    /// use hakodb::query::query::Query;
+    ///
+    /// # fn f(db: &hakodb::engine::Hako) -> hakodb::error::Result<()> {
+    /// // the inner field need not be indexed
+    /// let join = Join::by_field("cities", "city", "name");
+    /// let rows = db.join_hashed(Query::new("books"), join)?;
+    /// # Ok(()) }
+    /// ```
+    pub fn join_hashed(&self, query: Query, join: Join) -> Result<Vec<JoinRow>> {
+        self.join_hashed_with_cancel(query, join, None)
+    }
+
+    /// [`Self::join_hashed`] with cooperative cancellation: the token is
+    /// checked before the build scan and before every outer window.
+    pub fn join_hashed_with_cancel(
+        &self,
+        query: Query,
+        join: Join,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Vec<JoinRow>> {
+        self.join_hashed_capped(query, join, MAX_JOIN_BUILD_ROWS, cancel)
+    }
+
+    /// [`Self::join_hashed_with_cancel`] with an explicit build-side bound.
+    /// The production path uses [`MAX_JOIN_BUILD_ROWS`]; the cap is a
+    /// parameter so the bound can be exercised on the real path without
+    /// a hundred thousand rows.
+    pub(crate) fn join_hashed_capped(
+        &self,
+        query: Query,
+        join: Join,
+        cap: usize,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Vec<JoinRow>> {
+        if !self.allowed(&join.collection, AccessOp::Query) {
+            return Err(self.deny(AccessOp::Query, &join.collection, None));
+        }
+
+        self.validate_join(&query, &join)?;
+
+        // The hashed shape joins on an inner FIELD: the inner id is the
+        // keyed shape's job (a hash over the ids would be strictly worse).
+        if join.on_inner.is_empty() {
+            return Err(crate::error::HakoError::QueryError(
+                "join_hashed: the inner side must be joined by a field (on_inner), not by id - \
+                 use join() for the keyed shape"
+                    .into(),
+            ));
+        }
+
+        let build = self.build_hash_side(&join, cap, cancel)?;
+
+        self.join_outer_scan(query, &join, cancel, |key, budget, out| {
+            out.clear();
+            if budget == 0 {
+                return Ok(());
+            }
+            let Some(rows) = build.get(&crate::index::index_key::encode_scalar(key)) else {
+                return Ok(()); // no inner row carries this key
+            };
+            for (id, doc) in rows.iter().take(budget) {
+                out.push((id.clone(), doc.clone()));
+            }
+            Ok(())
+        })
+    }
+
+    /// The hash join's build side (#603): the inner collection is scanned
+    /// once and its rows are grouped by the inner field's byte-exact
+    /// encoded value - the same encoding the secondary index uses, so the
+    /// hashed join and the keyed join agree on what "the same key" means
+    /// (a stored `Int` 7 and a `"7"` string do not match).
+    ///
+    /// The scan is bounded by the cap (`limit = cap + 1`), so the memory
+    /// never grows past it: past the cap the join fails loudly.
+    fn build_hash_side(
+        &self,
+        join: &Join,
+        cap: usize,
+        cancel: Option<&CancelToken>,
+    ) -> Result<HashJoinBuild> {
+        let mut inner_query = Query::new(&join.collection);
+        // The scan is bounded: the cap + 1 rows are enough to know the cap
+        // is exceeded, and the scan never materialises more than that.
+        inner_query.limit = Some(cap + 1);
+        if !join.fields.is_empty() {
+            // The projection keeps the join field (the map's key) and the
+            // fields the caller asked for.
+            let mut keep = vec![join.on_inner.clone()];
+            keep.extend(join.fields.iter().cloned());
+            inner_query.projection = keep;
+        }
+        let rows = self.query_with_cancel(inner_query, cancel)?;
+        if rows.len() > cap {
+            return Err(crate::error::HakoError::QueryError(format!(
+                "join: the inner side is too large for the hash join (> {cap} rows); \
+                 narrow the query, or index the inner field and use the keyed join"
+            )));
+        }
+        let mut map: HashJoinBuild = HashMap::new();
+        for (id, doc) in rows {
+            // A row without the join field never matches.
+            let Some(value) = doc.get(&join.on_inner) else {
+                continue;
+            };
+            let encoded = crate::index::index_key::encode_scalar(value);
+            map.entry(encoded).or_default().push((id, doc));
+        }
+        // The caller asked for a few inner fields: drop the rest (the
+        // keyed join does the same, after its key check).
+        if !join.fields.is_empty() {
+            for (_, doc) in map.values_mut().flat_map(|rows| rows.iter_mut()) {
+                crate::document::value::prune_fields_owned(&mut doc.fields, &join.fields);
+            }
+        }
+        Ok(map)
     }
 
     /// The inner rows for one join key (issue #430): the inner document's
@@ -12164,6 +12343,66 @@ mod grouped_aggregation_tests {
         let msg = err.to_string();
         assert!(msg.contains("too many groups"), "{msg}");
         assert!(msg.contains("lower-cardinality"), "{msg}");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod hash_join_tests {
+    use super::*;
+    use crate::config::DurabilityMode;
+    use crate::query::join::Join;
+    use crate::query::query::Query;
+
+    fn dir() -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!("hako-hash-join-{nanos}"));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// #603: the hash join's **build-side cap** fails loudly. An inner side
+    /// bigger than the cap is an error - never a wrong answer - and an
+    /// inner side just under the cap still answers.
+    #[test]
+    fn the_hash_join_cap_fails_loudly() {
+        let d = dir();
+        let db = Hako::open(
+            &d,
+            HakoConfig {
+                durability_mode: DurabilityMode::Manual,
+                background_maintenance: false,
+                ..Default::default()
+            },
+        )
+        .expect("open");
+        for i in 0..8 {
+            let mut doc = HakoDoc::default();
+            doc.insert("name", Value::String(format!("c{i:02}")));
+            db.put_owned("cities", &format!("c{i:02}"), doc).expect("city");
+        }
+        let mut doc = HakoDoc::default();
+        doc.insert("city", Value::String("c00".into()));
+        db.put_owned("visits", "v1", doc).expect("visit");
+
+        let join = Join::by_field("cities", "city", "name");
+        // Just under the cap: the join answers.
+        let rows = db
+            .join_hashed_capped(Query::new("visits"), join.clone(), 8, None)
+            .expect("under the cap");
+        assert_eq!(rows.len(), 1, "the one matched pair");
+
+        // Over the cap: the loud error, with the way out.
+        let err = db
+            .join_hashed_capped(Query::new("visits"), join, 4, None)
+            .expect_err("over the cap");
+        let msg = err.to_string();
+        assert!(msg.contains("too large for the hash join"), "{msg}");
+        assert!(msg.contains("use the keyed join"), "{msg}");
 
         let _ = std::fs::remove_dir_all(&d);
     }
