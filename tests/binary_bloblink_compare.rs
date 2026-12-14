@@ -82,6 +82,21 @@ fn unresolved_mixed_pair_fails_closed_for_ne_too() {
     assert!(!compare_values(&bin, &Operator::Ne, &link));
 }
 
+/// The **String** arm of the same hole: the link does not record whether
+/// the field was a String or a Binary, so a BlobLink against a String is
+/// undecided too. The weight fallback made `Ne` TRUE there ("proven
+/// unequal" for a value nobody compared) — the manager-less watch path
+/// hits exactly that.
+#[test]
+fn unresolved_blob_string_pair_fails_closed() {
+    use hakodb::query::filter::compare_values;
+    let link = Value::BlobLink { offset: 0, len: 9 };
+    let text = Value::String("tok000001".to_string());
+    assert!(!compare_values(&link, &Operator::Eq, &text));
+    assert!(!compare_values(&link, &Operator::Ne, &text));
+    assert!(!compare_values(&text, &Operator::Ne, &link));
+}
+
 fn eq_token(v: Value) -> Query {
     Query::new("recs").where_filter("token", Operator::Eq, v)
 }

@@ -336,24 +336,28 @@ pub fn compare_values(a: &Value, op: &Operator, b: &Value) -> bool {
         (Value::Int(a), Value::Int(b)) => eval_ordering(a.cmp(b), op),
         (Value::Timestamp(a), Value::Timestamp(b)) => eval_ordering(a.cmp(b), op),
         (Value::Binary(a), Value::Binary(b)) => eval_ordering(a.cmp(b), op),
-        // #532/#540: a BlobLink against a Binary has no verdict here —
-        // the bytes live in the blob store, not in the value. The matcher
-        // lanes resolve the link to its bytes before comparing (per
-        // filter type); this arm is defense for callers without a blob
-        // manager, so the mixed pair can never fabricate equality
-        // through the Ord fallback's `Equal` (the bug: every Binary Eq
-        // matched every blob field). Every operator fails closed
+        // #532/#540: a BlobLink against a Binary or a String has no
+        // verdict here — the bytes live in the blob store, not in the
+        // value. The matcher lanes resolve the link to its bytes before
+        // comparing (per filter type); this arm is defense for callers
+        // without a blob manager, so the mixed pair can never fabricate
+        // equality through the Ord fallback's `Equal` (the bug: every
+        // Binary Eq matched every blob field). Every operator fails closed
         // here: an unresolved comparison is not a verdict in either
         // direction — "not proven equal" must never become "proven
         // unequal" for Ne (the review's HIGH 3: read failures and
         // the manager-less watch path matched every blob on Ne).
         // Decided Ne verdicts come from the resolution in the matcher
-        // lanes, never from this arm. A BlobLink against a String
-        // reaches the weight fallback below manager-less — Eq fails
-        // closed there too.
-        (Value::BlobLink { .. }, Value::Binary(_)) | (Value::Binary(_), Value::BlobLink { .. }) => {
-            false
-        }
+        // lanes, never from this arm. The String arm belongs here too:
+        // the link does not record whether the field was a String or a
+        // Binary, so a BlobLink against a String is undecided as well —
+        // the weight fallback below would make Ne TRUE ("proven
+        // unequal" for a value nobody compared), and the manager-less
+        // watch path hits exactly that.
+        (Value::BlobLink { .. }, Value::Binary(_))
+        | (Value::Binary(_), Value::BlobLink { .. })
+        | (Value::BlobLink { .. }, Value::String(_))
+        | (Value::String(_), Value::BlobLink { .. }) => false,
         (Value::Bool(a), Value::Bool(b)) => eval_ordering(a.cmp(b), op),
         // Compatibility bridge: some older gateway payloads encoded booleans as 0/1 integers.
         // Keep equality/ordering behavior stable across mixed bool/int datasets.
