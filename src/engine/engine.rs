@@ -4467,6 +4467,83 @@ impl Hako {
         Ok(out)
     }
 
+    /// The **parallel** map (issue #607, the study's stage 3): the
+    /// caller's map runs in the worker threads, so an expensive per-row
+    /// map is paid in parallel instead of serially.
+    ///
+    /// The closure is `Fn` (not `FnMut`): several workers call it at
+    /// once, so it must be shareable (`Sync`) and outlive the call
+    /// (`'static`); the output `R` crosses the worker boundary back
+    /// (`Send`).
+    ///
+    /// The page is the page [`Self::query`] returns - the same rows, the
+    /// same order, the same limit/offset cut - and the map runs **after**
+    /// the cut, so it never sees a row the caller would not get.
+    ///
+    /// The map does not enter the query, the plan or the plan cache.
+    ///
+    /// ```
+    /// use hakodb::document::value::Value;
+    /// use hakodb::engine::Hako;
+    /// use hakodb::query::query::Query;
+    ///
+    /// # fn demo(db: &Hako) -> hakodb::error::Result<()> {
+    /// // the tenant of every row, as plain strings - in parallel
+    /// let tenants = db.query_mapped_parallel(Query::new("records"), |_id, doc| {
+    ///     match doc.get("tenant") {
+    ///         Some(Value::String(s)) => Some(s.clone()),
+    ///         _ => None,
+    ///     }
+    /// })?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn query_mapped_parallel<R, F>(&self, query: Query, f: F) -> Result<Vec<(String, R)>>
+    where
+        F: Fn(&str, &HakoDoc) -> R + Send + Sync + 'static,
+        R: Send + 'static,
+    {
+        use rayon::prelude::*;
+        let rows = self.query(query)?;
+        Ok(rows
+            .par_iter()
+            .map(|(id, doc)| {
+                let mapped = f(id, doc);
+                (id.clone(), mapped)
+            })
+            .collect())
+    }
+
+    /// [`Self::query_mapped_parallel`] with a **fallible** map: the first
+    /// error **in row order** aborts the query and is returned - **no
+    /// partial page** (issue #607). The map runs in parallel, so the
+    /// error is picked by the row order, not by whichever worker
+    /// finished first.
+    pub fn query_try_mapped_parallel<R, F>(
+        &self,
+        query: Query,
+        f: F,
+    ) -> Result<Vec<(String, R)>>
+    where
+        F: Fn(&str, &HakoDoc) -> Result<R> + Send + Sync + 'static,
+        R: Send + 'static,
+    {
+        use rayon::prelude::*;
+        let rows = self.query(query)?;
+        let mapped: Vec<(String, Result<R>)> = rows
+            .par_iter()
+            .map(|(id, doc)| {
+                let r = f(id, doc);
+                (id.clone(), r)
+            })
+            .collect();
+        let mut out = Vec::with_capacity(mapped.len());
+        for (id, r) in mapped {
+            out.push((id, r?));
+        }
+        Ok(out)
+    }
+
     /// The **projected** map (issue #428): the map sees only the projected
     /// fields - the same selective decode the FFI/SDK path uses
     /// ([`Self::query_projected`]).
