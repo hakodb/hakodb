@@ -149,6 +149,43 @@ fn value_span(key: &[u8], pos: usize, tag: u8) -> Option<usize> {
     pos.checked_add(len).filter(|end| *end <= key.len())
 }
 
+/// The bytes of the composite's **leading** `fields` values in a tree key
+/// (the encoded span, the index id excluded) - the grouping key of the
+/// composite index-only grouping (#599).
+///
+/// The tree is ordered by those fields, so the entries that share them are
+/// contiguous: the caller compares the span to find the group boundary.
+///
+/// `None` when a value is **not lossless** in the key: a Map, an Array, a
+/// Reference or a BlobLink encodes as a bare type tag, so two different
+/// values would share the span - the caller must then decline the shape
+/// (the document path can tell them apart).
+///
+/// The `Null` tag is declined too: the key folds a `ServerTimestamp` into
+/// `Null` (they are the same tag), so the key cannot tell the two apart -
+/// and the document path's group value would be one or the other.
+pub(crate) fn composite_leading_span<'a>(
+    def: &CompositeIndexDefinition,
+    key: &'a [u8],
+    fields: usize,
+) -> Option<&'a [u8]> {
+    if key.len() < 4 {
+        return None;
+    }
+    let mut pos = 4; // the index id
+    for _ in def.fields.iter().take(fields) {
+        let tag = *key.get(pos)?;
+        // The bare type tags carry no payload: the value is not in the key.
+        // The Null tag carries no payload either (the ServerTimestamp folds
+        // into it), so the key cannot tell the two apart.
+        if matches!(tag, 0 | 8..=11) {
+            return None;
+        }
+        pos = value_span(key, pos, tag)?;
+    }
+    Some(&key[4..pos])
+}
+
 /// Decode the values of the composite's wanted fields from a tree key
 /// (hakodb#388). The key layout is the one `encode_composite_key` writes:
 /// `index id | value* | doc id`. `wanted` lists the field indexes to decode
