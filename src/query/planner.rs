@@ -160,7 +160,10 @@ impl QueryPlanner {
         // oplog_fuzz page-walk). Everything index-backed stays behind
         // the gate (hakodb#71 BUG-2).
         if let Some(scan) = Self::id_order_sortedkeys(query) {
-            return Self::make_plan(query, scan, query.limit, true, true);
+            // #577: the slice is index-independent, but a filter the index
+            // does not answer is still residual - the matcher decides it.
+            let filters_satisfied = query.filters.is_empty() && query.or_groups.is_empty();
+            return Self::make_plan(query, scan, query.limit, true, filters_satisfied);
         }
         Self::make_plan(query, ScanType::FullCollection, None, false, false)
     }
@@ -392,42 +395,15 @@ impl QueryPlanner {
 
         // 3. PRIORITY 3: Range / Cursor / Pure Pagination Detection
         if let Some(first_order) = query.order_by.first() {
-            // PONYTAIL: special-case the `id` field. When the user orders by
-            // `id` with no filters, the storage sorted_keys vec is already
-            // sorted by id. We can slice it directly (O(log N + limit))
-            // instead of walking any index â€” including for cursor queries
-            // (`start_at`/`start_after` resolve to a binary search + slice
-            // in the executor). hk_engine_create_index("id") registers `id`
-            // as a composite index with one field, so this short-circuit has
-            // to live BEFORE the composite-index loop below or it never
-            // fires. Only shapes we can't express here (end bounds) fall
-            // through to the composite path below.
-            if first_order.field == "id"
-                && query.end_at.is_none() && query.end_before.is_none()
-                && query.filters.is_empty() && query.or_groups.is_empty()
-                && query.order_by.len() == 1
-            {
-                if let Some(scan) = Self::id_order_sortedkeys(query) {
-                    let mut plan = Self::make_plan(
-                        query,
-                        scan,
-                        query.limit,
-                        true,
-                        true,
-                    );
-                    // #482: the walk carries the bounds - the window must
-                    // not be applied twice.
-                    plan.cursor_window = None;
-                    return plan;
-                }
-                // Unsupported anchor shape: fall through to the composite
-                // loop below (end bounds / exotic values).
-            }
             // #250 follow-up: cost-based choice — when a single equality
             // filter has a secondary index and ORDER BY is on another field,
             // ride the (small) filter posting and let the executor TopN-sort
             // the final page. This beats scanning the whole ORDER BY index
             // and verifying the filter afterwards.
+            //
+            // #577: this arm runs BEFORE the `id`-order short-circuit below:
+            // an indexed filter rides its (small) posting list, while a
+            // residual filter (no index serves it) has nothing to ride.
             if query.limit.is_some()
                 && query.or_groups.is_empty() && query.elem_match.is_empty()
                 && query.not_groups.is_empty()
@@ -463,6 +439,52 @@ impl QueryPlanner {
                         }
                     }
                 }
+            }
+
+            // PONYTAIL: special-case the `id` field. When the user orders by
+            // `id`, the storage sorted_keys vec is already sorted by id. We
+            // can slice it directly (O(log N + limit)) instead of walking
+            // any index â€” including for cursor queries (`start_at`/
+            // `start_after` resolve to a binary search + slice in the
+            // executor). hk_engine_create_index("id") registers `id` as a
+            // composite index with one field, so this short-circuit has to
+            // live BEFORE the composite-index loop below or it never fires.
+            // Only shapes we can't express here (end bounds) fall through to
+            // the composite path below.
+            //
+            // #577: a filter the index cannot answer (a residual filter) no
+            // longer sends the query to the FullCollection sweep + a
+            // post-sort: the `id`-ordered slice IS the scan, the plan stays
+            // residual, and the residual lane serves it - the offset cuts
+            // over the MATCHES (#553) and the rejected prefix costs a scan,
+            // not a decode. The arm sits AFTER the cost-based choice above
+            // and only fires for a RESIDUAL filter: an index-served filter
+            // rides its (small) posting (P6), never the whole collection.
+            if first_order.field == "id"
+                && query.end_at.is_none() && query.end_before.is_none()
+                && query.or_groups.is_empty()
+                && query.order_by.len() == 1
+                && Self::filters_are_residual(query, indexes)
+            {
+                if let Some(scan) = Self::id_order_sortedkeys(query) {
+                    // A filter the index does not answer makes the plan
+                    // residual: the scan yields candidates, the matcher
+                    // decides the matches.
+                    let filters_satisfied = query.filters.is_empty();
+                    let mut plan = Self::make_plan(
+                        query,
+                        scan,
+                        query.limit,
+                        true,
+                        filters_satisfied,
+                    );
+                    // #482: the walk carries the bounds - the window must
+                    // not be applied twice.
+                    plan.cursor_window = None;
+                    return plan;
+                }
+                // Unsupported anchor shape: fall through to the composite
+                // loop below (end bounds / exotic values).
             }
 
             // Check Composite Indices for both Cursors AND pure OrderBy Pagination
@@ -1001,15 +1023,15 @@ impl QueryPlanner {
         Some(plan)
     }
 
-    /// The index-free `id`-order paging shape (planner P3 short-circuit):    /// order by `id` only, no filters/Or groups/end bounds, anchor
-    /// resolvable to a string. Returns the SortedKeys scan or None â€”
-    /// callers must not treat None as an error, just continue planning.
+    /// The index-free `id`-order paging shape (planner P3 short-circuit):
+    /// order by `id` only, no Or groups/end bounds, anchor resolvable to a
+    /// string. Returns the SortedKeys scan or None — callers must not treat
+    /// None as an error, just continue planning.
     fn id_order_sortedkeys(query: &Query) -> Option<ScanType> {
         let first_order = query.order_by.first()?;
         if first_order.field != "id"
             || query.end_at.is_some()
             || query.end_before.is_some()
-            || !query.filters.is_empty()
             || !query.or_groups.is_empty()
             || query.order_by.len() != 1
         {
@@ -1021,6 +1043,25 @@ impl QueryPlanner {
             _ => (None, false),
         };
         Some(ScanType::SortedKeys { start_key, start_exclusive, reverse: !first_order.ascending })
+    }
+
+    /// True when **no index** can answer the query's filters (they are
+    /// residual: the per-row matcher decides the rows).
+    ///
+    /// #577: the `id`-ordered slice is the scan only for such a filter - an
+    /// index-served filter must ride its (small) posting, not the whole
+    /// collection. The check is per field: an index on another field does
+    /// not make this filter index-served.
+    fn filters_are_residual(query: &Query, indexes: &IndexManager) -> bool {
+        query.filters.iter().all(|f| {
+            !indexes
+                .secondary
+                .get(&query.collection)
+                .is_some_and(|m| m.contains_key(&f.field))
+                && !indexes
+                    .indexes_for_collection(&query.collection)
+                    .any(|idx| idx.definition.fields.iter().any(|d| d.field == f.field))
+        })
     }
 
     fn try_plan_union(

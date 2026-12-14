@@ -42,9 +42,21 @@ static COVERING_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 static RESIDUAL_PARALLEL_RUNS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// The residual lane's built winners since process start (#577): one
+/// increment per winner the lane decoded. The rows the offset rejects are
+/// matched but never built, so a deep offset's count stays near the page
+/// size - the engagement proof for #577.
+static RESIDUAL_BUILT_ROWS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// How many chunks the residual lane filtered in parallel.
 pub fn residual_parallel_runs() -> usize {
     RESIDUAL_PARALLEL_RUNS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How many winners the residual lane decoded.
+pub fn residual_built_rows() -> usize {
+    RESIDUAL_BUILT_ROWS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The group order (issue #426): the engine's type order (the same weights
@@ -303,16 +315,14 @@ impl<'a> ResidualCtx<'a> {
     /// dispatch. `filter_map` keeps the chunk's order, so the page is
     /// row-for-row identical to the sequential lane's.
     ///
+    /// #577: the MATCH and the BUILD are two steps. The rows the offset
+    /// rejects are matched (the walk must know that they match) but never
+    /// built: the rejected prefix costs the scan, not the decode.
+    ///
     /// The candidate's pointer and bytes are resolved by the worker that
     /// filters it, not by the serial walk: both are per-candidate work the
     /// filter needs anyway, and the walk is the lane's serial path
     /// (#399 P2b, #399 P2c).
-    ///
-    /// `decode` decides the row and builds the winner (the decoded document
-    /// for the fused lane, the projected fields for the projected lane). It
-    /// returns `None` for a row that is not a match at all; a match whose
-    /// winner cannot be built is the caller's business (the lanes count it
-    /// differently - see the projected lane's contract).
     ///
     /// `exact` stops the filter at the limit (the page's last winner), so the
     /// walk visits no candidate the sequential lane would not have visited.
@@ -323,40 +333,65 @@ impl<'a> ResidualCtx<'a> {
         out: &mut Vec<(String, T)>,
         matched: &mut usize,
         exact: bool,
-        decode: &(impl Fn(&str, &[u8]) -> Option<T> + Sync),
+        matches: &(impl Fn(&str, &[u8]) -> bool + Sync),
+        build: &(impl Fn(&str, &[u8]) -> Option<T> + Sync),
     ) -> usize {
-        let filter = |(id, ptr): &(&str, Option<&Pointer>)| {
-            // The scan source may hand over only the id (#399 P2c).
-            let ptr = match ptr {
-                Some(p) => *p,
-                None => match self.storage.index.get(*id) {
-                    Some(p) => p,
-                    None => return None,
-                },
-            };
-            // A read failure drops the row, never shortens the page with an
-            // error - the historical fused-lane skip contract.
-            let bytes = self.storage.read_pointer_shared(ptr).ok().flatten()?;
-            decode(id, &bytes)
-        };
         if !exact && self.workers > 1 && chunk.len() >= Self::PAR_MIN_ROWS {
             RESIDUAL_PARALLEL_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let winners: Vec<(String, T)> = chunk
+            // The match runs over the whole chunk in parallel; the build runs
+            // only for the rows the page keeps.
+            let hits: Vec<bool> = chunk
                 .par_iter()
-                .filter_map(|row| filter(row).map(|value| (row.0.to_string(), value)))
+                .map(|row| self.match_row(row, matches))
                 .collect();
-            return self.take(winners, out, matched);
+            let room = self.limit.saturating_sub(out.len());
+            let mut page: Vec<usize> = Vec::new();
+            let mut found = 0usize;
+            for (i, hit) in hits.iter().enumerate() {
+                if !hit {
+                    continue;
+                }
+                found += 1;
+                if *matched < self.offset {
+                    // The rejected prefix: counted, never built (#577).
+                    *matched += 1;
+                    continue;
+                }
+                page.push(i);
+                if page.len() >= room {
+                    break;
+                }
+            }
+            let winners: Vec<Option<(String, T)>> = page
+                .par_iter()
+                .map(|i| {
+                    self.build_row(&chunk[*i], build)
+                        .map(|value| (chunk[*i].0.to_string(), value))
+                })
+                .collect();
+            for winner in winners.into_iter().flatten() {
+                *matched += 1;
+                out.push(winner);
+            }
+            return found;
         }
         // The sequential path stops at the limit: no candidate is visited that
         // the sequential lane would not have visited.
         let mut found = 0usize;
         for row in chunk {
-            let Some(value) = filter(row) else { continue };
-            found += 1;
-            *matched += 1;
-            if *matched <= self.offset {
+            if !self.match_row(row, matches) {
                 continue;
             }
+            found += 1;
+            if *matched < self.offset {
+                // The rejected prefix: counted, never built (#577).
+                *matched += 1;
+                continue;
+            }
+            let Some(value) = self.build_row(row, build) else {
+                continue;
+            };
+            *matched += 1;
             out.push((row.0.to_string(), value));
             if out.len() >= self.limit {
                 break;
@@ -365,31 +400,41 @@ impl<'a> ResidualCtx<'a> {
         found
     }
 
-    /// Append the chunk's winners, counting the matches and skipping the
-    /// offset's prefix.
-    fn take<T>(
+    /// The match step: resolve the pointer, read the bytes and decide the
+    /// match. A row whose bytes cannot be read is dropped (never counted).
+    fn match_row(
         &self,
-        winners: Vec<(String, T)>,
-        out: &mut Vec<(String, T)>,
-        matched: &mut usize,
-    ) -> usize {
-        let mut found = 0usize;
-        for (id, value) in winners {
-            // The winner is built before the offset count, so a row that
-            // cannot be built follows the lane's own contract (the decoded
-            // lane drops it everywhere, the projected lane counts it but
-            // keeps it out of the page).
-            found += 1;
-            *matched += 1;
-            if *matched <= self.offset {
-                continue;
-            }
-            out.push((id, value));
-            if out.len() >= self.limit {
-                break;
-            }
-        }
-        found
+        row: &(&str, Option<&Pointer>),
+        matches: &(impl Fn(&str, &[u8]) -> bool + Sync),
+    ) -> bool {
+        let Some(bytes) = self.read_row(row) else {
+            return false;
+        };
+        matches(row.0, &bytes)
+    }
+
+    /// The build step: the winner of a row the page keeps. `None` when the
+    /// winner cannot be built (the row is dropped, never counted).
+    fn build_row<T>(
+        &self,
+        row: &(&str, Option<&Pointer>),
+        build: &(impl Fn(&str, &[u8]) -> Option<T> + Sync),
+    ) -> Option<T> {
+        let bytes = self.read_row(row)?;
+        let value = build(row.0, &bytes)?;
+        RESIDUAL_BUILT_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(value)
+    }
+
+    /// The row's bytes: the pointer the scan handed over, or the primary
+    /// index lookup for the arms whose source only knows the doc id
+    /// (#399 P2c).
+    fn read_row(&self, row: &(&str, Option<&Pointer>)) -> Option<std::sync::Arc<Vec<u8>>> {
+        let ptr: &Pointer = match row.1 {
+            Some(p) => p,
+            None => self.storage.index.get(row.0)?,
+        };
+        self.storage.read_pointer_shared(ptr).ok().flatten()
     }
 }
 
@@ -1513,13 +1558,24 @@ impl ParallelQueryExecutor {
             limit,
         };
 
-        // The winner is decoded by the worker that filters the candidate.
-        let decode = |id: &str, bytes: &[u8]| {
-            crate::query::executor::worker::residual_match_decode(
+        // #577: the match and the build are two steps - the rows the offset
+        // rejects are matched but never built (the rejected prefix costs the
+        // scan, not the decode).
+        let matches = |id: &str, bytes: &[u8]| {
+            crate::query::executor::worker::matches_filters_view_cached(
                 id,
                 bytes,
                 ctx.optimized,
                 ctx.keys,
+                false,
+            )
+        };
+        // The winner is decoded by the worker that filters the candidate.
+        let build = |id: &str, bytes: &[u8]| {
+            crate::query::executor::worker::residual_build(
+                id,
+                bytes,
+                ctx.optimized,
                 &ctx.proj_prefixes,
             )
             .map(RowRef::Owned)
@@ -1556,7 +1612,8 @@ impl ParallelQueryExecutor {
                 chunk.push((id, ptr));
                 if chunk.len() >= chunk_rows {
                     let candidates = chunk.len();
-                    let found = ctx.flush(&chunk, &mut out, &mut matched, exact, &decode);
+                    let found =
+                        ctx.flush(&chunk, &mut out, &mut matched, exact, &matches, &build);
                     chunk.clear();
                     // Size the next chunk from the selectivity this one
                     // showed: the walk stops close to the limit instead of
@@ -1574,7 +1631,7 @@ impl ParallelQueryExecutor {
             },
         )?;
         if !chunk.is_empty() {
-            ctx.flush(&chunk, &mut out, &mut matched, exact, &decode);
+            ctx.flush(&chunk, &mut out, &mut matched, exact, &matches, &build);
         }
 
         if !defer {
@@ -1795,10 +1852,12 @@ impl ParallelQueryExecutor {
             // over the matches.
             && plan.cursor_window.is_none()
             && (plan.order_by.is_empty() || plan.order_by_satisfied)
-            // SortedKeys applies offset inside the scan (raw rows); the fused
-            // lanes apply it over matches. Keep the legacy contract there.
-            && !(matches!(plan.scan, ScanType::SortedKeys { .. })
-                && plan.offset.unwrap_or(0) > 0)
+            // #577: the SortedKeys scan used to apply the offset inside its
+            // own walk (over the RAW rows). Since #553 it does so ONLY when
+            // every row it yields is a match (`scan_rows_are_matches`), and
+            // this lane serves only the plans whose filters the index did
+            // NOT answer - so the scan yields candidates and the offset
+            // cuts over the MATCHES, exactly like this lane.
             && crate::query::match_key::has_byte_safe_eq(&plan.filters)
             && Self::residual_scan_supported(&plan.scan)
     }
@@ -3122,7 +3181,10 @@ impl ParallelQueryExecutor {
             // `residual_filter_eligible`).
             && !plan.has_cursor_bounds
             && (plan.order_by.is_empty() || plan.order_by_satisfied)
-            && !(matches!(plan.scan, ScanType::SortedKeys { .. }) && plan.offset.unwrap_or(0) > 0)
+            // #577: the same rule as the decoded lane - since #553 the
+            // SortedKeys scan applies its own offset only when every row it
+            // yields is a match, and this lane serves only the residual
+            // plans, so the offset cuts over the MATCHES here too.
             && crate::query::match_key::has_byte_safe_eq(&plan.filters)
             && Self::residual_scan_supported(&plan.scan)
     }
@@ -3290,17 +3352,20 @@ impl ParallelQueryExecutor {
                     offset,
                     limit: limit.unwrap_or(usize::MAX),
                 };
+                // #577: the match and the build are two steps - the rows the
+                // offset rejects are matched but never built (the rejected
+                // prefix costs the scan, not the decode).
+                let matches = |id: &str, bytes: &[u8]| -> bool {
+                    crate::query::executor::worker::matches_filters_view_cached(
+                        id, bytes, &plan, &keys, false,
+                    )
+                };
                 // The worker that filters a candidate also decodes the winner's
                 // fields (#399 P3 - the same worker-side treatment the decoded
                 // lane got in P2/P2b/P2c). A match whose projection cannot be
                 // decoded is dropped from the page but still counts as a match:
                 // the legacy projected contract.
-                let decode = |id: &str, bytes: &[u8]| -> Option<Option<Vec<(String, Value)>>> {
-                    if !crate::query::executor::worker::matches_filters_view_cached(
-                        id, bytes, &plan, &keys, false,
-                    ) {
-                        return None;
-                    }
+                let build = |id: &str, bytes: &[u8]| -> Option<Option<Vec<(String, Value)>>> {
                     Some(crate::query::executor::worker::unified_match_projected(
                         id, bytes, &plan,
                     ))
@@ -3325,8 +3390,14 @@ impl ParallelQueryExecutor {
                         chunk.push((id, ptr));
                         if chunk.len() >= chunk_rows {
                             let candidates = chunk.len();
-                            let found =
-                                ctx.flush(&chunk, &mut winners, &mut matched, exact, &decode);
+                            let found = ctx.flush(
+                                &chunk,
+                                &mut winners,
+                                &mut matched,
+                                exact,
+                                &matches,
+                                &build,
+                            );
                             chunk.clear();
                             // Size the next chunk from the selectivity this one
                             // showed: the walk stops close to the limit instead
@@ -3344,7 +3415,7 @@ impl ParallelQueryExecutor {
                     },
                 )?;
                 if !chunk.is_empty() {
-                    ctx.flush(&chunk, &mut winners, &mut matched, exact, &decode);
+                    ctx.flush(&chunk, &mut winners, &mut matched, exact, &matches, &build);
                 }
 
                 let prefixes = crate::document::value::projection_prefixes(&original_projection);
@@ -4613,6 +4684,26 @@ mod tests {
         let mut plan = residual_plan(Vec::new());
         plan.scan_limit = Some(100);
         assert!(!ParallelQueryExecutor::residual_filter_eligible(&plan));
+    }
+
+    /// #577 (#407 G5): the `id`-ordered slice with a deep offset rides the
+    /// fused lane. The veto ("the SortedKeys scan applies the offset inside
+    /// its own walk") was stale since #553: the scan applies its own offset
+    /// only when every row it yields is a match, and this lane serves only
+    /// the plans whose filters the index did NOT answer - so the offset cuts
+    /// over the MATCHES in both.
+    #[test]
+    fn the_id_ordered_slice_with_a_deep_offset_is_eligible() {
+        let mut plan = residual_plan(Vec::new());
+        plan.scan = ScanType::SortedKeys {
+            start_key: None,
+            start_exclusive: false,
+            reverse: false,
+        };
+        plan.offset = Some(500);
+        assert!(ParallelQueryExecutor::residual_filter_eligible(&plan));
+        assert!(ParallelQueryExecutor::raw_residual_eligible(&plan));
+        assert!(ParallelQueryExecutor::projected_residual_eligible(&plan));
     }
 
     /// #418 (the #399 G1 round): a mixed predicate list - one byte-safe `Eq`
