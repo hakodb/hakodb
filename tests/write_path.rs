@@ -248,7 +248,10 @@ fn delete_clears_version_for_absent_tx_reads() {
     doc.insert("v", Value::Int(1));
     db.put("c", "k", &doc).expect("put");
     db.delete("c", "k").expect("delete");
-    assert!(db.current_version("k").is_none(), "tombstone must read as absent");
+    assert!(
+        db.current_version_in("c", "k").is_none(),
+        "tombstone must read as absent"
+    );
 
     let mut tx = db.begin_serializable_transaction();
     assert!(tx.get(&db, "c", "k").expect("tx get").is_none());
