@@ -3292,6 +3292,7 @@ impl ParallelQueryExecutor {
     /// count the rows the flat aggregation would count. The query's
     /// LIMIT/OFFSET cut over the **groups**, so the scan is not bounded by
     /// them.
+    #[allow(clippy::too_many_arguments)] // private; the args are the grouping context (scan, ops, fields, order)
     fn grouped_general(
         &self,
         storage_arc: Arc<RwLock<StorageEngine>>,
