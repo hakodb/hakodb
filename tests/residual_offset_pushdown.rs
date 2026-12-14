@@ -11,8 +11,8 @@
 //! The fix has three halves:
 //!
 //! * the planner: `ORDER BY id` rides the `id`-ordered slice
-//!   (`SortedKeys`) when the filter is **residual** (no index answers it)
-//!   - the scan order IS the output order, so the residual lane may serve
+//!   (`SortedKeys`) when the filter is **residual** (no index answers it):
+//!   the scan order IS the output order, so the residual lane may serve
 //!   the plan; an index-served filter keeps its (small) posting;
 //! * the executor: the lane's stale veto ("the SortedKeys scan applies
 //!   the offset inside its own walk") is gone - since #553 the scan does
