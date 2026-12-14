@@ -69,6 +69,100 @@ fn byte_safe(v: &Value) -> bool {
     !matches!(v, Value::Float(_) | Value::Map(_) | Value::Array(_))
 }
 
+/// #532: the blob manager handed to the matcher lanes, so a stored
+/// `BlobLink` resolves to its bytes before comparison. `None` where no
+/// storage is in reach (the watch match): `compare_values` then fails
+/// closed on the mixed pair instead of fabricating equality.
+pub(crate) type BlobManagerRef<'a> = Option<&'a std::sync::Arc<crate::storage::blob::BlobManager>>;
+
+/// #532 review: per-row resolution context. The matcher passes for one
+/// row (byte lane, raw matchers, decoded + projected passes) share one
+/// ctx, so a blob's bytes are read from the blob file at most once per
+/// row (single-entry cache: consecutive predicates on one field hit;
+/// alternating fields re-read, still correct). Constructed per row by
+/// the entry callers from the storage guard they already hold.
+pub(crate) struct BlobCtx<'a> {
+    manager: BlobManagerRef<'a>,
+    cached: Option<(u64, u32, Vec<u8>)>,
+}
+
+impl<'a> BlobCtx<'a> {
+    pub(crate) fn new(manager: BlobManagerRef<'a>) -> Self {
+        Self { manager, cached: None }
+    }
+
+    fn bytes(&mut self, offset: u64, len: u32) -> Option<&[u8]> {
+        if matches!(&self.cached, Some((o, l, _)) if *o == offset && *l == len) {
+            return self.cached.as_ref().map(|c| c.2.as_slice());
+        }
+        let bytes = self.manager?.read_at(offset, len).ok()?;
+        self.cached = Some((offset, len, bytes));
+        self.cached.as_ref().map(|c| c.2.as_slice())
+    }
+}
+
+/// #532/#540: decide a `BlobLink` stored value against one filter by
+/// its bytes. `Some(verdict)` when resolved and decided; `None` when
+/// the value is no link, no manager is available, the read fails, or
+/// the filter type has no byte verdict here — the caller then falls
+/// back to `compare_values` on the link itself (fail-closed arm).
+///
+/// Resolution follows the FILTER's type, because the link does not
+/// record whether the original field was String or Binary (the read
+/// path's inflate makes the same choice): a Binary filter compares
+/// `Binary(bytes)`, a String filter compares `String(bytes)` when the
+/// bytes are valid UTF-8 (invalid → decided `false` for Eq-family,
+/// via the String construction failing: see below). Other filter
+/// types stay unresolved.
+///
+/// ponytail: bytes are read from the blob file, so a link whose queue
+/// entry has not drained yet (Manual durability, between `put` and
+/// flush) resolves to the unwritten region — the same skeleton-only
+/// window `get` serves from the queue. Ceiling: identical-bytes matches
+/// can miss in that window; upgrade path is resolving from
+/// `BlobPendingData` at the pointer sites that still know it.
+fn blob_compare(
+    val: &Value,
+    op: &Operator,
+    filter: &Value,
+    blob_ctx: &mut BlobCtx<'_>,
+) -> Option<bool> {
+    let Value::BlobLink { offset, len } = val else { return None };
+    let bytes = blob_ctx.bytes(*offset, *len)?;
+    blob_decide(bytes, op, filter)
+}
+
+/// `blob_compare` on already-read bytes (the per-row cache in
+/// `apply_filter_logic` reads once for every filter on the field).
+fn blob_decide(bytes: &[u8], op: &Operator, filter: &Value) -> Option<bool> {
+    match op {
+        Operator::In => match filter {
+            Value::Array(items) => Some(
+                items
+                    .iter()
+                    .any(|it| blob_compare_bytes(bytes, &Operator::Eq, it).unwrap_or(false)),
+            ),
+            _ => None,
+        },
+        _ => blob_compare_bytes(bytes, op, filter),
+    }
+}
+
+/// One resolved comparison: `bytes` as the filter's own type.
+fn blob_compare_bytes(bytes: &[u8], op: &Operator, filter: &Value) -> Option<bool> {
+    use crate::query::filter::compare_values;
+    match filter {
+        Value::Binary(_) => Some(compare_values(&Value::Binary(bytes.to_vec()), op, filter)),
+        Value::String(_) => match std::str::from_utf8(bytes) {
+            Ok(s) => Some(compare_values(&Value::String(s.to_string()), op, filter)),
+            // Invalid UTF-8 can never equal a String filter's text;
+            // ordering verdicts on it are meaningless — fail closed.
+            Err(_) => Some(matches!(op, Operator::Ne)),
+        },
+        _ => None,
+    }
+}
+
 pub fn run_task(task: QueryTask) -> Vec<(String, HakoDoc)> {
     let mut out = Vec::new();
     let storage_guard = task.storage.as_ref().unwrap().read().unwrap();
@@ -82,13 +176,13 @@ pub fn run_task(task: QueryTask) -> Vec<(String, HakoDoc)> {
         // blob inflation happens once below, concurrently (see execute()).
         match pointer {
             crate::storage::engine::Pointer::Inlined(shared) => {
-                decode_row(id, &shared, &task.plan, &proj_prefixes, &mut out);
+                decode_row(id, &shared, &task.plan, &proj_prefixes, &mut BlobCtx::new(blob_manager), &mut out);
             }
             other => {
                 // ponytail: shared read (see run_task above) â€” decode
                 // borrows, no per-row clone.
                 if let Ok(Some(bytes)) = storage_guard.read_pointer_shared(&other) {
-                    decode_row(id, &bytes, &task.plan, &proj_prefixes, &mut out);
+                    decode_row(id, &bytes, &task.plan, &proj_prefixes, &mut BlobCtx::new(blob_manager), &mut out);
                 }
             }
         }
@@ -117,13 +211,14 @@ fn decode_row(
     bytes: &[u8],
     plan: &crate::query::plan::QueryPlan,
     prefixes: &[&str],
+    blob_ctx: &mut BlobCtx<'_>,
     out: &mut Vec<(String, HakoDoc)>,
 ) {
     // CRITICAL FIX: If index handled everything, bypass `unified_match_decode` completely.
     // Skeletons only â€” the caller inflates once, concurrently (see above).
     if !plan.projection.is_empty() {
         // issue #234: decode only projected/filter/order fields.
-        if let Some(doc) = unified_match_projected_doc(&id, bytes, plan, prefixes) {
+        if let Some(doc) = unified_match_projected_doc(&id, bytes, plan, prefixes, blob_ctx) {
             out.push((id, doc));
         }
     } else if plan.filters_satisfied_by_index {
@@ -132,7 +227,7 @@ fn decode_row(
         }
     } else {
         // Slower Path: Query contains filters that the index couldn't verify
-        if let Some(doc) = unified_match_decode(&id, bytes, plan) {
+        if let Some(doc) = unified_match_decode(&id, bytes, plan, blob_ctx) {
             out.push((id, doc));
         }
     }
@@ -157,7 +252,7 @@ pub fn run_task_projected(task: QueryTask) -> Vec<(String, Vec<(String, Value)>)
         // ponytail: shared read â€” the projected match borrows, no clone.
         if let Ok(Some(bytes)) = storage_guard.read_pointer_shared(&pointer) {
             // HIGH PERFORMANCE: Single-pass filtering and partial decoding.
-            if let Some(fields) = unified_match_projected(&id, &bytes, &task.plan) {
+            if let Some(fields) = unified_match_projected(&id, &bytes, &task.plan, &mut BlobCtx::new(blob_manager.as_ref())) {
                 storage_guard.projected_sidecar_put(&id, &fields);
                 out.push((id, fields));
             }
@@ -210,12 +305,13 @@ fn finish_match(
     bufs: &mut MatchScratch,
     verified: bool,
     doc_id: &str,
+    blob_ctx: &mut BlobCtx<'_>,
 ) -> bool {
     let verified = verified || {
         apply_dotted_filters(view, plan, &mut bufs.and_matches, &mut bufs.or_group_results);
         validate_final_match(plan, &bufs.and_matches, &bufs.or_group_results)
     };
-    verified && elem_match_pass(view, plan) && not_groups_pass(view, plan, doc_id)
+    verified && elem_match_pass(view, plan) && not_groups_pass(view, plan, doc_id, blob_ctx)
 }
 
 /// Issue #503: the **negated** groups - a NOT over a group of predicates.
@@ -233,13 +329,14 @@ fn not_groups_pass(
     view: &HakoDocView<'_>,
     plan: &crate::query::plan::QueryPlan,
     doc_id: &str,
+    blob_ctx: &mut BlobCtx<'_>,
 ) -> bool {
     if plan.not_groups.is_empty() {
         return true;
     }
     plan.not_groups
         .iter()
-        .all(|group| not_group_state(view, doc_id, group) == Tri::False)
+        .all(|group| not_group_state(view, doc_id, group, blob_ctx) == Tri::False)
 }
 
 /// The three-valued state of a predicate (or a group) inside a NOT.
@@ -256,11 +353,12 @@ fn not_group_state(
     view: &HakoDocView<'_>,
     doc_id: &str,
     group: &crate::query::filter::FilterGroup,
+    blob_ctx: &mut BlobCtx<'_>,
 ) -> Tri {
     use crate::query::filter::FilterLogic;
     let mut unknown = false;
     for f in &group.filters {
-        let state = not_filter_state(view, doc_id, f);
+        let state = not_filter_state(view, doc_id, f, blob_ctx);
         match group.logic {
             FilterLogic::And => match state {
                 // One FALSE decides the AND group.
@@ -293,6 +391,7 @@ fn not_filter_state(
     view: &HakoDocView<'_>,
     doc_id: &str,
     f: &crate::query::filter::Filter,
+    blob_ctx: &mut BlobCtx<'_>,
 ) -> Tri {
     use crate::query::filter::compare_values;
     // The metadata fields are always present.
@@ -346,7 +445,7 @@ fn not_filter_state(
                 }
             }
             _ => {
-                if compare_raw_bytes(tag, data, &f.op, &f.value) {
+                if compare_raw_bytes(tag, data, &f.op, &f.value, blob_ctx) {
                     return Tri::True;
                 }
             }
@@ -365,9 +464,9 @@ fn absent_state(op: &Operator) -> Tri {
     }
 }
 
-pub(crate) fn unified_match_decode(doc_id: &str, bytes: &[u8], plan: &crate::query::plan::QueryPlan) -> Option<HakoDoc> {
+pub(crate) fn unified_match_decode(doc_id: &str, bytes: &[u8], plan: &crate::query::plan::QueryPlan, blob_ctx: &mut BlobCtx<'_>) -> Option<HakoDoc> {
     MatchScratch::with(plan.filters.len(), plan.or_groups.len(), |match_bufs| {
-        unified_match_decode_with(doc_id, bytes, plan, match_bufs)
+        unified_match_decode_with(doc_id, bytes, plan, match_bufs, blob_ctx)
     })
 }
 
@@ -376,6 +475,7 @@ fn unified_match_decode_with(
     bytes: &[u8],
     plan: &crate::query::plan::QueryPlan,
     match_bufs: &mut MatchScratch,
+    blob_ctx: &mut BlobCtx<'_>,
 ) -> Option<HakoDoc> {
     let view = HakoDocView::new(bytes)?;
 
@@ -393,7 +493,7 @@ fn unified_match_decode_with(
     // decoded (the old path decoded every field of every candidate row).
     let mut verified = false;
     if byte_filter_lane(plan) {
-        verified = byte_filter_verdict(&view, plan, match_bufs);
+        verified = byte_filter_verdict(&view, plan, match_bufs, blob_ctx);
         if !verified {
             return None;
         }
@@ -454,7 +554,7 @@ fn unified_match_decode_with(
         let val = crate::document::hako_doc::decode_value(tag, data)?;
 
         if !verified {
-            apply_filter_logic(key, &val, plan, &mut match_bufs.and_matches, &mut match_bufs.or_group_results);
+            apply_filter_logic(key, &val, plan, &mut match_bufs.and_matches, &mut match_bufs.or_group_results, blob_ctx);
         }
         fields.push((crate::document::hako_doc::intern_field(key), val));
     }
@@ -462,7 +562,7 @@ fn unified_match_decode_with(
     // Dotted filters decided post-scan when the top-level pass could not;
     // elemMatch clauses are matcher passes too â€” final verdict includes
     // them (any clause without a matching element rejects the row).
-    if finish_match(&view, plan, match_bufs, verified, doc_id) {
+    if finish_match(&view, plan, match_bufs, verified, doc_id, blob_ctx) {
         Some(HakoDoc { fields, _time: view._time })
     } else {
         None
@@ -500,6 +600,7 @@ fn byte_filter_verdict(
     view: &HakoDocView,
     plan: &crate::query::plan::QueryPlan,
     match_bufs: &mut MatchScratch,
+    blob_ctx: &mut BlobCtx<'_>,
 ) -> bool {
     ENC_SCRATCH.with(|scratch| {
         let mut enc = scratch.borrow_mut();
@@ -515,7 +616,7 @@ fn byte_filter_verdict(
                     }
                     // A miss stays undecided: a later duplicate field may
                     // still match, and the final verdict rejects the row.
-                } else if compare_raw_bytes(tag, data, &f.op, &f.value) {
+                } else if compare_raw_bytes(tag, data, &f.op, &f.value, blob_ctx) {
                     match_bufs.and_matches[i] = true;
                 }
             }
@@ -540,18 +641,19 @@ fn row_matches_filters(
     plan: &crate::query::plan::QueryPlan,
     match_bufs: &mut MatchScratch,
     doc_id: &str,
+    blob_ctx: &mut BlobCtx<'_>,
 ) -> bool {
     if byte_filter_lane(plan) {
-        return byte_filter_verdict(view, plan, match_bufs);
+        return byte_filter_verdict(view, plan, match_bufs, blob_ctx);
     }
     for (key, tag, data) in view.iter() {
         if !is_predicate_field(plan, key) { continue; }
         let Some(val) = crate::document::hako_doc::decode_value(tag, data) else {
             return false;
         };
-        apply_filter_logic(key, &val, plan, &mut match_bufs.and_matches, &mut match_bufs.or_group_results);
+        apply_filter_logic(key, &val, plan, &mut match_bufs.and_matches, &mut match_bufs.or_group_results, blob_ctx);
     }
-    finish_match(view, plan, match_bufs, false, doc_id)
+    finish_match(view, plan, match_bufs, false, doc_id, blob_ctx)
 }
 
 /// Byte-equal name check with a first-byte shortcut.
@@ -565,9 +667,9 @@ fn name_bytes_eq(name: &[u8], wanted: &[u8]) -> bool {
 }
 
 /// Unified decoder for projected queries. Only decodes fields needed for filters or results.
-pub(crate) fn unified_match_projected(doc_id: &str, bytes: &[u8], plan: &crate::query::plan::QueryPlan) -> Option<Vec<(String, Value)>> {
+pub(crate) fn unified_match_projected(doc_id: &str, bytes: &[u8], plan: &crate::query::plan::QueryPlan, blob_ctx: &mut BlobCtx<'_>) -> Option<Vec<(String, Value)>> {
     MatchScratch::with(plan.filters.len(), plan.or_groups.len(), |match_bufs| {
-        unified_match_projected_with(doc_id, bytes, plan, match_bufs, |k| k.to_string())
+        unified_match_projected_with(doc_id, bytes, plan, match_bufs, blob_ctx, |k| k.to_string())
     })
 }
 
@@ -582,6 +684,7 @@ fn unified_match_projected_with<K>(
     bytes: &[u8],
     plan: &crate::query::plan::QueryPlan,
     match_bufs: &mut MatchScratch,
+    blob_ctx: &mut BlobCtx<'_>,
     make_key: impl Fn(&str) -> K,
 ) -> Option<Vec<(K, Value)>> {
     let view = HakoDocView::new(bytes)?;
@@ -594,7 +697,7 @@ fn unified_match_projected_with<K>(
 
     // PASS 1: the predicates decide the row. A row that misses never
     // decodes the projection (the old path decoded it and threw it away).
-    if !row_matches_filters(&view, plan, match_bufs, doc_id) {
+    if !row_matches_filters(&view, plan, match_bufs, doc_id, blob_ctx) {
         return None;
     }
 
@@ -668,6 +771,7 @@ pub(crate) fn unified_match_projected_doc<'a>(
     bytes: &[u8],
     plan: &'a crate::query::plan::QueryPlan,
     prefixes: &[&'a str],
+    blob_ctx: &mut BlobCtx<'_>,
 ) -> Option<HakoDoc> {
     if plan.filters_satisfied_by_index
         && plan.or_groups.is_empty()
@@ -681,7 +785,7 @@ pub(crate) fn unified_match_projected_doc<'a>(
     // interned `Arc<str>` key), so no `String` per field per row is
     // allocated and thrown away on the way to the `HakoDoc`.
     let mut fields = MatchScratch::with(plan.filters.len(), plan.or_groups.len(), |match_bufs| {
-        unified_match_projected_with(doc_id, bytes, plan, match_bufs, |k| {
+        unified_match_projected_with(doc_id, bytes, plan, match_bufs, blob_ctx, |k| {
             crate::document::hako_doc::intern_field(k)
         })
     })?;
@@ -812,15 +916,30 @@ fn check_metadata_filters(
 }
 
 #[inline]
-fn apply_filter_logic(key: &str, val: &Value, plan: &crate::query::plan::QueryPlan, and_matches: &mut [bool], or_group_results: &mut [bool]) {
+fn apply_filter_logic(key: &str, val: &Value, plan: &crate::query::plan::QueryPlan, and_matches: &mut [bool], or_group_results: &mut [bool], blob_ctx: &mut BlobCtx<'_>) {
+    // #532/#540: a stored BlobLink decides by its bytes (resolved per
+    // filter type), not by the Ord fallback. The bytes are read once
+    // per row and cached across this field's predicates; unresolved
+    // (no link/manager/read) falls back to the semantic compare on
+    // the link itself (fail-closed arm in compare_values).
+    let mut decide = |op: &Operator, filter: &Value| -> bool {
+        if let Value::BlobLink { offset, len } = val {
+            if let Some(bytes) = blob_ctx.bytes(*offset, *len) {
+                if let Some(verdict) = blob_decide(bytes, op, filter) {
+                    return verdict;
+                }
+            }
+        }
+        crate::query::filter::compare_values(val, op, filter)
+    };
     for (i, f) in plan.filters.iter().enumerate() {
         if !and_matches[i] && key == f.field
-            && crate::query::filter::compare_values(val, &f.op, &f.value) { and_matches[i] = true; }
+            && decide(&f.op, &f.value) { and_matches[i] = true; }
     }
     for (gi, group) in plan.or_groups.iter().enumerate() {
         if or_group_results[gi] { continue; }
         for f in group {
-            if key == f.field && crate::query::filter::compare_values(val, &f.op, &f.value) {
+            if key == f.field && decide(&f.op, &f.value) {
                 or_group_results[gi] = true;
             }
         }
@@ -1000,6 +1119,7 @@ fn match_preverified_fields<'a, I, K>(
     plan: &crate::query::plan::QueryPlan,
     keys: &crate::query::match_key::MatchKeys,
     match_bufs: &mut MatchScratch,
+    blob_ctx: &mut BlobCtx<'_>,
     fields: I,
 ) where
     I: Iterator<Item = (K, u8, &'a [u8])>,
@@ -1018,7 +1138,7 @@ fn match_preverified_fields<'a, I, K>(
                     continue;
                 }
                 match_bufs.and_matches[i] = true;
-            } else if compare_raw_bytes(tag, data, &f.op, &f.value) {
+            } else if compare_raw_bytes(tag, data, &f.op, &f.value, blob_ctx) {
                 // No byte key for this conjunct (issue #418): the semantic
                 // comparator decides it.
                 match_bufs.and_matches[i] = true;
@@ -1027,7 +1147,7 @@ fn match_preverified_fields<'a, I, K>(
         for (gi, group) in plan.or_groups.iter().enumerate() {
             if match_bufs.or_group_results[gi] { continue; }
             for f in group {
-                if key == f.field.as_bytes() && compare_raw_bytes(tag, data, &f.op, &f.value) {
+                if key == f.field.as_bytes() && compare_raw_bytes(tag, data, &f.op, &f.value, blob_ctx) {
                     match_bufs.or_group_results[gi] = true;
                 }
             }
@@ -1041,9 +1161,10 @@ pub(crate) fn matches_filters_view_cached(
     plan: &crate::query::plan::QueryPlan,
     keys: &crate::query::match_key::MatchKeys,
     strict_keys: bool,
+    blob_ctx: &mut BlobCtx<'_>,
 ) -> bool {
     MatchScratch::with(plan.filters.len(), plan.or_groups.len(), |match_bufs| {
-        matches_filters_view_cached_with(doc_id, bytes, plan, keys, strict_keys, match_bufs)
+        matches_filters_view_cached_with(doc_id, bytes, plan, keys, strict_keys, match_bufs, blob_ctx)
     })
 }
 
@@ -1058,11 +1179,12 @@ pub(crate) fn residual_build(
     bytes: &[u8],
     optimized_plan: &crate::query::plan::QueryPlan,
     proj_prefixes: &[&str],
+    blob_ctx: &mut BlobCtx<'_>,
 ) -> Option<HakoDoc> {
     if optimized_plan.projection.is_empty() {
         HakoDoc::decode(bytes)
     } else {
-        unified_match_projected_doc(doc_id, bytes, optimized_plan, proj_prefixes)
+        unified_match_projected_doc(doc_id, bytes, optimized_plan, proj_prefixes, blob_ctx)
     }
 }
 
@@ -1073,6 +1195,7 @@ fn matches_filters_view_cached_with(
     keys: &crate::query::match_key::MatchKeys,
     strict_keys: bool,
     match_bufs: &mut MatchScratch,
+    blob_ctx: &mut BlobCtx<'_>,
 ) -> bool {
     let doc_time = i64::from_le_bytes(bytes[2..10].try_into().unwrap_or([0;8]));
 
@@ -1090,17 +1213,17 @@ fn matches_filters_view_cached_with(
     // The strict lane validates the field names, the raw lane compares the
     // name bytes (the owned decode validates the names of the rows that win).
     if strict_keys {
-        match_preverified_fields(plan, keys, match_bufs, view.iter());
+        match_preverified_fields(plan, keys, match_bufs, blob_ctx, view.iter());
     } else {
-        match_preverified_fields(plan, keys, match_bufs, view.iter_raw());
+        match_preverified_fields(plan, keys, match_bufs, blob_ctx, view.iter_raw());
     }
     apply_dotted_filters(&view, plan, &mut match_bufs.and_matches, &mut match_bufs.or_group_results);
     validate_final_match(plan, &match_bufs.and_matches, &match_bufs.or_group_results)
         && elem_match_pass(&view, plan)
-        && not_groups_pass(&view, plan, doc_id)
+        && not_groups_pass(&view, plan, doc_id, blob_ctx)
 }
 
-pub(crate) fn matches_filters_view(doc_id: &str, bytes: &[u8], plan: &crate::query::plan::QueryPlan) -> bool {
+pub(crate) fn matches_filters_view(doc_id: &str, bytes: &[u8], plan: &crate::query::plan::QueryPlan, blob_ctx: &mut BlobCtx<'_>) -> bool {
     let doc_time = i64::from_le_bytes(bytes[2..10].try_into().unwrap_or([0;8]));
     let mut and_matches = vec![false; plan.filters.len()];
     let mut or_group_results = vec![false; plan.or_groups.len()];
@@ -1113,12 +1236,12 @@ pub(crate) fn matches_filters_view(doc_id: &str, bytes: &[u8], plan: &crate::que
     for (key, tag, data) in view.iter() {
         for (i, f) in plan.filters.iter().enumerate() {
             if !and_matches[i] && key == f.field
-                && compare_raw_bytes(tag, data, &f.op, &f.value) { and_matches[i] = true; }
+                && compare_raw_bytes(tag, data, &f.op, &f.value, blob_ctx) { and_matches[i] = true; }
         }
         for (gi, group) in plan.or_groups.iter().enumerate() {
             if or_group_results[gi] { continue; }
             for f in group {
-                if key == f.field && compare_raw_bytes(tag, data, &f.op, &f.value) {
+                if key == f.field && compare_raw_bytes(tag, data, &f.op, &f.value, blob_ctx) {
                     or_group_results[gi] = true;
                 }
             }
@@ -1129,7 +1252,7 @@ pub(crate) fn matches_filters_view(doc_id: &str, bytes: &[u8], plan: &crate::que
     apply_dotted_filters(&view, plan, &mut and_matches, &mut or_group_results);
     validate_final_match(plan, &and_matches, &or_group_results)
         && elem_match_pass(&view, plan)
-        && not_groups_pass(&view, plan, doc_id)
+        && not_groups_pass(&view, plan, doc_id, blob_ctx)
 }
 
 // fn compare_raw_bytes(tag: u8, data: &[u8], op: &Operator, b: &Value) -> bool {
@@ -1195,7 +1318,7 @@ pub(crate) fn matches_filters_view(doc_id: &str, bytes: &[u8], plan: &crate::que
 //     false
 // }
 
-fn compare_raw_bytes(tag: u8, data: &[u8], op: &Operator, b: &Value) -> bool {
+fn compare_raw_bytes(tag: u8, data: &[u8], op: &Operator, b: &Value, blob_ctx: &mut BlobCtx<'_>) -> bool {
     // --- 1. Handle Super Tags (Zero-length headers / Tags with inlined data) ---
     if tag == 0xC0 { return crate::query::filter::compare_values(&Value::Null, op, b); }
     // Tag 0xC1: the ServerTimestamp placeholder. It carries no payload, so
@@ -1255,9 +1378,15 @@ fn compare_raw_bytes(tag: u8, data: &[u8], op: &Operator, b: &Value) -> bool {
         }
     };
 
-    // If we successfully resolved a value from the disk, 
+    // If we successfully resolved a value from the disk,
     // run it through the flexible comparison logic.
     if let Some(val) = physical_val {
+        // #532/#540: a blob field decides by its bytes, resolved here
+        // per filter type (the raw lane has the manager in scope at
+        // every entry). Unresolved, compare_values fails closed.
+        if let Some(verdict) = blob_compare(&val, op, b, blob_ctx) {
+            return verdict;
+        }
         return crate::query::filter::compare_values(&val, op, b);
     }
     
@@ -1277,5 +1406,52 @@ pub(crate) fn resolve_single_blob_in_worker(
     match String::from_utf8(data) {
         Ok(s) => Value::String(s),
         Err(e) => Value::Binary(e.into_bytes()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #538 review (finding 3): the per-row cache must serve repeat
+    /// predicates on one blob field without re-reading the blob file.
+    /// Pinned behaviorally: overwrite the blob bytes after the first
+    /// read — a second read of the same (offset, len) must still
+    /// return the first bytes (cache hit, no file re-read).
+    #[test]
+    fn blob_ctx_reads_each_blob_once_per_row() {
+        let dir = std::env::temp_dir().join(format!(
+            "hakodb-blobctx-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = std::sync::Arc::new(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(dir.join("blobs"))
+                .unwrap(),
+        );
+        let mgr = std::sync::Arc::new(crate::storage::blob::BlobManager::new(file, 0));
+        mgr.write_at(b"AAAA", 0).unwrap();
+
+        let mut ctx = BlobCtx::new(Some(&mgr));
+        assert_eq!(ctx.bytes(0, 4), Some(&b"AAAA"[..]));
+        mgr.write_at(b"BBBB", 0).unwrap();
+        assert_eq!(
+            ctx.bytes(0, 4),
+            Some(&b"AAAA"[..]),
+            "repeat predicate on the same blob must hit the per-row cache"
+        );
+        // A different blob re-reads.
+        mgr.write_at(b"CCCC", 8).unwrap();
+        assert_eq!(ctx.bytes(8, 4), Some(&b"CCCC"[..]));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
