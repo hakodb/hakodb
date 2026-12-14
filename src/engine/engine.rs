@@ -735,12 +735,26 @@ pub(crate) fn version_key(collection: &str, doc_id: &str) -> String {
     format!("{collection}\0{doc_id}")
 }
 
+/// The public **doc id** of a version slot key: the part after the
+/// `version_key` separator. A legacy bare id is its own doc id.
+///
+/// The public conflict key is the doc id (the pre-#136 meaning): the
+/// internal composite (`collection\0doc_id`) is not a public key, and a
+/// NUL in it would truncate the FFI's C string (the error message would
+/// lose every detail).
+fn conflict_doc_id(key: &str) -> &str {
+    key.rsplit_once('\0').map(|(_, doc_id)| doc_id).unwrap_or(key)
+}
+
 /// Serializable transaction read-set + mutations (issue #71/F5).
 #[derive(Default)]
 pub struct SerializableTransaction {
     /// Read-set captured by `get`/`patch`: keys are `version_key`
     /// composites ("collection\0doc_id"), values the captured version
-    /// (`None` = absent at capture).
+    /// (`None` = absent at capture). A **legacy bare doc id** is still
+    /// accepted by [`Hako::commit_serializable`] - it resolves the id
+    /// across the collections, exactly like
+    /// [`Hako::current_version`] does.
     pub reads: HashMap<String, Option<u64>>,
     pub mutations: Vec<BatchMutation>,
 }
@@ -2559,7 +2573,14 @@ impl Hako {
                 // loops classify via HakoError::kind()/hk_error_kind, never
                 // by string-matching this message.
                 WRITE_STATS.tx_conflicts.fetch_add(1, Ordering::Relaxed);
-                return Err(HakoError::Conflict { key });
+                // The public key stays the **doc id** (the pre-#136
+                // meaning): the internal composite (`collection\0doc_id`)
+                // is not a public key, and a NUL in it would truncate the
+                // FFI's C string (the error message would lose the
+                // details).
+                return Err(HakoError::Conflict {
+                    key: conflict_doc_id(&key).to_string(),
+                });
             }
         }
 
@@ -5783,14 +5804,36 @@ impl Hako {
         self.current_version(&version_key(collection, doc_id))
     }
 
-    /// Raw slot lookup by `version_key` composite ("collection\0doc_id").
-    /// Bare doc-id keys no longer resolve since #136 (slots are
-    /// per-collection); prefer [`Hako::current_version_in`].
+    /// Version slot lookup.
+    ///
+    /// A **composite** key (`version_key`: `collection\0doc_id`) resolves
+    /// the exact slot. A **bare doc id** - the shape every pre-#136
+    /// caller passes - resolves the id across the collections and answers
+    /// the **highest** version among them: the old world had ONE slot per
+    /// id (the last bump won), so the max is that same value, and it is
+    /// deterministic (a "first hit" scan would not be).
+    ///
+    /// A caller that knows its collection should use
+    /// [`Hako::current_version_in`]: the bare lookup cannot tell two
+    /// collections that share an id apart.
     pub fn current_version(&self, key: &str) -> Option<u64> {
-        // self.doc_versions.read().unwrap().get(key).cloned()
-        let bucket = (fxhash::hash64(key) % 32) as usize;
-        let shard = self.doc_versions[bucket].read().unwrap();
-        shard.get(key).copied()
+        if key.contains('\0') {
+            let bucket = (fxhash::hash64(key) % 32) as usize;
+            let shard = self.doc_versions[bucket].read().unwrap();
+            return shard.get(key).copied();
+        }
+        // The legacy bare-id lookup: the id across the collections.
+        let collections: Vec<String> = self.shards.read().unwrap().keys().cloned().collect();
+        let mut best: Option<u64> = None;
+        for col in collections {
+            let composite = version_key(&col, key);
+            let bucket = (fxhash::hash64(&composite) % 32) as usize;
+            let slot = self.doc_versions[bucket].read().unwrap();
+            if let Some(v) = slot.get(composite.as_str()).copied() {
+                best = Some(best.map_or(v, |b: u64| b.max(v)));
+            }
+        }
+        best
     }
 
     pub(crate) fn bump_versions_by_keys(&self, keys: Vec<Arc<str>>) {
@@ -10514,6 +10557,61 @@ mod profile_tests {
         tx4.put("a", "dead", test_doc(6));
         tx4.commit(&db).expect("soft-delete resurrect in tx must commit");
         assert!(db.get("a", "dead").expect("get resurrected").is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #136 (review): the composite keying stays **internal**.
+    ///
+    /// * `current_version(bare_doc_id)` still resolves (the id across the
+    ///   collections) - an existing caller must not silently read
+    ///   "absent" (that would make its ETag/validation logic wrong);
+    /// * the conflict error's key is the **doc id** (the pre-#136
+    ///   meaning), never the internal `collection\0doc_id` composite
+    ///   (a NUL in it truncates the FFI's C string and the error message
+    ///   loses every detail);
+    /// * a legacy bare-id read-set still validates against the same
+    ///   resolution (no false conflict).
+    #[test]
+    fn tx_composite_key_keeps_the_public_surface() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fl-tx136-pub-{nanos}"));
+        let mut cfg = HakoConfig::default();
+        cfg.durability_mode = DurabilityMode::Manual;
+        let db = Hako::open(&dir, cfg).expect("open");
+        db.put_owned("a", "x", test_doc(1)).expect("put a/x");
+        db.put_owned("b", "x", test_doc(2)).expect("put b/x");
+
+        // The bare id still resolves - across the collections.
+        let bare = db.current_version("x").expect("the bare id still resolves");        assert!(bare >= db.current_version_in("a", "x").expect("a/x"));
+        assert!(bare >= db.current_version_in("b", "x").expect("b/x"));
+        assert!(
+            db.current_version("absent").is_none(),
+            "an absent id stays absent"
+        );
+
+        // A legacy bare-id read-set validates against the same slot.
+        let mut reads = HashMap::new();
+        reads.insert("x".to_string(), Some(bare));
+        db.commit_serializable(reads, vec![])
+            .expect("the legacy read-set validates");
+
+        // A stale legacy version conflicts - and the public key is the
+        // doc id, not the internal composite.
+        let mut stale = HashMap::new();
+        stale.insert("x".to_string(), Some(bare - 1));
+        let err = db
+            .commit_serializable(stale, vec![])
+            .expect_err("a stale version conflicts");
+        match err {
+            HakoError::Conflict { key } => {
+                assert_eq!(key, "x", "the public key is the doc id");
+                assert!(!key.contains('\0'), "no composite in the public key");
+            }
+            other => panic!("expected a conflict, got {other:?}"),
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 

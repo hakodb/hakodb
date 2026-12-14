@@ -205,7 +205,10 @@ thread_local! {
 }
 
 fn set_last_error(msg: impl Into<String>) -> i32 {
-    let message = CString::new(msg.into())
+    // An interior NUL would truncate the C string: keep the message and
+    // drop the NUL (the details matter more than the byte). Dropping the
+    // WHOLE message instead left every caller with "ffi error".
+    let message = CString::new(msg.into().replace('\0', " "))
         .unwrap_or_else(|_| CString::new("ffi error").expect("valid static cstring"));
     LAST_ERROR.with(|slot| {
         *slot.borrow_mut() = Some(message);
