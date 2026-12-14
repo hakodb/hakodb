@@ -3316,6 +3316,9 @@ impl ParallelQueryExecutor {
         let doc_count = docs.len();
 
         // The groups: one map per task, merged by the group key.
+        // shortcut: the map is O(groups) and unbounded - a high-cardinality
+        // GROUP BY grows it with the distinct key count; upgrade to the group
+        // cap (or a spill) when #600 lands.
         let mut groups: HashMap<Vec<u8>, GroupAcc> = HashMap::new();
         if doc_count < 1000 || self.workers <= 1 {
             let task = QueryTask {
