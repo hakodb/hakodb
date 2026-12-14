@@ -1131,7 +1131,7 @@ impl ParallelQueryExecutor {
                 // version so the decode below can populate under it.
                 let mut populate = None;
                 if let Some(hk) = hako {
-                    if let Some(ver) = hk.current_version(&id) {
+                    if let Some(ver) = hk.current_version_in(collection, &id) {
                         if let Some(cached) = hk.probe_row_cache(collection, &id, ver) {
                             results.push((id, RowRef::Shared(cached)));
                             continue;

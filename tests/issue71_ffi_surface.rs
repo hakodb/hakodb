@@ -272,6 +272,13 @@ fn versioned_get_and_transaction_surface() {
     assert_eq!({ hk_transaction_commit(eng, tx1) }, -1, "stale read-set must conflict");
     assert!({ hk_error_is_retryable() }, "kind {}", { hk_error_last_kind() });
     assert_eq!({ hk_error_last_kind() }, 2);
+    // The conflict message keeps its details: the doc id, not an internal
+    // composite with a NUL (a NUL truncates the C string - the message
+    // would collapse to "ffi error").
+    let msg = last_error();
+    assert!(msg.contains("conflict"), "the conflict message survives: {msg}");
+    assert!(msg.contains("`a`"), "the message names the doc: {msg}");
+    assert!(!msg.contains('\0'), "no NUL in the message: {msg:?}");
     {
         hk_transaction_free(tx1);
         hk_engine_free(eng);
