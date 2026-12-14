@@ -737,7 +737,14 @@ impl Default for RetryPolicy {
 /// never builds this string — the read-set is the only place that needs
 /// one key per read.
 pub(crate) fn version_key(collection: &str, doc_id: &str) -> String {
-    format!("{collection}\0{doc_id}")
+    // Built by hand, not with `format!`: the serializable-tx lane builds
+    // one key per read, and the format machinery costs more than the
+    // key itself (measured on the tx lane).
+    let mut key = String::with_capacity(collection.len() + 1 + doc_id.len());
+    key.push_str(collection);
+    key.push('\0');
+    key.push_str(doc_id);
+    key
 }
 
 /// The version slot of one doc id (#136).
@@ -770,6 +777,10 @@ type VersionSlots = HashMap<Arc<str>, VersionSlot>;
 /// ids are never reused.
 struct CollectionIds {
     map: RwLock<HashMap<Arc<str>, u32>>,
+    /// The last resolved collection: the serializable-tx path resolves
+    /// the same collection once per read, and the one-entry memo turns
+    /// those into a name compare (no hash, no map probe).
+    last: RwLock<Option<(Arc<str>, u32)>>,
     next: AtomicU32,
 }
 
@@ -777,18 +788,28 @@ impl CollectionIds {
     fn new() -> Self {
         Self {
             map: RwLock::new(HashMap::new()),
+            last: RwLock::new(None),
             next: AtomicU32::new(0),
         }
     }
 
     /// The id of a collection (stable for the engine's lifetime).
     fn id(&self, collection: &str) -> u32 {
-        if let Some(id) = self.map.read().unwrap().get(collection) {
-            return *id;
+        {
+            let last = self.last.read().unwrap();
+            if let Some((name, id)) = last.as_ref() {
+                if name.as_ref() == collection {
+                    return *id;
+                }
+            }
         }
+        // The slow path: a new collection (or a cache miss).
         let mut map = self.map.write().unwrap();
-        *map.entry(Arc::from(collection))
-            .or_insert_with(|| self.next.fetch_add(1, Ordering::Relaxed))
+        let id = *map
+            .entry(Arc::from(collection))
+            .or_insert_with(|| self.next.fetch_add(1, Ordering::Relaxed));
+        *self.last.write().unwrap() = Some((Arc::from(collection), id));
+        id
     }
 }
 
