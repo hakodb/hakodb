@@ -2,6 +2,89 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.25.8 - The reference join, the parallel map and the blob-filter fix
+
+Three rounds, each on its own pull request, each with its own
+measurement.
+
+The delta is additive and the **ABI does not move**: the generated
+`hakodb.h` is **byte-identical** (md5
+`3d1d69fb8c0fd18f30904a4d412486a0`), the document format stays **v5**
+and the sync protocol does not change. The **results** do change: one
+round fixes a wrong-answer family.
+
+**The wrong-answer round**
+
+- **`NotIn`/`Between` on a blob-backed field decided on the link, not
+  on the bytes** (#566) - the two operators carry an array right-hand
+  side, so the blob resolver left them unresolved and the caller fell
+  back to comparing the raw link: a blob whose bytes **are** in the
+  list was falsely **kept** (`NotIn`), and a blob whose bytes are
+  **between** the bounds was falsely **dropped** (`Between`). The
+  inline field answered the opposite (correct) way for both - the
+  same filter must give the same verdict whether the field is inline
+  or a blob. The resolver now decides both on the resolved bytes
+  (`NotIn` as the negation of the per-element `In` decision,
+  `Between` as `Gte(lo) && Lte(hi)`).
+
+**The new capabilities**
+
+- **The reference join** (#605) - a `Value::Reference { collection,
+  doc_id }` was only reachable as a graph walk; there was no join shape
+  for it. `Hako::join_references(query, join)` with
+  `Join::by_reference(collection, on_outer)` reads the join key as a
+  reference: the inner row is the referenced document. A reference to
+  another collection, a deleted target and a value that is not a
+  reference are **no match**; the LIMIT/OFFSET still cut the joined
+  rows, and the outer scan is shared with the keyed and the hashed
+  shapes.
+- **The parallel map** (#607) - the map-style API ran the caller's map
+  on the calling thread, one row after another.
+  `Hako::query_mapped_parallel` (and the fallible
+  `query_try_mapped_parallel`) runs it in the worker threads: the
+  closure is `Fn(&str, &HakoDoc) -> R + Send + Sync + 'static`, the
+  output is `Send`, the mapped rows come back in the **row order** (not
+  in completion order), and the fallible twin aborts with the **first
+  error in row order** and returns **no partial page**. The map runs
+  **after** the page cut, so it never sees a row the caller would not
+  get, and it does not enter the query, the plan or the plan cache. The
+  sequential twins are untouched - a caller that does not need the
+  parallelism pays nothing for it.
+
+**The evidence**
+
+- Each round measured its own shape on the box: the 17 lanes (20
+  phases, both orders interleaved, warm and cold, the medians **and**
+  the CV) with the **null control** (the base against itself) for both
+  temperatures, and a probe for the round's own shape.
+- The #566 verdict is the **row set**: on 2,000 blob-backed rows the
+  base answered **2000** rows for `NotIn [row 0's bytes]` (the blob
+  whose bytes ARE in the list was kept) and **0** rows for `Between` in
+  an OR group (the blobs whose bytes are inside the bounds were
+  dropped); the fix answers **1999** and **801** - the same times on
+  both sides.
+- The #605 probe: the reference shape answers the **same rows, the same
+  order and the same checksum** as the keyed join it generalises, at
+  the same cost (a point read per outer row).
+- The #607 probe: the parallel map answers the **same rows, the same
+  order and the same values** as the sequential one and takes **~3.6x**
+  less time on the caller's work (424.7 ms -> 116.7 ms over 2,000
+  rows).
+- The lane parity, every round: the checksums are identical on both
+  sides (17/17 OK, warm and cold, in all four runs per round). Where a
+  lane flagged outside the box's own band, the control settled it (the
+  identical binary swings the same lanes by the same magnitude).
+- The full test suite green on every round (the websocket-sync
+  room-choice test is skipped by the repo's standing rule - it starts
+  local servers and hangs in the sandbox) and `cargo clippy
+  --all-targets` with zero warnings on every round.
+
+**The source-level note**: `Hako` gains `join_references`,
+`join_references_with_cancel`, `query_mapped_parallel` and
+`query_try_mapped_parallel`; `Join` gains the `by_reference`
+constructor. All additive - no type changed shape, so the release stays
+a patch.
+
 ### v0.25.7 - The query answers the same rows the sweep answers
 
 Thirty-four rounds, each on its own pull request, each with its own
