@@ -43,6 +43,23 @@ static COVERING_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 static COMPOSITE_GROUPINGS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// The grouped aggregation's **group-count bound** (#600): the grouped
+/// result keeps one entry per distinct group key, so its memory is
+/// O(groups) - and the engine has no query-memory budget today. Past the
+/// cap the query **fails loudly** (never a wrong answer).
+///
+/// The value is a constant in one place: the next change (a config knob, a
+/// spill to disk) is a small diff.
+pub(crate) const MAX_GROUP_COUNT: usize = 1_000_000;
+
+/// The error the group cap raises: a loud failure with the way out.
+fn too_many_groups(max_groups: usize) -> crate::error::HakoError {
+    crate::error::HakoError::QueryError(format!(
+        "grouped aggregation: too many groups (> {max_groups}); narrow the query \
+         or group by a lower-cardinality field"
+    ))
+}
+
 /// Parallel residual-lane chunks since process start (#399 P2): one increment
 /// per candidate chunk the workers filtered.
 static RESIDUAL_PARALLEL_RUNS: std::sync::atomic::AtomicUsize =
@@ -3199,6 +3216,7 @@ impl ParallelQueryExecutor {
         plan: QueryPlan,
         ops: &[AggregateOp],
         group_fields: &[String],
+        max_groups: usize,
     ) -> Result<Vec<crate::query::query::GroupRow>> {
         use crate::error::HakoError;
         let _inflight = InflightGuard::take();
@@ -3255,6 +3273,13 @@ impl ParallelQueryExecutor {
                     });
                 }
 
+                // The group cap (#600): the posting lists carry one entry
+                // per distinct value - the same O(groups) memory the
+                // document path has.
+                if groups.len() > max_groups {
+                    return Err(too_many_groups(max_groups));
+                }
+
                 // LIMIT/OFFSET apply to the groups.
                 let offset = plan.offset.unwrap_or(0);
                 let limit = plan.limit.unwrap_or(usize::MAX);
@@ -3278,6 +3303,7 @@ impl ParallelQueryExecutor {
             group_fields,
             primary,
             ascending,
+            max_groups,
         )
     }
 
@@ -3311,7 +3337,7 @@ impl ParallelQueryExecutor {
     /// count the rows the flat aggregation would count. The query's
     /// LIMIT/OFFSET cut over the **groups**, so the scan is not bounded by
     /// them.
-    #[allow(clippy::too_many_arguments)] // private; the args are the grouping context (scan, ops, fields, order)
+    #[allow(clippy::too_many_arguments)] // private; the args are the grouping context (scan, ops, fields, order, cap)
     fn grouped_general(
         &self,
         storage_arc: Arc<RwLock<StorageEngine>>,
@@ -3321,6 +3347,7 @@ impl ParallelQueryExecutor {
         group_fields: &[String],
         primary: usize,
         ascending: bool,
+        max_groups: usize,
     ) -> Result<Vec<crate::query::query::GroupRow>> {
         // An empty op list means the grouped count (stage 1's convention).
         let ops: Vec<AggregateOp> = if ops.is_empty() {
@@ -3330,10 +3357,16 @@ impl ParallelQueryExecutor {
         };
         // The groups: the composite index-only path (stage 3, #599) answers
         // from the tree when it can; otherwise the documents are swept.
-        let groups = match self.group_composite(indexes, &plan, &ops, group_fields, &storage_arc)
-        {
+        let groups = match self.group_composite(
+            indexes,
+            &plan,
+            &ops,
+            group_fields,
+            &storage_arc,
+            max_groups,
+        )? {
             Some(groups) => groups,
-            None => self.group_scan(storage_arc, indexes, plan.clone(), &ops, group_fields)?,
+            None => self.group_scan(storage_arc, indexes, plan.clone(), &ops, group_fields, max_groups)?,
         };
         Ok(Self::group_rows(
             groups,
@@ -3355,6 +3388,7 @@ impl ParallelQueryExecutor {
         plan: QueryPlan,
         ops: &[AggregateOp],
         group_fields: &[String],
+        max_groups: usize,
     ) -> Result<HashMap<Vec<u8>, GroupAcc>> {
         let docs: Vec<(String, Pointer)> = {
             let storage = storage_arc.read().unwrap();
@@ -3362,10 +3396,9 @@ impl ParallelQueryExecutor {
         };
         let doc_count = docs.len();
 
-        // The groups: one map per task, merged by the group key.
-        // shortcut: the map is O(groups) and unbounded - a high-cardinality
-        // GROUP BY grows it with the distinct key count; upgrade to the group
-        // cap (or a spill) when #600 lands.
+        // The groups: one map per task, merged by the group key. The map is
+        // O(groups): the group cap (#600) bounds it - past the cap the query
+        // fails loudly, never a wrong answer.
         let mut groups: HashMap<Vec<u8>, GroupAcc> = HashMap::new();
         if doc_count < 1000 || self.workers <= 1 {
             let task = QueryTask {
@@ -3373,7 +3406,7 @@ impl ParallelQueryExecutor {
                 plan: plan.clone(),
                 storage: Some(storage_arc.clone()),
             };
-            groups = Self::group_task(task, ops, group_fields);
+            groups = Self::group_task(task, ops, group_fields, max_groups)?;
         } else {
             let optimal_workers = self.workers.min((doc_count / 500).max(1));
             let tasks = shard_tasks(
@@ -3388,15 +3421,24 @@ impl ParallelQueryExecutor {
                 let thread_ops = ops.to_vec();
                 let thread_fields = group_fields.to_vec();
                 thread::spawn(move || {
-                    let _ = thread_tx.send(Self::group_task(task, &thread_ops, &thread_fields));
+                    let _ = thread_tx.send(Self::group_task(
+                        task,
+                        &thread_ops,
+                        &thread_fields,
+                        max_groups,
+                    ));
                 });
             }
             drop(tx);
             while let Ok(partial) = rx.recv() {
+                let partial = partial?;
                 for (key, acc) in partial {
                     match groups.get_mut(&key) {
                         Some(existing) => existing.merge(acc, ops),
                         None => {
+                            if groups.len() >= max_groups {
+                                return Err(too_many_groups(max_groups));
+                            }
                             groups.insert(key, acc);
                         }
                     }
@@ -3546,10 +3588,11 @@ impl ParallelQueryExecutor {
         ops: &[AggregateOp],
         group_fields: &[String],
         storage_arc: &Arc<RwLock<StorageEngine>>,
-    ) -> Option<HashMap<Vec<u8>, GroupAcc>> {
+        max_groups: usize,
+    ) -> Result<Option<HashMap<Vec<u8>, GroupAcc>>> {
         // A stale tree cannot answer (#444).
         if index_update_in_flight(plan) {
-            return None;
+            return Ok(None);
         }
         // The document-side shapes the tree cannot decide.
         if !plan.filters.is_empty()
@@ -3558,7 +3601,7 @@ impl ParallelQueryExecutor {
             || !plan.not_groups.is_empty()
             || plan.has_cursor_bounds
         {
-            return None;
+            return Ok(None);
         }
         // The op fields: the aggregate's own fields must be in the
         // composite (the tree carries their values).
@@ -3603,15 +3646,15 @@ impl ParallelQueryExecutor {
             {
                 continue;
             }
-            let groups = Self::group_composite_walk(idx, ops, group_fields);
+            let groups = Self::group_composite_walk(idx, ops, group_fields, max_groups)?;
             if groups.is_some() {
                 // The counter fires only when the tree answered - a
                 // declined shape is the document path's work.
                 COMPOSITE_GROUPINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            return groups;
+            return Ok(groups);
         }
-        None
+        Ok(None)
     }
 
     /// The composite tree walk: the groups over the tree's entries.
@@ -3624,7 +3667,8 @@ impl ParallelQueryExecutor {
         idx: &crate::index::composite::composite_index::CompositeIndex,
         ops: &[AggregateOp],
         group_fields: &[String],
-    ) -> Option<HashMap<Vec<u8>, GroupAcc>> {
+        max_groups: usize,
+    ) -> Result<Option<HashMap<Vec<u8>, GroupAcc>>> {
         let def = &idx.definition;
         let mut groups: HashMap<Vec<u8>, GroupAcc> = HashMap::new();
         // The wanted field indexes: the leading ones (the group fields).
@@ -3641,11 +3685,16 @@ impl ParallelQueryExecutor {
                 // A value that is not lossless in the key (a Map, an Array,
                 // a Reference, a BlobLink - or the Null tag, which folds a
                 // ServerTimestamp into it): the path declines the shape.
-                return None;
+                return Ok(None);
             };
             // The group's accumulator: the map owns the key it keeps, so
             // the lookup borrows the span (no allocation per row).
             if !groups.contains_key(span) {
+                // The group cap (#600): a new group past the cap fails the
+                // query loudly.
+                if groups.len() >= max_groups {
+                    return Err(too_many_groups(max_groups));
+                }
                 // A new group: the values are decoded once per group.
                 key_values.clear();
                 if !crate::index::composite::key_encoder::decode_composite_values(
@@ -3654,7 +3703,7 @@ impl ParallelQueryExecutor {
                     &wanted,
                     &mut key_values,
                 ) {
-                    return None;
+                    return Ok(None);
                 }
                 groups.insert(
                     span.to_vec(),
@@ -3681,7 +3730,7 @@ impl ParallelQueryExecutor {
                 acc.fold_value(i, op, num);
             }
         }
-        Some(groups)
+        Ok(Some(groups))
     }
 
     /// One task's groups: the candidate rows are matched and folded into the
@@ -3690,7 +3739,8 @@ impl ParallelQueryExecutor {
         task: QueryTask,
         ops: &[AggregateOp],
         group_fields: &[String],
-    ) -> HashMap<Vec<u8>, GroupAcc> {
+        max_groups: usize,
+    ) -> Result<HashMap<Vec<u8>, GroupAcc>> {
         let mut groups: HashMap<Vec<u8>, GroupAcc> = HashMap::new();
         let storage_engine = task.storage.as_ref().unwrap().read().unwrap();
         // The key's scratch: reused per row (the map owns the key it keeps).
@@ -3741,12 +3791,17 @@ impl ParallelQueryExecutor {
                 continue;
             }
             if !groups.contains_key(key.as_slice()) {
+                // The group cap (#600): a new group past the cap fails the
+                // query loudly (never a wrong answer).
+                if groups.len() >= max_groups {
+                    return Err(too_many_groups(max_groups));
+                }
                 groups.insert(key.clone(), GroupAcc::new(key_values.clone(), ops.len()));
             }
             let acc = groups.get_mut(key.as_slice()).expect("the group is there");
             acc.fold(ops, &view);
         }
-        groups
+        Ok(groups)
     }
 
     #[allow(clippy::type_complexity)]
