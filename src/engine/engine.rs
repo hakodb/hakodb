@@ -725,9 +725,22 @@ impl Default for RetryPolicy {
     }
 }
 
+/// Slot key for `doc_versions` and tx read-sets (#136): doc ids are
+/// per-collection namespaces, so versions key on the (collection, id)
+/// composite — same `\0` separator as the doc-cache keys. Bare-id
+/// keying shared one version slot across collections, causing false
+/// serializable conflicts when a tx touched the same id in two
+/// collections (consumer-confirmed via hakobackend batch/tx).
+pub(crate) fn version_key(collection: &str, doc_id: &str) -> String {
+    format!("{collection}\0{doc_id}")
+}
+
 /// Serializable transaction read-set + mutations (issue #71/F5).
 #[derive(Default)]
 pub struct SerializableTransaction {
+    /// Read-set captured by `get`/`patch`: keys are `version_key`
+    /// composites ("collection\0doc_id"), values the captured version
+    /// (`None` = absent at capture).
     pub reads: HashMap<String, Option<u64>>,
     pub mutations: Vec<BatchMutation>,
 }
@@ -749,7 +762,7 @@ impl SerializableTransaction {
         collection: &str,
         doc_id: &str,
     ) -> Result<Option<HakoDoc>> {
-        let key = doc_id.to_string();
+        let key = version_key(collection, doc_id);
         match db.get_versioned(collection, doc_id)? {
             Some((doc, version)) => {
                 self.reads.entry(key).or_insert(Some(version));
@@ -794,7 +807,7 @@ impl SerializableTransaction {
         updates: Vec<(String, Value)>,
     ) -> Result<()> {
         let version = db.read_version_for_txn(collection, doc_id)?;
-        self.reads.entry(doc_id.to_string()).or_insert(version);
+        self.reads.entry(version_key(collection, doc_id)).or_insert(version);
         self.mutations.push(BatchMutation::Patch {
             collection: collection.to_string(),
             doc_id: doc_id.to_string(),
@@ -2149,13 +2162,15 @@ impl Hako {
         // has already captured, or commit sees a phantom conflict.
         {
             let guard = shard_arc.read().unwrap();
+            let logical = guard.logical_name.clone();
             for (id, ptr) in guard.index.iter() {
                 if matches!(ptr, Pointer::Deleted { .. }) {
                     continue;
                 }
-                let bucket = (fxhash::hash64(id) % 32) as usize;
+                let key = version_key(&logical, id);
+                let bucket = (fxhash::hash64(&key) % 32) as usize;
                 self.doc_versions[bucket].write().unwrap().insert(
-                    Arc::from(id.as_str()),
+                    Arc::from(key),
                     self.global_version.fetch_add(1, Ordering::Relaxed),
                 );
             }
@@ -2868,7 +2883,7 @@ impl Hako {
                             // match) holds: hit = clone the resident doc,
                             // miss = the old storage read + decode.
                             let cached = self
-                                .current_version(key)
+                                .current_version_in(&col_name, key)
                                 .and_then(|ver| self.probe_doc_cache(&col_name, key, ver));
                             if let Some(cached) = cached {
                                 work.index_deletes.push((key.clone(), (*cached).clone()));
@@ -2961,8 +2976,22 @@ impl Hako {
                 // bump left `get()->current_version()` windows where the new
                 // version paired with the old document (silent lost update).
                 let t_ver = Instant::now();
-                self.bump_versions_by_keys(work.keys.clone());
-                self.clear_versions_by_keys(&work.deleted, &live_keys);
+                let vkeys: Vec<Arc<str>> = work
+                    .keys
+                    .iter()
+                    .map(|k| Arc::from(version_key(&col_name, k)))
+                    .collect();
+                self.bump_versions_by_keys(vkeys);
+                let deleted_v: HashSet<Arc<str>> = work
+                    .deleted
+                    .iter()
+                    .map(|k| Arc::from(version_key(&col_name, k)))
+                    .collect();
+                let live_v: HashSet<Arc<str>> = live_keys
+                    .iter()
+                    .map(|k| Arc::from(version_key(&col_name, k)))
+                    .collect();
+                self.clear_versions_by_keys(&deleted_v, &live_v);
                 WRITE_STATS.versions_ns.fetch_add(t_ver.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
                 // #444: queue the index update INSIDE the shard write lock.
@@ -3282,7 +3311,7 @@ impl Hako {
                 shard.total_pending_blob_bytes.fetch_add(b_bytes, Ordering::Relaxed);
                 // F5 linearization: bump inside the shard lock like all
                 // other write paths.
-                self.bump_versions_by_keys(vec![key_arc.clone()]);
+                self.bump_versions_by_keys(vec![Arc::from(version_key(dst, &key_arc))]);
             }
             // Indexer gets the put (secondary/FTS/composite would
             // otherwise miss the moved doc until backfill). Same
@@ -3343,7 +3372,7 @@ impl Hako {
             self.delete(src, id)?;
             // The delete drops the bare-key version; the doc is still live
             // at dst, so restore a version for the moved identity.
-            self.bump_versions_by_keys(vec![key_arc.clone()]);
+            self.bump_versions_by_keys(vec![Arc::from(version_key(dst, &key_arc))]);
             self.trigger_blob_flush.store(true, Ordering::Release);
             report.moved.push(id.clone());
         }
@@ -3372,7 +3401,7 @@ impl Hako {
         if !self.allowed(collection, AccessOp::Get) {
             return Err(self.deny(AccessOp::Get, collection, Some(doc_id)));
         }
-        if let Some(ver) = self.current_version(doc_id) {
+        if let Some(ver) = self.current_version_in(collection, doc_id) {
             if let Some(cached) = self.probe_doc_cache(collection, doc_id, ver) {
                 return Ok(Some((*cached).clone()));
             }
@@ -3459,7 +3488,7 @@ impl Hako {
         // storage read racing a write today.
         // ponytail: one version lookup serves both the probe and the
         // populate below (the old code paid fxhash + sharded lock twice).
-        let ver = self.current_version(doc_id);
+        let ver = self.current_version_in(collection, doc_id);
         if let Some(ver) = ver {
             if let Some(cached) = self.probe_doc_cache(collection, doc_id, ver) {
                 return Ok(Some(cached));
@@ -5721,7 +5750,7 @@ impl Hako {
             .get_shared(doc_id)?
             .and_then(|b| HakoDoc::decode(&b));
         let Some(doc) = doc else { return Ok(None) };
-        let version = self.current_version(doc_id);
+        let version = self.current_version_in(collection, doc_id);
         Ok(Some((doc, version.unwrap_or(0))))
     }
 
@@ -5746,9 +5775,17 @@ impl Hako {
         if matches!(ptr, Pointer::Deleted { .. }) {
             return Ok(None);
         }
-        Ok(Some(self.current_version(doc_id).unwrap_or(0)))
+        Ok(Some(self.current_version_in(collection, doc_id).unwrap_or(0)))
     }
 
+    /// Version slot for one (collection, doc_id) pair (#136).
+    pub fn current_version_in(&self, collection: &str, doc_id: &str) -> Option<u64> {
+        self.current_version(&version_key(collection, doc_id))
+    }
+
+    /// Raw slot lookup by `version_key` composite ("collection\0doc_id").
+    /// Bare doc-id keys no longer resolve since #136 (slots are
+    /// per-collection); prefer [`Hako::current_version_in`].
     pub fn current_version(&self, key: &str) -> Option<u64> {
         // self.doc_versions.read().unwrap().get(key).cloned()
         let bucket = (fxhash::hash64(key) % 32) as usize;
@@ -8364,14 +8401,14 @@ impl Hako {
                         // only ONE slow verify).
                         let stamp = e.ver.load(Ordering::Relaxed);
                         let live = if stamp != u64::MAX
-                            && self.current_version(&e.src_id) == Some(stamp)
+                            && self.current_version_in(&e.src_col, &e.src_id) == Some(stamp)
                         {
                             true
                         } else {
                             match self.verify_backlink(&e.src_col, &e.src_id, &e.field, col, doc_id, &mut memo)
                             {
                                 Some(true) => {
-                                    if let Some(v) = self.current_version(&e.src_id) {
+                                    if let Some(v) = self.current_version_in(&e.src_col, &e.src_id) {
                                         e.ver.store(v, Ordering::Relaxed);
                                     }
                                     true
@@ -10420,6 +10457,66 @@ mod profile_tests {
         eprintln!("\n[Always 50x put_owned]\n{rep}");
     }
 
+    /// #136: tx read-set/version slots are per-(collection, id). A
+    /// concurrent write to the same doc-id in ANOTHER collection must
+    /// not false-conflict the commit; a same-collection concurrent
+    /// write still must.
+    #[test]
+    fn tx_cross_collection_same_id_no_false_conflict() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fl-tx136-{nanos}"));
+        let mut cfg = HakoConfig::default();
+        cfg.durability_mode = DurabilityMode::Manual;
+        let db = Hako::open(&dir, cfg).expect("open");
+        db.put_owned("a", "x", test_doc(1)).expect("put a/x");
+        db.put_owned("b", "x", test_doc(2)).expect("put b/x");
+
+        // Read a/x, concurrent write to b/x (same id, other collection),
+        // write a/x, commit: must NOT conflict.
+        let mut tx = db.begin_serializable_transaction();
+        tx.get(&db, "a", "x").expect("tx get a/x").expect("a/x present");
+        db.put_owned("b", "x", test_doc(3)).expect("concurrent put b/x");
+        tx.put("a", "x", test_doc(9));
+        tx.commit(&db).expect("cross-collection same-id write must not false-conflict");
+
+        // True conflict still detected: read a/x, concurrent write a/x.
+        let mut tx2 = db.begin_serializable_transaction();
+        tx2.get(&db, "a", "x").expect("tx2 get a/x").expect("a/x present");
+        db.put_owned("a", "x", test_doc(10)).expect("concurrent put a/x");
+        tx2.put("a", "x", test_doc(11));
+        assert!(tx2.commit(&db).is_err(), "same-collection concurrent write must conflict");
+
+        // Agent repro (single-threaded phantom conflict, no concurrency):
+        // doc exists only in coll_a; tx reads it absent in coll_b, puts
+        // it there, commits. Pre-fix this conflicted on the bare-id slot
+        // (captured None vs coll_a's live version).
+        db.put_owned("coll_a", "shared1", test_doc(1)).expect("put coll_a/shared1");
+        let mut tx3 = db.begin_serializable_transaction();
+        assert!(
+            tx3.get(&db, "coll_b", "shared1").expect("tx get absent").is_none(),
+            "shared1 absent in coll_b"
+        );
+        tx3.put("coll_b", "shared1", test_doc(2));
+        tx3.commit(&db).expect("absent-read phantom conflict must not fire");
+
+        // Soft-delete resurrect inside a tx (#136 acceptance): tombstoned
+        // id re-put commits (default retention keeps the tombstone).
+        db.put_owned("a", "dead", test_doc(5)).expect("put dead");
+        db.delete("a", "dead").expect("soft delete dead");
+        let mut tx4 = db.begin_serializable_transaction();
+        assert!(
+            tx4.get(&db, "a", "dead").expect("tx get tombstoned").is_none(),
+            "dead tombstoned before resurrect"
+        );
+        tx4.put("a", "dead", test_doc(6));
+        tx4.commit(&db).expect("soft-delete resurrect in tx must commit");
+        assert!(db.get("a", "dead").expect("get resurrected").is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Version seed: micros-scale (never the old restart-at-1), strictly
     /// increasing per mutation. A restart can never reissue a version an
     /// ETag holder already saw (the 304-stale hole that killed naive
@@ -10434,12 +10531,12 @@ mod profile_tests {
         cfg.durability_mode = DurabilityMode::Manual;
         let db = Hako::open(&dir, cfg).expect("open");
         db.put_owned("c", "k", test_doc(1)).expect("put");
-        let v1 = db.current_version("k").expect("version after write");
+        let v1 = db.current_version_in("c", "k").expect("version after write");
         // Micros since 2026 â‰ˆ 1.78e15: proves the wall-clock seed (the old
         // code issued 1 here). Deterministic: no timing involved.
         assert!(v1 > 1_000_000_000_000_000, "seeded, not restarted-at-1: {v1}");
         db.put_owned("c", "k", test_doc(2)).expect("put");
-        let v2 = db.current_version("k").expect("version after rewrite");
+        let v2 = db.current_version_in("c", "k").expect("version after rewrite");
         assert!(v2 > v1, "strictly increasing per mutation");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -10503,7 +10600,7 @@ mod profile_tests {
         }), Some(20_000));
         let orig_time = back._time;
         // Versions advanced on the moved identity.
-        assert!(db.current_version("k1").is_some());
+        assert!(db.current_version_in("dst", "k1").is_some());
         // Idempotent retry: already moved + still missing.
         let rep2 = db
             .relocate_docs("src", "dst", &["k1".to_string(), "ghost".to_string()])
