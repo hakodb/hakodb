@@ -11083,12 +11083,18 @@ mod profile_tests {
         // must commit — the composite key parse must invert
         // `version_key` exactly (split on the FIRST NUL), not misread
         // the slot as ("collection\0prefix", suffix).
-        db.put_owned("nul", "a\0b", test_doc(1)).expect("put nul-id doc");
+        //
+        // The collection is "nulcol", not "nul": on Windows "nul" is the
+        // null device, so the shard directory `<db>\nul` cannot be
+        // created and the put fails with a path error. The NUL in the
+        // DOC id is fine — it is the collection NAME that Windows
+        // reserves.
+        db.put_owned("nulcol", "a\0b", test_doc(1)).expect("put nul-id doc");
         let mut tx5 = db.begin_serializable_transaction();
-        tx5.get(&db, "nul", "a\0b")
+        tx5.get(&db, "nulcol", "a\0b")
             .expect("tx get nul-id doc")
             .expect("nul-id doc present");
-        tx5.put("nul", "a\0b", test_doc(2));
+        tx5.put("nulcol", "a\0b", test_doc(2));
         tx5.commit(&db).expect("NUL-containing doc id read+rewrite must commit");
         std::fs::remove_dir_all(&dir).ok();
     }
