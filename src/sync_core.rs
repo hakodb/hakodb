@@ -20,7 +20,7 @@ use std::sync::atomic::Ordering;
 
 use crate::document::hako_doc::HakoDoc;
 use crate::document::value::Value;
-use crate::engine::engine::IndexList;
+use crate::engine::engine::{IndexEntry, IndexList};
 use crate::engine::{ChangeEvent, ChangeKind, Hako};
 use crate::storage::blob::BlobWork;
 use crate::storage::engine::{Pointer, StorageEngine};
@@ -285,7 +285,10 @@ pub async fn apply_replicated_batch(
 
     if !index_docs.is_empty() {
         // Send the batch to the persistent index worker.
-        db.enqueue_index_update(collection.clone(), Arc::new(index_docs), vec![]);
+        db.enqueue_index_update(
+            collection.clone(),
+            Arc::new(index_docs.into_iter().map(IndexEntry::Put).collect()),
+        );
     }
 
     // 5. PHASE 5: notify watchers (the tailer skips re-broadcast:
