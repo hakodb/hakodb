@@ -6030,7 +6030,12 @@ impl Hako {
     /// [`Hako::current_version_in`]: the bare lookup cannot tell two
     /// collections that share an id apart.
     pub fn current_version(&self, key: &str) -> Option<u64> {
-        if let Some((collection, doc_id)) = key.rsplit_once('\0') {
+        // FIRST NUL, not last (#617): `version_key` is the encoding, so
+        // `split_once` is its exact inverse for any NUL-free collection
+        // name — including doc ids that themselves contain NUL, which
+        // `rsplit_once` misparsed into a nonexistent slot (permanent
+        // tx conflict on read+rewrite, no concurrency needed).
+        if let Some((collection, doc_id)) = key.split_once('\0') {
             return self.current_version_in(collection, doc_id);
         }
         // The legacy bare-id lookup: the id across the collections.
@@ -11073,6 +11078,24 @@ mod profile_tests {
             Some(c2_version),
             "the other collection's slot survives the delete"
         );
+
+        // Doc ids containing NUL (#617): read+rewrite inside one tx
+        // must commit — the composite key parse must invert
+        // `version_key` exactly (split on the FIRST NUL), not misread
+        // the slot as ("collection\0prefix", suffix).
+        //
+        // The collection is "nulcol", not "nul": on Windows "nul" is the
+        // null device, so the shard directory `<db>\nul` cannot be
+        // created and the put fails with a path error. The NUL in the
+        // DOC id is fine — it is the collection NAME that Windows
+        // reserves.
+        db.put_owned("nulcol", "a\0b", test_doc(1)).expect("put nul-id doc");
+        let mut tx5 = db.begin_serializable_transaction();
+        tx5.get(&db, "nulcol", "a\0b")
+            .expect("tx get nul-id doc")
+            .expect("nul-id doc present");
+        tx5.put("nulcol", "a\0b", test_doc(2));
+        tx5.commit(&db).expect("NUL-containing doc id read+rewrite must commit");
         std::fs::remove_dir_all(&dir).ok();
     }
 
