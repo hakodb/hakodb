@@ -2,6 +2,102 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.26.0 - The HQL surface: the core SELECT, the expression layer, the point read
+
+The **minor** release of the HQL era. The HQL surface lands in three
+rounds, and the consumers can **experiment** with it through the Rust
+API (`hakodb::hql`).
+
+The delta is additive and the **ABI does not move**: the generated
+`hakodb.h` is **byte-identical** (md5
+`1d576127a01812d04b7b3dc4ce7ae912`), the document format stays **v5**
+and the sync protocol does not change. The **results** do change: two
+rounds fix wrong answers.
+
+**The HQL surface (the new capability)**
+
+The query language over the generic NoSQL API - a CQL/SQL-like command
+language, designed in the open (the study: `docs/hql-design.md`, the
+grammar, the AST, the lowering and the models behind the phases).
+
+* **The core `SELECT`** (#626) - the filter, the projection, the alias,
+  the order, the limit/offset and the cursor. The lowering is the
+  engine's own API, so the planner, the index selection, the residual
+  filters and the cursor window are the engine's, byte for byte. The
+  result shape is one `HqlRow { id, fields }` per row - the columns in
+  the SELECT's order, and a field the document does not carry is
+  **absent** from the row, not `NULL`.
+* **The expression layer** (#629) - the arithmetic (`+`, `-`, `*`, `/`),
+  the closed and pure function set (`lower`, `upper`, `length`,
+  `concat`, `abs`, `round`, `floor`, `ceil`, `timestamp`) and the
+  explicit ISO-8601 -> timestamp conversion (the **zone is required** -
+  a local time is ambiguous, and a silent guess is a wrong answer).
+  There is **no type layer**: the arithmetic never coerces, a
+  non-numeric operand is a runtime error, and there is no `now()` (a
+  non-deterministic function would break the plan-cache key and the
+  replay model).
+* **The point read with the projection pushdown** (#632) -
+  `SELECT ... FROM collection/id`, backed by the engine's new **generic**
+  `Hako::get_projected(collection, doc_id, fields)`: the point read that
+  decodes **only** the requested fields from the stored bytes (the hot
+  cache projects in memory, the storage path decodes with the
+  projection). The returned fields are the top-level names with the
+  requested sub-paths pruned - the same shape the query path's
+  projection returns. It keeps `get`'s contract: the admission gate, the
+  read-path rule (a never-written collection is not registered), the
+  audit entry and the resolved-blob values. The pushdown is measurable:
+  **2.4x-3.1x** faster than the full read on the cache-miss path (20k
+  wide documents, every measured read serving from the storage).
+
+**The wrong-answer rounds**
+
+- **A transaction conflicted forever on a NUL-containing document id**
+  (#618) - the composite version key is parsed with `rsplit_once`, which
+  only inverts the key when the document id contains **no** NUL. Such an
+  id resolved to a nonexistent slot, so the commit validation compared
+  the captured version against `None` and **every** serializable
+  transaction reading such a document conflicted - no concurrency
+  needed. The key is now parsed on the **first** NUL.
+- **A same-id delete+put in one batch dropped the put** (#624) - the
+  live apply was **two passes** (every put, then every delete), so a
+  delete always won for the same id while the WAL (one pass, in the
+  caller's order) replayed to the opposite state; the index worker had
+  the same split, so the index lost the live row's postings too. The
+  apply is now **one pass, in the caller's order**, and the index
+  entries ride it. A second wrong result fell out of the same fix: the
+  index worker applied the puts and then the deletes, and the removal is
+  value-keyed - so a delete->put of the **same content** removed the
+  live row's own postings and the index-only count answered `0` for a
+  live row.
+
+**The new query capability**
+
+- **The element-wise comparisons** (#616) - "all elements satisfy X" for
+  the non-equality predicates (every element of the array must satisfy
+  the predicate), and `ArrayContainsAll` (the mirror of
+  `ArrayContainsAny`). Two new `Operator` variants, appended at the end
+  of the enum - the `Filter` struct is public with public fields, so a
+  nested-filter field would break every literal construction in the
+  wild.
+
+**The promise**
+
+The HQL surface is **experimental until v1**: the grammar, the AST and
+the Rust API may change in a minor release until the HQL completion. The
+engine's existing API, the document format, the sync protocol and the
+generated header are unchanged.
+
+**The evidence**
+
+- Each round measured its own shape on the box: the 17 lanes (20
+  phases, both orders interleaved, warm and cold, the medians **and**
+  the CV) with the **null control** (the base against itself) for both
+  temperatures, and a probe for the round's own shape.
+- The HQL rounds: the **no lane slower** verdict on every round, the
+  checksum parity on every lane, and the HQL differential tests (the
+  HQL script and the hand-written Rust `Query` on the same fixture
+  answer the same rows) as the correctness gate.
+
 ### v0.25.8 - The reference join, the parallel map and the blob-filter fix
 
 Three rounds, each on its own pull request, each with its own
