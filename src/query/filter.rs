@@ -6,6 +6,18 @@ use std::collections::HashSet; // Added for cleaner FTS logic
 ///
 /// `Near` and `Traverse` are scan markers: outside their dedicated scans they
 /// fail closed (return no rows) rather than silently matching everything.
+///
+/// **The order between the types** (issue #613): a comparison between two
+/// values of **different** types falls through to the **type weight** -
+/// `Null` < `Bool` < `Int`/`Float` < `Timestamp` < `String` < `Binary` <
+/// `Reference` < `Array` < `Map` < `ServerTimestamp`. The ordering
+/// operators decide a `null` bound by that weight, not by a special case -
+/// see the four variants' docs.
+///
+/// A **missing** field rejects every value-comparing operator (the
+/// unified-match rule): on an absent field there is nothing to compare.
+/// Only the presence predicates (`Exists`, `IsNull`, `IsNotNull`) decide
+/// on the absence itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Operator {
     /// Equal.
@@ -13,12 +25,29 @@ pub enum Operator {
     /// Not equal.
     Ne,
     /// Greater than.
+    ///
+    /// The right-hand side is compared with the field's value; a value of
+    /// another type is compared by its **type weight** (`Null` is the
+    /// lowest), so `gt: null` matches every present, **non-`Null`** value
+    /// (issue #613). A **missing** field rejects (the unified-match rule).
     Gt,
     /// Greater than or equal.
+    ///
+    /// The type-weight rule again: `gte: null` matches every present
+    /// value, the `Null` values **included** (issue #613). A **missing**
+    /// field rejects (the unified-match rule).
     Gte,
     /// Less than.
+    ///
+    /// The type-weight rule again: no type is below `Null`, so
+    /// `lt: null` matches **nothing** (issue #613). A **missing** field
+    /// rejects (the unified-match rule).
     Lt,
     /// Less than or equal.
+    ///
+    /// The type-weight rule again: only the `Null` values are at (not
+    /// below) the lowest weight, so `lte: null` matches **only** them
+    /// (issue #613). A **missing** field rejects (the unified-match rule).
     Lte,
     /// Whole-word full-text match.
     Match,      // Full word matching

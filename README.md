@@ -36,6 +36,30 @@ Your app *is* the database host: ideal for local-first/offline-first products, d
 - **Operations** — collection-prefix allow/deny rules, audit logging, `flush/compact/backup`, one-call `ensure_indexes` / `drop_indexes` schema lifecycle, and `effective_config()` introspection (durability, indexes, quiescence, stats).
 - **Deletes** — soft by default: tombstone + retention record, restore any time before the sweeper purges (`restore`/`restore_available`/`delete_queue`/`sweep_now`); `--force`-style hard delete stays available.
 
+## Filter semantics
+
+`where` compares values with a **total order over the types**. Two values
+of the same type compare by their own rules (numbers across `Int`/`Float`,
+strings lexicographically, ...); two values of **different** types compare
+by their **type weight**:
+
+`Null` < `Bool` < `Int`/`Float` < `Timestamp` < `String` < `Binary` < `Reference` < `Array` < `Map` < `ServerTimestamp`
+
+So the ordering operators (`gt`/`gte`/`lt`/`lte`) decide a `null` bound by
+that order, not by a special case:
+
+| filter | matches |
+|---|---|
+| `gt: null` | every present, non-`null` value |
+| `gte: null` | every present value, `null` included |
+| `lt: null` | nothing |
+| `lte: null` | only the `null` values |
+
+A **missing** field matches **no** filter that compares a value (on an
+absent field there is nothing to compare), so ask about `null` directly
+with `is_null` / `is_not_null` / `exists` rather than with an ordering
+comparison.
+
 ## Quick start (Rust)
 
 ```rust,ignore
