@@ -511,6 +511,11 @@ the row keeps the engine's projected shape, and the difference between
 "the document has no such field" and "the field is null" stays visible
 (the engine's `IS NULL` does not match an absent field).
 
+**An expression inherits the rule:** an expression that reads a field the
+row does not carry is **absent** too - the column is absent from that
+row, not `NULL` and not an error. A stored `NULL` is a value: the
+arithmetic over it is a runtime error, never a silent `NULL` (§12.4).
+
 **The FFI/JS shape:** one JSON object per row -
 `{"id":"u1","name":"alice","doubleScore":60}` - and for an aggregate-only
 or grouped result, one object per group/row without an `id` key. The FFI
@@ -693,7 +698,7 @@ that adds no FFI symbol keeps the header byte-identical.
 |---|---|---|
 | **1** | this study | - (done) |
 | **2** | the core commands: `SELECT` (the filter, the projection, the alias, the order, the limit/offset, the cursor) over the generic API | this study |
-| **3** | the data-type layer decision **implemented** - the study says: **no layer**, so this phase is only the `timestamp()` function and the arithmetic | - |
+| **3** | the expression layer: the arithmetic (`+`, `-`, `*`, `/`), the closed function set (§13) and the `timestamp()` conversion - **no type layer** (the study says: no layer) | - |
 | **4** | the point read with the projection pushdown: `SELECT ... FROM collection/id` | the pushdown evidence (Phase 2's projection path) |
 | **5** | the graph/traverse + the vector commands | - |
 | **6** | the mutation commands + the transactions | Phase 2's differential tests **and #584** (the `patch_where`/`delete_where` bug - a wrong-result fix ships alone) |

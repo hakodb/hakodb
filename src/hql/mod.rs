@@ -10,7 +10,7 @@
 //! # The command
 //!
 //! ```sql
-//! SELECT [ * | <field> [AS <name>], ... ] FROM <collection>
+//! SELECT [ * | <expr> [AS <name>], ... ] FROM <collection>
 //!   [WHERE <boolean>]
 //!   [ORDER BY <field> [ASC|DESC], ...]
 //!   [LIMIT <n>] [OFFSET <n>]
@@ -29,7 +29,15 @@
 //!   **refused with a plan error**, never silently re-associated;
 //! * the **path model is option (A)**: `FROM users` is a collection, a
 //!   derived collection name is quoted (`FROM "u1/orders"`), and the field
-//!   paths are the engine's dotted paths (`profile.city`).
+//!   paths are the engine's dotted paths (`profile.city`);
+//! * the **expressions are HQL's own** - the arithmetic (`+`, `-`, `*`, `/`)
+//!   and the closed function set (`lower`, `upper`, `length`, `concat`,
+//!   `abs`, `round`, `floor`, `ceil`, `timestamp`) run over the projected
+//!   rows. An expression never coerces: a non-numeric operand is a runtime
+//!   error;
+//! * a **filter's value is a constant** - a literal, a parameter or an
+//!   expression over the constants. A field reference there is a plan error,
+//!   because the engine's filter values are constants.
 //!
 //! # The example
 //!
@@ -43,11 +51,18 @@
 //!     &HqlParams::new().with("min", Value::Int(18)),
 //! )?;
 //! assert_eq!(rows[0].id, "u1");
+//! // the expressions are HQL's own - over the projected rows
+//! let rows = db.hql(
+//!     "SELECT name, age * 2 AS doubleAge FROM users WHERE age >= $min",
+//!     &HqlParams::new().with("min", Value::Int(18)),
+//! )?;
+//! assert_eq!(rows[0].fields[1], ("doubleAge".to_string(), Value::Int(60)));
 //! # Ok(())
 //! # }
 //! ```
 
 mod ast;
+mod eval;
 mod lexer;
 mod lower;
 mod parser;
@@ -57,7 +72,7 @@ use crate::engine::Hako;
 use crate::error::HakoError;
 
 pub use ast::{
-    BoolExpr, CollectionPath, CompareOp, CursorBound, Expr, OrderItem, Predicate, Projection,
+    ArithOp, BoolExpr, CollectionPath, CompareOp, CursorBound, Expr, OrderItem, Predicate, Projection,
     Select, SelectItem, Stmt,
 };
 pub use lower::{lower, Column, Lowered, ProjectionPlan};
@@ -190,13 +205,13 @@ impl Hako {
         let mut rows = Vec::new();
         for statement in &statements {
             let lowered = lower(statement, params)?;
-            rows.extend(self.hql_rows(&lowered)?);
+            rows.extend(self.hql_rows(&lowered, params)?);
         }
         Ok(rows)
     }
 
     /// The rows of one lowered statement.
-    fn hql_rows(&self, lowered: &Lowered) -> Result<Vec<HqlRow>, HqlError> {
+    fn hql_rows(&self, lowered: &Lowered, params: &HqlParams) -> Result<Vec<HqlRow>, HqlError> {
         if lowered.projection.all {
             let rows = self.query(lowered.query.clone())?;
             return Ok(rows
@@ -213,51 +228,18 @@ impl Hako {
         }
         let fields = lowered.query.projection.clone();
         let rows = self.query_projected(lowered.query.clone(), &fields)?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, row)| HqlRow {
-                id,
-                fields: lowered
-                    .projection
-                    .columns
-                    .iter()
-                    .filter_map(|column| {
-                        eval(&column.expr, &row).map(|value| (column.name.clone(), value))
-                    })
-                    .collect(),
-            })
-            .collect())
-    }
-}
-
-/// The value of an output column over one projected row. `None` when the
-/// row does not carry the field.
-fn eval(expr: &Expr, row: &[(String, Value)]) -> Option<Value> {
-    match expr {
-        Expr::Path(path) => eval_path(path, row),
-        Expr::Literal(value) => Some(value.clone()),
-        Expr::Param(_) => None,
-    }
-}
-
-/// The value at a dotted path of a projected row.
-///
-/// The engine's projection keeps the **top-level** field with the requested
-/// sub-paths pruned, so the path is resolved from the top-level field down.
-fn eval_path(path: &str, row: &[(String, Value)]) -> Option<Value> {
-    let mut segments = path.split('.');
-    let first = segments.next()?;
-    let mut current = row.iter().find(|(name, _)| name == first).map(|(_, value)| value)?;
-    for segment in segments {
-        match current {
-            Value::Map(entries) => {
-                current = entries
-                    .iter()
-                    .find(|(name, _)| name.as_ref() == segment)
-                    .map(|(_, value)| value)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, row) in rows {
+            let mut columns = Vec::with_capacity(lowered.projection.columns.len());
+            for column in &lowered.projection.columns {
+                // An expression that reads a field the row does not carry is
+                // absent - the column is absent from the row (the study §10).
+                if let Some(value) = eval::eval(&column.expr, &row, params)? {
+                    columns.push((column.name.clone(), value));
+                }
             }
-            _ => return None,
+            out.push(HqlRow { id, fields: columns });
         }
+        Ok(out)
     }
-    Some(current.clone())
 }
