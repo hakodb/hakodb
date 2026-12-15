@@ -300,34 +300,41 @@ fn delete_then_put_the_same_content_keeps_the_index_row() {
 
 #[test]
 fn the_replay_lands_on_the_same_state() {
-    for (tag, put_last) in [("replay-put", true), ("replay-del", false)] {
+    // Both same-id orders: the WAL carries the ops in the caller's order,
+    // so the replay must land on the same state the live apply produced.
+    for put_last in [true, false] {
+        let tag = if put_last { "replay-sd-put" } else { "replay-put-sd" };
         let dir = temp_dir(tag);
         {
             let db = open(&dir);
             db.put_owned("c", "r1", doc("one")).expect("put");
-            let mut batch = vec![BatchMutation::SoftDelete {
+            let soft = BatchMutation::SoftDelete {
                 collection: "c".into(),
                 doc_id: "r1".into(),
-            }];
-            if put_last {
-                batch.push(BatchMutation::Put {
-                    collection: "c".into(),
-                    doc_id: "r1".into(),
-                    doc: doc("two"),
-                });
-            }
+            };
+            let put = BatchMutation::Put {
+                collection: "c".into(),
+                doc_id: "r1".into(),
+                doc: doc("two"),
+            };
+            let batch = if put_last {
+                vec![soft, put]
+            } else {
+                vec![put, soft]
+            };
             db.write_batch(batch).expect("batch");
             db.flush().expect("flush");
         }
-        // The WAL replay (one pass, in the caller's order) must land on the
-        // same state the live apply produced.
         let db = open(&dir);
         let got = db.get("c", "r1").expect("get");
         if put_last {
             let got = got.expect("the put is the last op: live after the replay");
             assert_eq!(value_of(&got), "two");
         } else {
-            assert!(got.is_none(), "the delete is the last op: absent after the replay");
+            assert!(
+                got.is_none(),
+                "the delete is the last op: absent after the replay"
+            );
         }
         std::fs::remove_dir_all(&dir).ok();
     }
