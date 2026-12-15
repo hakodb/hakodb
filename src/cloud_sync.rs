@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "cloud-sync")]
-use crate::engine::engine::{IndexList, IndexPut};
+use crate::engine::engine::{IndexEntry, IndexList, IndexPut};
 #[cfg(feature = "cloud-sync")]
 use crate::document::hako_doc::HakoDoc;
 #[cfg(feature = "cloud-sync")]
@@ -920,8 +920,7 @@ impl CloudSync {
         if !index_puts.is_empty() {
             db.enqueue_index_update(
                 collection.to_string(),
-                Arc::new(index_puts),
-                vec![],
+                Arc::new(index_puts.into_iter().map(IndexEntry::Put).collect()),
             );
         }
 

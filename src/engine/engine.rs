@@ -631,7 +631,6 @@ struct ShardWork {
     deleted: HashSet<Arc<str>>,
     events: Vec<(String, ChangeEvent)>,
     index_puts: Vec<IndexPut>,
-    index_deletes: Vec<(String, HakoDoc)>,
     blob_queue_items: Vec<BlobWork>,
 }
 
@@ -985,11 +984,20 @@ pub(crate) struct IndexPut {
     pub old: Option<Arc<Vec<u8>>>,
 }
 
+/// One index update, in the batch's order (#619). The worker applies the
+/// entries in sequence, so the index ends in the same state the storage
+/// does: the LAST operation for an id wins, exactly like the WAL replay.
+pub(crate) enum IndexEntry {
+    /// A document landed; `old` carries the replaced document's bytes.
+    Put(IndexPut),
+    /// A document was removed; `doc` is the state whose postings must go.
+    Delete { id: String, doc: HakoDoc },
+}
+
 pub(crate) enum IndexOp {
     Update {
         collection: String,
-        puts: Arc<Vec<IndexPut>>,
-        deletes: Vec<(String, HakoDoc)>,
+        entries: Arc<Vec<IndexEntry>>,
         /// Per-collection count carried with the op: the query gate reads
         /// it without locking the worker or the global counter.
         pending: Arc<AtomicUsize>,
@@ -1413,7 +1421,7 @@ impl Hako {
         thread::spawn(move || {
             while let Ok(op) = index_rx.recv() {
                 match op {
-                    IndexOp::Update { collection, puts, deletes, pending } => {
+                    IndexOp::Update { collection, entries, pending } => {
                         // P2: blob-resident embeddings must be durable
                         // BEFORE the indexer resolves them â€” blob puts
                         // land in an async flush queue, so resolving
@@ -1434,7 +1442,8 @@ impl Hako {
                             .unwrap_or_default();
                         if !vec_probe.is_empty() {
                             let mut need_drain = false;
-                            'scan: for put in puts.iter() {
+                            'scan: for entry in entries.iter() {
+                                let IndexEntry::Put(put) = entry else { continue };
                                 for f in &vec_probe {
                                     if matches!(put.doc.get(f), Some(Value::BlobLink { .. })) {
                                         need_drain = true;
@@ -1483,59 +1492,68 @@ impl Hako {
                         // must not ask - that would couple every write to
                         // this worker (the write lane measured the wait).
                         let has_postings = mgr.has_posting_indexes(&collection);
-                        for put in puts.iter() {
-                            let id = put.id.as_str();
-                            let doc = &put.doc;
-                            // Resolved copy only when a vector field needs
-                            // it; otherwise the original Arc (zero extra
-                            // alloc on the hot path).
-                            let resolved = IndexingService::resolve_vector_blobs(
-                                doc,
-                                &vec_fields,
-                                blob_mgr.as_deref(),
-                            );
-                            let doc_ref: &HakoDoc = resolved.as_ref().unwrap_or(doc);
-                            // ponytail (#438): an overwritten doc's PREVIOUS
-                            // state leaves the index first - the secondary,
-                            // composite and FTS postings of the old values
-                            // must go, or the index-only paths (the count)
-                            // answer from a stale posting.
-                            if has_postings {
-                                if let Some(old_bytes) = &put.old {
-                                    if let Some(old) = HakoDoc::decode(old_bytes) {
-                                        IndexingService::apply_unput(&mut mgr, &collection, id, &old);
-                                        for idx in mgr.indexes_for_collection(&collection) {
-                                            // The log must mirror the tree.
-                                            if !idx.definition.filter_passes(id, &old) {
-                                                continue;
-                                            }
-                                            if let Some(vals) = idx.document_values(id, &old) {
-                                                let key_bytes = crate::index::composite::key_encoder::encode_composite_key(&idx.definition, &vals, id);
-                                                let _ = persist.delete(idx.definition.id, key_bytes.to_vec(), id.to_string());
+                        // #619: the entries land in the CALLER'S order, so
+                        // a same-id delete+put leaves the index in the same
+                        // state the storage is in. The old shape (every
+                        // put, then every delete) made the delete win in
+                        // the index too and dropped the live row's postings.
+                        for entry in entries.iter() {
+                            match entry {
+                                IndexEntry::Put(put) => {
+                                    let id = put.id.as_str();
+                                    let doc = &put.doc;
+                                    // Resolved copy only when a vector field needs
+                                    // it; otherwise the original Arc (zero extra
+                                    // alloc on the hot path).
+                                    let resolved = IndexingService::resolve_vector_blobs(
+                                        doc,
+                                        &vec_fields,
+                                        blob_mgr.as_deref(),
+                                    );
+                                    let doc_ref: &HakoDoc = resolved.as_ref().unwrap_or(doc);
+                                    // ponytail (#438): an overwritten doc's PREVIOUS
+                                    // state leaves the index first - the secondary,
+                                    // composite and FTS postings of the old values
+                                    // must go, or the index-only paths (the count)
+                                    // answer from a stale posting.
+                                    if has_postings {
+                                        if let Some(old_bytes) = &put.old {
+                                            if let Some(old) = HakoDoc::decode(old_bytes) {
+                                                IndexingService::apply_unput(&mut mgr, &collection, id, &old);
+                                                for idx in mgr.indexes_for_collection(&collection) {
+                                                    // The log must mirror the tree.
+                                                    if !idx.definition.filter_passes(id, &old) {
+                                                        continue;
+                                                    }
+                                                    if let Some(vals) = idx.document_values(id, &old) {
+                                                        let key_bytes = crate::index::composite::key_encoder::encode_composite_key(&idx.definition, &vals, id);
+                                                        let _ = persist.delete(idx.definition.id, key_bytes.to_vec(), id.to_string());
+                                                    }
+                                                }
                                             }
                                         }
                                     }
+                                    IndexingService::apply_put(&mut mgr, &collection, id, doc_ref);
+                                    for idx in mgr.indexes_for_collection(&collection) {
+                                        // Filtered defs only log/serve matching docs
+                                        // (hakodb#71) — the log must mirror the tree.
+                                        if !idx.definition.filter_passes(id, doc_ref) {
+                                            continue;
+                                        }
+                                        if let Some(vals) = idx.document_values(id, doc_ref) {
+                                            let key_bytes = crate::index::composite::key_encoder::encode_composite_key(&idx.definition, &vals, id);
+                                            let _ = persist.insert(idx.definition.id, key_bytes.to_vec(), id.to_string());
+                                        }
+                                    }
                                 }
-                            }
-                            IndexingService::apply_put(&mut mgr, &collection, id, doc_ref);
-                            for idx in mgr.indexes_for_collection(&collection) {
-                                // Filtered defs only log/serve matching docs
-                                // (hakodb#71) — the log must mirror the tree.
-                                if !idx.definition.filter_passes(id, doc_ref) {
-                                    continue;
-                                }
-                                if let Some(vals) = idx.document_values(id, doc_ref) {
-                                    let key_bytes = crate::index::composite::key_encoder::encode_composite_key(&idx.definition, &vals, id);
-                                    let _ = persist.insert(idx.definition.id, key_bytes.to_vec(), id.to_string());
-                                }
-                            }
-                        }
-                        for (id, doc) in deletes {
-                            IndexingService::apply_delete(&mut mgr, &collection, &id, &doc);
-                            for idx in mgr.indexes_for_collection(&collection) {
-                                if let Some(vals) = idx.document_values(&id, &doc) {
-                                    let key_bytes = crate::index::composite::key_encoder::encode_composite_key(&idx.definition, &vals, &id);
-                                    let _ = persist.delete(idx.definition.id, key_bytes.to_vec(), id.clone());
+                                IndexEntry::Delete { id, doc } => {
+                                    IndexingService::apply_delete(&mut mgr, &collection, id, doc);
+                                    for idx in mgr.indexes_for_collection(&collection) {
+                                        if let Some(vals) = idx.document_values(id, doc) {
+                                            let key_bytes = crate::index::composite::key_encoder::encode_composite_key(&idx.definition, &vals, id);
+                                            let _ = persist.delete(idx.definition.id, key_bytes.to_vec(), id.clone());
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2813,7 +2831,7 @@ impl Hako {
                             let rw = shard_map.entry(collection.clone()).or_insert_with(|| ShardWork {
                                 ops: Vec::new(), keys: Vec::new(), deleted: HashSet::new(),
                                 events: Vec::new(), index_puts: Vec::new(),
-                                blob_queue_items: Vec::new(), index_deletes: Vec::new(),
+                                blob_queue_items: Vec::new(),
                             });
                             rw.ops.push(WalOp::PatchFields {
                                 key: doc_id.clone(),
@@ -2881,7 +2899,7 @@ impl Hako {
                         .or_insert_with(|| ShardWork {
                             ops: Vec::new(), keys: Vec::new(), deleted: HashSet::new(),
                             events: Vec::new(), index_puts: Vec::new(),
-                            blob_queue_items: Vec::new(), index_deletes: Vec::new()
+                            blob_queue_items: Vec::new()
                         });
                     rw.ops.push(WalOp::PutInlined { key: rec_id, value: rec_bytes });
                     rw.index_puts.push(IndexPut {
@@ -2907,7 +2925,7 @@ impl Hako {
                 None => shard_map.entry(col.clone()).or_insert_with(|| ShardWork {
                     ops: Vec::new(), keys: Vec::new(), deleted: HashSet::new(),
                     events: Vec::new(), index_puts: Vec::new(),
-                    blob_queue_items: Vec::new(), index_deletes: Vec::new()
+                    blob_queue_items: Vec::new()
                 }),
             };
 
@@ -3019,7 +3037,7 @@ impl Hako {
             // #444: the index-op queue handoff happens INSIDE the shard
             // write lock (below) - the puts move into the Arc here so the
             // cache purge after the lock can still walk them.
-            let mut queued_puts: Option<Arc<Vec<IndexPut>>> = None;
+            let mut queued_entries: Option<Arc<Vec<IndexEntry>>> = None;
             {
                 // ponytail: lock-wait sample â€” time blocked on the shard
                 // write lock (the mixed r/w contention signal).
@@ -3027,33 +3045,6 @@ impl Hako {
                 let mut shard = shard_arc.write().unwrap();
                 LOCK_STATS.write_wait_ns.fetch_add(t_lock.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 LOCK_STATS.write_acqs.fetch_add(1, Ordering::Relaxed);
-
-                // OPTIMIZATION: Only run the delete-resolution scan if there are actually 
-                // deletes in this specific shard's work.
-                if work.ops.iter().any(|op| matches!(op, WalOp::Delete { .. })) {
-                    for op in &work.ops {
-                        if let WalOp::Delete { key, .. } = op {
-                            // W2 (#143): a decoded copy of the pre-delete doc
-                            // may already be resident from a get/query. The
-                            // version bump happens below in this same commit,
-                            // so the point-read probe contract (exact version
-                            // match) holds: hit = clone the resident doc,
-                            // miss = the old storage read + decode.
-                            let cached = self
-                                .current_version_in(&col_name, key)
-                                .and_then(|ver| self.probe_doc_cache(&col_name, key, ver));
-                            if let Some(cached) = cached {
-                                work.index_deletes.push((key.clone(), (*cached).clone()));
-                            } else if let Some(ptr) = shard.index.get(key) {
-                                if let Ok(Some(bytes)) = shard.read_pointer_internal(ptr, false) {
-                                    if let Some(old_doc) = HakoDoc::decode(&bytes) {
-                                        work.index_deletes.push((key.clone(), old_doc));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
 
                 if !work.ops.is_empty() {
                     let tx_id = shard.next_tx_id;
@@ -3067,7 +3058,13 @@ impl Hako {
                     WRITE_STATS.wal_ns.fetch_add(t_wal.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
 
-                // Apply storage index changes.
+                // Apply storage index changes - ONE pass, in the caller's
+                // order (#619). The last operation for a key wins, exactly
+                // like the WAL replay (the WAL carries the ops in this
+                // order and the recovery applies them one by one). The old
+                // shape was TWO passes - every put, then every delete - so
+                // a same-id delete always won and the put was silently
+                // dropped, while the replay landed on the opposite state.
                 // ponytail: docs land Inlined with the bytes already encoded
                 // for WAL (matched by bare key) â€” no BlobPending detour, no
                 // per-read re-encode until background conversion. The WAL op
@@ -3080,14 +3077,19 @@ impl Hako {
                 // so zip positionally. The old code built a full HashMap of
                 // every key first (SipHash Ã—2/row on big batches) â€” gone.
                 // index_puts stays put for the indexer send below.
-                let mut put_idx = 0;
                 // ponytail (#151): batched sorted-view maintenance; flushed
                 // below, still inside the shard write lock.
                 let mut pending_sorted = Vec::new();
+                // #619: the index entries ride the SAME order as the ops,
+                // so the worker applies a delete and a put for one id in
+                // the caller's sequence: the index ends in the state the
+                // storage is in - the last operation for an id wins.
+                let mut index_entries: Vec<IndexEntry> = Vec::new();
+                let mut puts_vec = std::mem::take(&mut work.index_puts);
+                let mut index_puts = puts_vec.drain(..);
                 for op in &work.ops {
                     if let WalOp::PutInlined { value, .. } = op {
-                        if let Some(put) = work.index_puts.get_mut(put_idx) {
-                            put_idx += 1;
+                        if let Some(mut put) = index_puts.next() {
                             // ponytail (#438): capture the previous state
                             // of the overwritten doc, under the shard write
                             // lock and right before this put lands, so the
@@ -3103,6 +3105,7 @@ impl Hako {
                             put.old = shard.get_shared(&put.id).ok().flatten();
                             let ptr = Pointer::Inlined(Arc::new(value.clone()));
                             shard.update_index_entry_deferred(put.id.clone(), Some(ptr), &mut pending_sorted);
+                            index_entries.push(IndexEntry::Put(put));
                         }
                     } else if let WalOp::PatchFields { key, value, .. } = op {
                         shard.update_index_entry_deferred(
@@ -3110,13 +3113,34 @@ impl Hako {
                             Some(Pointer::Inlined(Arc::new(value.clone()))),
                             &mut pending_sorted,
                         );
+                    } else if let WalOp::Delete { key, timestamp } = op {
+                        // #619: the delete-resolution capture happens HERE,
+                        // at the delete's position in the caller's order, so
+                        // an earlier put in the same batch is visible to it:
+                        // the index cleanup must remove the doc as it is AT
+                        // the delete, not as it was before the batch. The doc
+                        // cache is not a valid source here (it holds the
+                        // pre-batch copy - the version bump happens after
+                        // this loop), so the shard's own state is the truth.
+                        if let Some(ptr) = shard.index.get(key) {
+                            if let Ok(Some(bytes)) = shard.read_pointer_internal(ptr, false) {
+                                if let Some(old_doc) = HakoDoc::decode(&bytes) {
+                                    index_entries.push(IndexEntry::Delete { id: key.clone(), doc: old_doc });
+                                }
+                            }
+                        }
+                        shard.update_index_entry_deferred(
+                            key.clone(),
+                            Some(Pointer::Deleted { timestamp: *timestamp }),
+                            &mut pending_sorted,
+                        );
                     }
                 }
-                debug_assert!(work.index_puts.get(put_idx).is_none(), "ops/index_puts lockstep broke");
-                for op in &work.ops {
-                    if let WalOp::Delete { key, timestamp } = op {
-                        shard.update_index_entry_deferred(key.clone(), Some(Pointer::Deleted { timestamp: *timestamp }), &mut pending_sorted);
-                    }
+                debug_assert!(index_puts.len() == 0, "ops/index_puts lockstep broke");
+                // A lockstep break must not lose a put: the leftovers ride
+                // at the end (the debug build panics above).
+                for put in index_puts {
+                    index_entries.push(IndexEntry::Put(put));
                 }
                 shard.flush_pending_sorted(&mut pending_sorted);
                 
@@ -3148,19 +3172,15 @@ impl Hako {
                 // see the counter at zero, trust the index - and get the row
                 // under its OLD value. The channel is unbounded, so the send
                 // never blocks here.
-                if !work.index_puts.is_empty() || !work.index_deletes.is_empty() {
-                    let puts = Arc::new(std::mem::take(&mut work.index_puts));
-                    queued_puts = Some(Arc::clone(&puts));
+                if !index_entries.is_empty() {
+                    let entries = Arc::new(index_entries);
+                    queued_entries = Some(Arc::clone(&entries));
                     let t_idx = Instant::now();
                     // ponytail: in-flight count for quiescence checks. Bump
                     // before send; the worker drops it after applying. A
                     // failed send (worker gone) refunds immediately so the
                     // counter can't wedge the quiescence verdict.
-                    self.enqueue_index_update(
-                        col_name.clone(),
-                        puts,
-                        std::mem::take(&mut work.index_deletes),
-                    );
+                    self.enqueue_index_update(col_name.clone(), entries);
                     WRITE_STATS.index_send_ns.fetch_add(t_idx.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
             }
@@ -3189,10 +3209,12 @@ impl Hako {
                         let prefix = b.len();
                         // #444: the puts moved into the queue Arc inside the
                         // write lock - walk them there.
-                        let puts: &[IndexPut] = queued_puts
+                        let entries: &[IndexEntry] = queued_entries
                             .as_deref()
-                            .unwrap_or(&work.index_puts);
-                        for put in puts {
+                            .map(|v| v.as_slice())
+                            .unwrap_or(&[]);
+                        for entry in entries {
+                            let IndexEntry::Put(put) = entry else { continue };
                             b.truncate(prefix);
                             b.push_str(&put.id);
                             cache.remove(b.as_str());
@@ -3469,12 +3491,11 @@ impl Hako {
             }
             self.enqueue_index_update(
                 dst.to_string(),
-                Arc::new(vec![IndexPut {
+                Arc::new(vec![IndexEntry::Put(IndexPut {
                     id: id.clone(),
                     doc: Arc::clone(&doc_arc),
                     old: old_dest,
-                }]),
-                vec![],
+                })]),
             );
             {
                 // W1 (#143): one scratch-buffer key serves both cache removes
@@ -10639,10 +10660,9 @@ impl Hako {
     pub(crate) fn enqueue_index_update(
         &self,
         collection: String,
-        puts: Arc<Vec<IndexPut>>,
-        deletes: Vec<(String, HakoDoc)>,
+        entries: Arc<Vec<IndexEntry>>,
     ) -> bool {
-        if puts.is_empty() && deletes.is_empty() {
+        if entries.is_empty() {
             return true;
         }
         let pending = {
@@ -10658,8 +10678,7 @@ impl Hako {
             .index_tx
             .send(IndexOp::Update {
                 collection,
-                puts,
-                deletes,
+                entries,
                 pending: Arc::clone(&pending),
             })
             .is_err()
@@ -11723,12 +11742,11 @@ mod profile_tests {
         let indexes_guard = db.indexes.write().unwrap();
         assert!(db.enqueue_index_update(
             "hot".into(),
-            Arc::new(vec![IndexPut {
+            Arc::new(vec![IndexEntry::Put(IndexPut {
                 id: "d1".into(),
                 doc: Arc::new(doc),
                 old: None,
-            }]),
-            vec![],
+            })]),
         ));
         assert!(
             db.index_query_ready("cold"),
