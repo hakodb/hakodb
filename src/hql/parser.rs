@@ -213,6 +213,12 @@ impl<'a> Parser<'a> {
     }
 
     /// The collection path.
+    ///
+    /// The path model of the study §5: `users` is a collection, `users/u1`
+    /// is the point read, and a quoted identifier names a collection
+    /// literally. The 3- and 4-segment spellings are dropped - under (A)
+    /// `users/u1/orders` and `carts/u1/orders` are the *same* collection, so
+    /// the spelling would promise a distinction the engine does not have.
     fn collection_path(&mut self) -> Result<CollectionPath, HqlError> {
         if let Tok::Quoted(name) = self.peek().clone() {
             self.pos += 1;
@@ -224,6 +230,11 @@ impl<'a> Parser<'a> {
         let mut segments = vec![self.identifier()?];
         while self.eat_sym("/") {
             segments.push(self.identifier()?);
+        }
+        if segments.len() > 2 {
+            return Err(self.error(
+                "a collection path has at most two segments (`collection` or `collection/id`) - quote the collection name for a derived one",
+            ));
         }
         Ok(CollectionPath {
             segments,

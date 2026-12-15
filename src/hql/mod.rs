@@ -10,7 +10,7 @@
 //! # The command
 //!
 //! ```sql
-//! SELECT [ * | <expr> [AS <name>], ... ] FROM <collection>
+//! SELECT [ * | <expr> [AS <name>], ... ] FROM <collection>[/<id>]
 //!   [WHERE <boolean>]
 //!   [ORDER BY <field> [ASC|DESC], ...]
 //!   [LIMIT <n>] [OFFSET <n>]
@@ -27,9 +27,12 @@
 //!   must not hold and the elemMatch clauses must hold. A shape the engine
 //!   cannot answer (two disjunctions, a conjunction inside an OR group) is
 //!   **refused with a plan error**, never silently re-associated;
-//! * the **path model is option (A)**: `FROM users` is a collection, a
-//!   derived collection name is quoted (`FROM "u1/orders"`), and the field
-//!   paths are the engine's dotted paths (`profile.city`);
+//! * the **path model is option (A)**: `FROM users` is a collection, `FROM
+//!   users/u1` is the **point read** of the document `u1`, a derived
+//!   collection name is quoted (`FROM "u1/orders"`), and the field paths are
+//!   the engine's dotted paths (`profile.city`). A point read answers **one**
+//!   document (or none) and cannot carry a `WHERE`, an `ORDER BY` or a
+//!   cursor - the filtered path is the query path;
 //! * the **expressions are HQL's own** - the arithmetic (`+`, `-`, `*`, `/`)
 //!   and the closed function set (`lower`, `upper`, `length`, `concat`,
 //!   `abs`, `round`, `floor`, `ceil`, `timestamp`) run over the projected
@@ -75,7 +78,7 @@ pub use ast::{
     ArithOp, BoolExpr, CollectionPath, CompareOp, CursorBound, Expr, OrderItem, Predicate, Projection,
     Select, SelectItem, Stmt,
 };
-pub use lower::{lower, Column, Lowered, ProjectionPlan};
+pub use lower::{lower, Column, Lowered, PointRead, ProjectionPlan};
 pub use parser::parse;
 
 /// One row of an HQL result.
@@ -212,6 +215,9 @@ impl Hako {
 
     /// The rows of one lowered statement.
     fn hql_rows(&self, lowered: &Lowered, params: &HqlParams) -> Result<Vec<HqlRow>, HqlError> {
+        if let Some(point) = &lowered.point_read {
+            return self.point_read_rows(point, lowered, params);
+        }
         if lowered.projection.all {
             let rows = self.query(lowered.query.clone())?;
             return Ok(rows
@@ -241,5 +247,42 @@ impl Hako {
             out.push(HqlRow { id, fields: columns });
         }
         Ok(out)
+    }
+
+    /// The rows of a point read.
+    ///
+    /// The point read answers **one** document (or none): the engine's
+    /// projected point read decodes only the referenced fields, and the
+    /// expressions run over that row.
+    fn point_read_rows(
+        &self,
+        point: &PointRead,
+        lowered: &Lowered,
+        params: &HqlParams,
+    ) -> Result<Vec<HqlRow>, HqlError> {
+        // The LIMIT/OFFSET apply to the one row the point read answers.
+        if lowered.query.limit == Some(0) || lowered.query.offset.unwrap_or(0) > 0 {
+            return Ok(Vec::new());
+        }
+        let fields = lowered.query.projection.clone();
+        let Some(row) = self.get_projected(&point.collection, &point.doc_id, &fields)? else {
+            return Ok(Vec::new());
+        };
+        if lowered.projection.all {
+            return Ok(vec![HqlRow {
+                id: point.doc_id.clone(),
+                fields: row,
+            }]);
+        }
+        let mut columns = Vec::with_capacity(lowered.projection.columns.len());
+        for column in &lowered.projection.columns {
+            if let Some(value) = eval::eval(&column.expr, &row, params)? {
+                columns.push((column.name.clone(), value));
+            }
+        }
+        Ok(vec![HqlRow {
+            id: point.doc_id.clone(),
+            fields: columns,
+        }])
     }
 }
