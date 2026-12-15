@@ -85,6 +85,122 @@ pub enum Operator {
     /// of `StartsWith`. Case-sensitive; a non-string value or pattern never
     /// matches. Appended last: same discriminant rule.
     EndsWith,
+    /// **Every element** of the array satisfies the predicate (issue #612).
+    /// The element predicate rides in `Filter.value` as a `Value::Map`
+    /// (`{"op": "<op name>", "value": <value>}`) - see
+    /// [`array_all_predicate`]. The field must carry an **array**; a
+    /// missing field, a non-array value and an **empty** array fail
+    /// closed. Appended last: same discriminant rule.
+    ArrayAll,
+    /// The array contains **every** value of the list (issue #612) - the
+    /// mirror of `ArrayContainsAny`. The list rides in `Filter.value` as
+    /// `Value::Array`; the membership test is `ArrayContainsAny`'s (the
+    /// values compare equal), and an **empty** list fails closed. Appended
+    /// last: same discriminant rule.
+    ArrayContainsAll,
+}
+
+/// The canonical **name** of an operator - the FFI's op strings and the
+/// key the [`Operator::ArrayAll`] element predicate rides under (issue
+/// #612).
+///
+/// The scan markers (`Near`, `Traverse`) have no filter-op name:
+/// [`op_from_name`] refuses them, so an element predicate built with one
+/// fails closed.
+pub fn op_name(op: Operator) -> &'static str {
+    match op {
+        Operator::Eq => "eq",
+        Operator::Ne => "ne",
+        Operator::Gt => "gt",
+        Operator::Gte => "gte",
+        Operator::Lt => "lt",
+        Operator::Lte => "lte",
+        Operator::Match => "match",
+        Operator::MatchPrefix => "match_prefix",
+        Operator::Contains => "contains",
+        Operator::StartsWith => "starts_with",
+        Operator::In => "in",
+        Operator::ArrayContains => "array_contains",
+        Operator::ArrayContainsAny => "array_contains_any",
+        Operator::ArrayAllEq => "array_all_eq",
+        Operator::NotIn => "not_in",
+        Operator::Between => "between",
+        Operator::IsNull => "is_null",
+        Operator::IsNotNull => "is_not_null",
+        Operator::Exists => "exists",
+        Operator::Like => "like",
+        Operator::EndsWith => "ends_with",
+        Operator::Near => "near",
+        Operator::Traverse => "traverse",
+        Operator::ArrayAll => "array_all",
+        Operator::ArrayContainsAll => "array_contains_all",
+    }
+}
+
+/// The **shared** op-name lookup (issue #612): the FFI's filter grammar
+/// and the [`Operator::ArrayAll`] element predicate resolve their
+/// operator through this one function, so the two can never disagree.
+///
+/// The scan markers (`Near`, `Traverse`) are not filter ops: they have no
+/// name here, so an element predicate naming one fails closed.
+pub fn op_from_name(name: &str) -> Option<Operator> {
+    Some(match name {
+        "eq" => Operator::Eq,
+        "ne" => Operator::Ne,
+        "gt" => Operator::Gt,
+        "gte" => Operator::Gte,
+        "lt" => Operator::Lt,
+        "lte" => Operator::Lte,
+        "match" => Operator::Match,
+        "match_prefix" => Operator::MatchPrefix,
+        "contains" => Operator::Contains,
+        "starts_with" => Operator::StartsWith,
+        "in" => Operator::In,
+        "array_contains" => Operator::ArrayContains,
+        "array_contains_any" => Operator::ArrayContainsAny,
+        "array_all_eq" => Operator::ArrayAllEq,
+        "not_in" => Operator::NotIn,
+        "between" => Operator::Between,
+        "is_null" => Operator::IsNull,
+        "is_not_null" => Operator::IsNotNull,
+        "exists" => Operator::Exists,
+        "like" => Operator::Like,
+        "ends_with" => Operator::EndsWith,
+        "array_all" => Operator::ArrayAll,
+        "array_contains_all" => Operator::ArrayContainsAll,
+        _ => return None,
+    })
+}
+
+/// The [`Operator::ArrayAll`] element predicate (issue #612): the map the
+/// operator reads - `{"op": "<op name>", "value": <value>}`.
+///
+/// The predicate is a **full** operator applied to each element with the
+/// same comparator the inline path uses, so the map rides the operator's
+/// canonical name (the FFI's op strings) and the right-hand side.
+pub fn array_all_predicate(op: Operator, value: Value) -> Value {
+    Value::Map(vec![
+        (std::sync::Arc::from("op"), Value::String(op_name(op).into())),
+        (std::sync::Arc::from("value"), value),
+    ])
+}
+
+/// The element predicate of an [`Operator::ArrayAll`] filter: the
+/// operator and its right-hand side, read out of the filter's value.
+///
+/// An unknown op name or a malformed value fails closed (`None`): the
+/// row does not match.
+fn array_all_parts(v: &Value) -> Option<(Operator, &Value)> {
+    let Value::Map(pairs) = v else { return None };
+    let op = pairs
+        .iter()
+        .find(|(k, _)| k.as_ref() == "op")
+        .and_then(|(_, v)| match v {
+            Value::String(s) => op_from_name(s),
+            _ => None,
+        })?;
+    let value = pairs.iter().find(|(k, _)| k.as_ref() == "value").map(|(_, v)| v)?;
+    Some((op, value))
 }
 
 /// How the filters in a group are combined.
@@ -226,6 +342,25 @@ pub fn compare_values(a: &Value, op: &Operator, b: &Value) -> bool {
             let Value::Array(bounds) = b else { return false };
             let [lo, hi] = bounds.as_slice() else { return false };
             return compare_values(a, &Operator::Gte, lo) && compare_values(a, &Operator::Lte, hi);
+        }
+        // #612: "every element satisfies the predicate". The predicate
+        // rides in the value as {"op": "<name>", "value": <value>}; the
+        // field must carry an array, and an empty array fails closed (the
+        // `ArrayAllEq` / elemMatch empty-array rule). An unknown op name
+        // fails closed too.
+        Operator::ArrayAll => {
+            let Value::Array(items) = a else { return false };
+            if items.is_empty() { return false; }
+            let Some((op, value)) = array_all_parts(b) else { return false };
+            return items.iter().all(|item| compare_values(item, &op, value));
+        }
+        // #612: "the array contains every value of this list" - the
+        // mirror of `ArrayContainsAny`, with its membership test (the
+        // values compare equal). An empty list fails closed.
+        Operator::ArrayContainsAll => {
+            let (Value::Array(items), Value::Array(wanted)) = (a, b) else { return false };
+            if wanted.is_empty() { return false; }
+            return wanted.iter().all(|w| items.contains(w));
         }
         // #502: the null/exists operators. They decide on the field's own
         // value, not on the right-hand side (which is ignored). A missing
@@ -527,6 +662,10 @@ fn eval_ordering(ord: Ordering, op: &Operator) -> bool {
         | Operator::ArrayContains
         | Operator::ArrayContainsAny
         | Operator::ArrayAllEq
+        // #612: the element-wise operators are decided by the array walk
+        // above, never by an ordering comparison.
+        | Operator::ArrayAll
+        | Operator::ArrayContainsAll
         // Near is a scan, not a predicate: only the VectorKnn arm (which
         // verifies everything itself and marks the plan satisfied) may
         // produce rows for it. Any re-verification path answers false.
