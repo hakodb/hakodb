@@ -92,7 +92,12 @@ pub enum HqlError {
         message: String,
     },
     /// The engine (or the evaluator) failed.
-    Runtime(HakoError),
+    Runtime {
+        /// What is wrong.
+        message: String,
+        /// The engine's error, when the engine is the source.
+        engine: Option<HakoError>,
+    },
 }
 
 impl std::fmt::Display for HqlError {
@@ -100,7 +105,7 @@ impl std::fmt::Display for HqlError {
         match self {
             HqlError::Parse { message, .. } => write!(f, "parse: {message}"),
             HqlError::Plan { message } => write!(f, "plan: {message}"),
-            HqlError::Runtime(error) => write!(f, "runtime: {error}"),
+            HqlError::Runtime { message, .. } => write!(f, "runtime: {message}"),
         }
     }
 }
@@ -108,7 +113,9 @@ impl std::fmt::Display for HqlError {
 impl std::error::Error for HqlError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            HqlError::Runtime(error) => Some(error),
+            HqlError::Runtime {
+                engine: Some(error), ..
+            } => Some(error),
             _ => None,
         }
     }
@@ -116,7 +123,10 @@ impl std::error::Error for HqlError {
 
 impl From<HakoError> for HqlError {
     fn from(error: HakoError) -> Self {
-        HqlError::Runtime(error)
+        HqlError::Runtime {
+            message: error.to_string(),
+            engine: Some(error),
+        }
     }
 }
 
