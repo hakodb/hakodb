@@ -24,6 +24,9 @@ pub mod error;
 /// parameter layouts are documented in `hakodb.h`, not repeated here.
 #[allow(missing_docs)]
 pub mod ffi;
+/// HQL - the Hako Query Language: a command language over the generic NoSQL
+/// API.
+pub mod hql;
 /// Secondary, composite, full-text, vector, and traversal indexes.
 #[allow(missing_docs)]
 pub mod index;

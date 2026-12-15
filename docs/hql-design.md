@@ -102,7 +102,7 @@ existence     = path ( "EXISTS" | "IS" "NULL" | "IS" "NOT" "NULL" ) ;
 elem_match    = path "ANY" "(" filter_list ")" ;
 array_predicate = path "ANY" "OF" "(" literal_list ")"      (* array_contains_any *)
                  | path "ALL" "OF" "(" literal_list ")"      (* array_contains_all *)
-                 | path "ALL" "WHERE" comparison ;           (* array_all *)
+                 | path "ALL" "WHERE" op literal ;           (* array_all - the element itself *)
 filter_list   = filter ( "," filter )* ;
 filter        = path op literal ;
 
@@ -399,7 +399,7 @@ The operator set is the engine's (§406's inventory, now complete):
 | `p ANY (f = v, ...)` | `elem_match` |
 | `p ANY OF (v, ...)` | `ArrayContainsAny` |
 | `p ALL OF (v, ...)` | `ArrayContainsAll` (#612) |
-| `p ALL WHERE <comparison>` | `ArrayAll` (#612) - the element predicate |
+| `p ALL WHERE <op> <value>` | `ArrayAll` (#612) - the element predicate. The engine compares the **element itself** (the predicate rides as `{"op":..., "value":...}`), so the spelling carries **no** element-relative path |
 
 The string operators the engine has but the grammar above does not spell
 out: `CONTAINS`, `STARTS WITH`, `ENDS WITH` (`Contains`, `StartsWith`,
@@ -503,6 +503,13 @@ pub struct HqlRow {
   aggregate-only row is one row with the map's entries;
 * a **grouped** row (`GROUP BY`): the id is empty, the fields are the
   group key columns + the aggregate columns (the engine's `GroupRow`).
+
+The columns are in the **`SELECT`'s order** (the engine's projected row
+carries them in the document's order - the two are compared by name). A
+field the document does not carry is **absent** from the row, not `NULL`:
+the row keeps the engine's projected shape, and the difference between
+"the document has no such field" and "the field is null" stays visible
+(the engine's `IS NULL` does not match an absent field).
 
 **The FFI/JS shape:** one JSON object per row -
 `{"id":"u1","name":"alice","doubleScore":60}` - and for an aggregate-only
