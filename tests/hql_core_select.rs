@@ -484,6 +484,20 @@ fn the_cursor_window_answers_the_same_rows() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn the_exclusive_cursor_bounds_answer_the_same_rows() {
+    let (db, dir) = fixture("cursor-exclusive");
+    let script = "SELECT * FROM users ORDER BY age CURSOR AFTER (25), TO (35)";
+    let hql = db.hql(script, &HqlParams::new()).expect("hql");
+    let mut expected = Query::new("users").order_by("age", true);
+    expected.start_after = Some(vec![Value::Int(25)]);
+    expected.end_at = Some(vec![Value::Int(35)]);
+    assert_same_plan(&lower_one(script, &HqlParams::new()).query, &expected);
+    let rust = doc_rows(db.query(expected).expect("query"));
+    assert_same_rows(&hql, &rust);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 // ------------------------------------------------------------ the parameters
 
 #[test]
