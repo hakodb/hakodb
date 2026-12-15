@@ -66,6 +66,49 @@ pub enum Expr {
     Literal(Value),
     /// A bound parameter - `$name` or `$1`.
     Param(String),
+    /// The unary minus - `-x`.
+    Neg(Box<Expr>),
+    /// The arithmetic - `lhs op rhs`.
+    Binary {
+        /// The operator.
+        op: ArithOp,
+        /// The left operand.
+        lhs: Box<Expr>,
+        /// The right operand.
+        rhs: Box<Expr>,
+    },
+    /// A function call - `lower(name)`.
+    Call {
+        /// The function's name (the lower-case spelling).
+        name: String,
+        /// The arguments.
+        args: Vec<Expr>,
+    },
+}
+
+/// An arithmetic operator - the study §12.4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArithOp {
+    /// `+`.
+    Add,
+    /// `-`.
+    Sub,
+    /// `*`.
+    Mul,
+    /// `/`.
+    Div,
+}
+
+impl ArithOp {
+    /// The operator's word - the error messages name the operation.
+    pub fn word(self) -> &'static str {
+        match self {
+            ArithOp::Add => "add",
+            ArithOp::Sub => "subtract",
+            ArithOp::Mul => "multiply",
+            ArithOp::Div => "divide",
+        }
+    }
 }
 
 /// A boolean expression - the engine's shape (the study §7).

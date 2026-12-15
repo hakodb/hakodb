@@ -685,21 +685,8 @@ fn a_parse_error_carries_the_position() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-#[test]
-fn the_projection_expression_is_not_part_of_this_phase() {
-    let (db, dir) = fixture("projection-expression");
-    let error = db
-        .hql("SELECT age + 1 AS next FROM users", &HqlParams::new())
-        .expect_err("the expression must be refused");
-    match error {
-        HqlError::Parse { message, .. } => assert!(
-            message.contains("an expression in a projection is not supported yet"),
-            "the message: {message}"
-        ),
-        other => panic!("expected a parse error, got {other:?}"),
-    }
-    std::fs::remove_dir_all(&dir).ok();
-}
+// The projection's expressions landed with the expression layer (#628) - the
+// tests are in `hql_expressions.rs`.
 
 #[test]
 fn the_empty_elem_match_clause_is_refused() {

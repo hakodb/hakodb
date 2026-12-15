@@ -8,6 +8,20 @@ use super::ast::*;
 use super::lexer::{lex, Tok, Token};
 use super::HqlError;
 
+/// The closed function set (the study §13) - a name outside it is a parse
+/// error, never a runtime error.
+const FUNCTIONS: [&str; 9] = [
+    "lower",
+    "upper",
+    "length",
+    "concat",
+    "abs",
+    "round",
+    "floor",
+    "ceil",
+    "timestamp",
+];
+
 /// Parse a script into its statements. The `;` between the statements is
 /// required; the one at the end is optional.
 pub fn parse(script: &str) -> Result<Vec<Stmt>, HqlError> {
@@ -179,21 +193,18 @@ impl<'a> Parser<'a> {
         }
         let mut items = Vec::new();
         loop {
-            let path = self.path()?;
-            if matches!(self.peek(), Tok::Sym("*") | Tok::Sym("+") | Tok::Sym("-") | Tok::Sym("/")) {
-                return Err(self.error(
-                    "an expression in a projection is not supported yet - this phase projects a field",
-                ));
-            }
+            let expr = self.expression()?;
             let alias = if self.eat_keyword("AS") {
                 Some(self.identifier()?)
             } else {
                 None
             };
-            items.push(SelectItem {
-                expr: Expr::Path(path),
-                alias,
-            });
+            // An expression's output name is its alias (the study §6) - a
+            // plain field reference is named by its last segment.
+            if alias.is_none() && !matches!(expr, Expr::Path(_)) {
+                return Err(self.error("an expression needs an alias: `AS name`"));
+            }
+            items.push(SelectItem { expr, alias });
             if !self.eat_sym(",") {
                 break;
             }
@@ -262,6 +273,14 @@ impl<'a> Parser<'a> {
     /// A predicate over a field.
     fn predicate(&mut self) -> Result<Predicate, HqlError> {
         let path = self.path()?;
+        if matches!(
+            self.peek(),
+            Tok::Sym("+") | Tok::Sym("-") | Tok::Sym("*") | Tok::Sym("/")
+        ) {
+            return Err(self.error(
+                "the left side of a comparison is a field path - an expression cannot be compared",
+            ));
+        }
         if self.eat_keyword("IN") {
             let values = self.value_list()?;
             return Ok(Predicate::In {
@@ -280,13 +299,13 @@ impl<'a> Parser<'a> {
             });
         }
         if self.eat_keyword("BETWEEN") {
-            let lo = self.value()?;
+            let lo = self.expression()?;
             self.expect_keyword("AND")?;
-            let hi = self.value()?;
+            let hi = self.expression()?;
             return Ok(Predicate::Between { path, lo, hi });
         }
         if self.eat_keyword("LIKE") {
-            let pattern = self.value()?;
+            let pattern = self.expression()?;
             return Ok(Predicate::Like { path, pattern });
         }
         if self.eat_keyword("EXISTS") {
@@ -326,11 +345,11 @@ impl<'a> Parser<'a> {
             }
             self.expect_keyword("WHERE")?;
             let op = self.compare_op()?;
-            let value = self.value()?;
+            let value = self.expression()?;
             return Ok(Predicate::ArrayAll { path, op, value });
         }
         if self.eat_keyword("CONTAINS") {
-            let value = self.value()?;
+            let value = self.expression()?;
             return Ok(Predicate::Compare {
                 path,
                 op: CompareOp::Contains,
@@ -339,7 +358,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_keyword("STARTS") {
             self.expect_keyword("WITH")?;
-            let value = self.value()?;
+            let value = self.expression()?;
             return Ok(Predicate::Compare {
                 path,
                 op: CompareOp::StartsWith,
@@ -348,7 +367,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_keyword("ENDS") {
             self.expect_keyword("WITH")?;
-            let value = self.value()?;
+            let value = self.expression()?;
             return Ok(Predicate::Compare {
                 path,
                 op: CompareOp::EndsWith,
@@ -356,7 +375,7 @@ impl<'a> Parser<'a> {
             });
         }
         let op = self.compare_op()?;
-        let value = self.value()?;
+        let value = self.expression()?;
         Ok(Predicate::Compare { path, op, value })
     }
 
@@ -399,8 +418,63 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// A value: a literal or a parameter.
-    fn value(&mut self) -> Result<Expr, HqlError> {
+    /// A value: an expression over the constants (the study §3.1).
+    ///
+    /// The grammar: `expression = term (("+"|"-") term)*`,
+    /// `term = factor (("*"|"/") factor)*`, and a factor is a literal, a
+    /// parameter, a path, a parenthesised expression or a function call.
+    fn expression(&mut self) -> Result<Expr, HqlError> {
+        let mut left = self.term()?;
+        loop {
+            let op = if self.eat_sym("+") {
+                ArithOp::Add
+            } else if self.eat_sym("-") {
+                ArithOp::Sub
+            } else {
+                break;
+            };
+            let right = self.term()?;
+            left = Expr::Binary {
+                op,
+                lhs: Box::new(left),
+                rhs: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    /// A term: the factors joined by `*` and `/`.
+    fn term(&mut self) -> Result<Expr, HqlError> {
+        let mut left = self.factor()?;
+        loop {
+            let op = if self.eat_sym("*") {
+                ArithOp::Mul
+            } else if self.eat_sym("/") {
+                ArithOp::Div
+            } else {
+                break;
+            };
+            let right = self.factor()?;
+            left = Expr::Binary {
+                op,
+                lhs: Box::new(left),
+                rhs: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    /// A factor: the operand of the arithmetic.
+    fn factor(&mut self) -> Result<Expr, HqlError> {
+        if self.eat_sym("-") {
+            let inner = self.factor()?;
+            return Ok(Expr::Neg(Box::new(inner)));
+        }
+        if self.eat_sym("(") {
+            let inner = self.expression()?;
+            self.expect_sym(")")?;
+            return Ok(inner);
+        }
         match self.peek().clone() {
             Tok::Int(n) => {
                 self.pos += 1;
@@ -428,16 +502,62 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
-                match literal {
-                    Some(value) => {
-                        self.pos += 1;
-                        Ok(Expr::Literal(value))
+                if let Some(value) = literal {
+                    self.pos += 1;
+                    return Ok(Expr::Literal(value));
+                }
+                // A function call - the name is checked against the closed set
+                // (the study §13).
+                if matches!(
+                    self.tokens.get(self.pos + 1).map(|token| &token.tok),
+                    Some(Tok::Sym("("))
+                ) {
+                    let name = name.to_lowercase();
+                    if !FUNCTIONS.contains(&name.as_str()) {
+                        return Err(super::lexer::error(
+                            self.src,
+                            self.pos(),
+                            &format!("unknown function `{name}`"),
+                        ));
                     }
-                    None => Err(self.error("expected a literal or a parameter")),
+                    self.pos += 1;
+                    return self.function_call(name);
+                }
+                Ok(Expr::Path(self.path()?))
+            }
+            _ => Err(self.error("expected an expression")),
+        }
+    }
+
+    /// A function call - the name is already known to be in the closed set.
+    fn function_call(&mut self, name: String) -> Result<Expr, HqlError> {
+        self.expect_sym("(")?;
+        let mut args = Vec::new();
+        if !self.eat_sym(")") {
+            loop {
+                args.push(self.expression()?);
+                if !self.eat_sym(",") {
+                    break;
                 }
             }
-            _ => Err(self.error("expected a literal or a parameter")),
+            self.expect_sym(")")?;
         }
+        if name == "concat" {
+            if args.len() < 2 {
+                return Err(super::lexer::error(
+                    self.src,
+                    self.pos(),
+                    "`concat` needs at least two arguments",
+                ));
+            }
+        } else if args.len() != 1 {
+            return Err(super::lexer::error(
+                self.src,
+                self.pos(),
+                &format!("`{name}` needs exactly one argument"),
+            ));
+        }
+        Ok(Expr::Call { name, args })
     }
 
     /// A parenthesised list of values.
@@ -446,7 +566,7 @@ impl<'a> Parser<'a> {
         let mut values = Vec::new();
         if !self.eat_sym(")") {
             loop {
-                values.push(self.value()?);
+                values.push(self.expression()?);
                 if !self.eat_sym(",") {
                     break;
                 }

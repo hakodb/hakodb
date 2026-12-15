@@ -11,6 +11,7 @@ use crate::query::order::OrderBy;
 use crate::query::query::{ElemMatch, Query};
 
 use super::ast::*;
+use super::eval;
 use super::{HqlError, HqlParams};
 
 /// A lowered statement: the engine's query and the output plan.
@@ -75,18 +76,24 @@ fn lower_select(select: &Select, params: &HqlParams) -> Result<Lowered, HqlError
         Projection::Items(items) => {
             let mut columns = Vec::new();
             for item in items {
-                let path = match &item.expr {
-                    Expr::Path(path) => path.clone(),
-                    _ => return Err(plan_error("unsupported projection")),
+                let (name, expr) = match &item.expr {
+                    // A plain field reference is named by its last segment;
+                    // an expression is named by its alias (the study §6).
+                    Expr::Path(path) => (
+                        item.alias
+                            .clone()
+                            .unwrap_or_else(|| last_segment(path).to_string()),
+                        item.expr.clone(),
+                    ),
+                    _ => {
+                        let alias = item.alias.clone().ok_or_else(|| {
+                            plan_error("an expression needs an alias: `AS name`")
+                        })?;
+                        (alias, item.expr.clone())
+                    }
                 };
-                let name = item
-                    .alias
-                    .clone()
-                    .unwrap_or_else(|| last_segment(&path).to_string());
-                columns.push(Column {
-                    name,
-                    expr: item.expr.clone(),
-                });
+                check_params(&expr, params)?;
+                columns.push(Column { name, expr });
             }
             (false, columns)
         }
@@ -346,14 +353,23 @@ fn compare_op(op: CompareOp) -> Operator {
     }
 }
 
-/// Lower a value: a literal, or a bound parameter.
+/// Lower a value: a **constant** expression.
+///
+/// The engine's filter values are constants, so the expression must not
+/// read a field - a field reference here is a plan error. An expression
+/// over the constants is evaluated here, at plan time.
 fn lower_value(expr: &Expr, params: &HqlParams) -> Result<Value, HqlError> {
-    match expr {
-        Expr::Literal(value) => Ok(value.clone()),
-        Expr::Param(name) => params.get(name).cloned().ok_or_else(|| {
-            plan_error(&format!("parameter `${name}` was not bound"))
-        }),
-        Expr::Path(_) => Err(plan_error("a field path cannot be a value here")),
+    if contains_path(expr) {
+        return Err(plan_error("a field path cannot be a value here"));
+    }
+    check_params(expr, params)?;
+    match eval::eval(expr, &[], params) {
+        Ok(Some(value)) => Ok(value),
+        Ok(None) => Err(plan_error("the constant expression has no value")),
+        Err(error) => Err(plan_error(&format!(
+            "the constant expression cannot be evaluated: {}",
+            error_message(&error)
+        ))),
     }
 }
 
@@ -385,16 +401,81 @@ fn flatten_or<'a>(expr: &'a BoolExpr, out: &mut Vec<&'a BoolExpr>) {
 }
 
 /// The field paths the projection reads - the engine's projection list.
+///
+/// The expressions' referenced paths count too: the evaluator sees only the
+/// projected fields, so a path an expression reads must be projected (the
+/// study §6).
 fn referenced_paths(columns: &[Column]) -> Vec<String> {
     let mut paths: Vec<String> = Vec::new();
     for column in columns {
-        if let Expr::Path(path) = &column.expr {
-            if !paths.contains(path) {
-                paths.push(path.clone());
-            }
-        }
+        collect_paths(&column.expr, &mut paths);
     }
     paths
+}
+
+/// The paths an expression reads.
+fn collect_paths(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Path(path) => {
+            if !out.contains(path) {
+                out.push(path.clone());
+            }
+        }
+        Expr::Neg(inner) => collect_paths(inner, out),
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_paths(lhs, out);
+            collect_paths(rhs, out);
+        }
+        Expr::Call { args, .. } => {
+            for arg in args {
+                collect_paths(arg, out);
+            }
+        }
+        Expr::Literal(_) | Expr::Param(_) => {}
+    }
+}
+
+/// Does the expression read a field?
+fn contains_path(expr: &Expr) -> bool {
+    match expr {
+        Expr::Path(_) => true,
+        Expr::Neg(inner) => contains_path(inner),
+        Expr::Binary { lhs, rhs, .. } => contains_path(lhs) || contains_path(rhs),
+        Expr::Call { args, .. } => args.iter().any(contains_path),
+        Expr::Literal(_) | Expr::Param(_) => false,
+    }
+}
+
+/// Every parameter of the expression must be bound.
+fn check_params(expr: &Expr, params: &HqlParams) -> Result<(), HqlError> {
+    match expr {
+        Expr::Param(name) => {
+            if params.get(name).is_none() {
+                return Err(plan_error(&format!("parameter `${name}` was not bound")));
+            }
+        }
+        Expr::Neg(inner) => check_params(inner, params)?,
+        Expr::Binary { lhs, rhs, .. } => {
+            check_params(lhs, params)?;
+            check_params(rhs, params)?;
+        }
+        Expr::Call { args, .. } => {
+            for arg in args {
+                check_params(arg, params)?;
+            }
+        }
+        Expr::Path(_) | Expr::Literal(_) => {}
+    }
+    Ok(())
+}
+
+/// The message of an error.
+fn error_message(error: &HqlError) -> &str {
+    match error {
+        HqlError::Parse { message, .. }
+        | HqlError::Plan { message }
+        | HqlError::Runtime { message, .. } => message,
+    }
 }
 
 /// The last segment of a dotted path - the output name of a plain reference.
