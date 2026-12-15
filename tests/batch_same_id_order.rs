@@ -299,6 +299,68 @@ fn delete_then_put_the_same_content_keeps_the_index_row() {
 }
 
 #[test]
+fn the_unique_claim_follows_the_last_operation() {
+    // The unique gate releases the claims on a delete and admits them on a
+    // put - in the caller's order, in the staging phase. The claim must
+    // therefore follow the LAST operation for the id.
+    use hakodb::index::composite::definition::SortDirection;
+
+    fn doc_u(v: &str, u: &str) -> HakoDoc {
+        let mut d = HakoDoc::default();
+        d.insert("v", Value::String(v.into()));
+        d.insert("u", Value::String(u.into()));
+        d
+    }
+
+    let dir = temp_dir("unique");
+    let db = open(&dir);
+    db.create_composite_index_ex(
+        "c",
+        vec![("u".to_string(), SortDirection::Asc)],
+        true,
+        true,
+        None,
+    )
+    .expect("unique index");
+    db.put_owned("c", "r1", doc_u("one", "x")).expect("put");
+
+    // [Delete, Put]: the put is last -> the claim is held by r1.
+    db.write_batch(vec![
+        BatchMutation::Delete {
+            collection: "c".into(),
+            doc_id: "r1".into(),
+        },
+        BatchMutation::Put {
+            collection: "c".into(),
+            doc_id: "r1".into(),
+            doc: doc_u("two", "x"),
+        },
+    ])
+    .expect("batch");
+    assert!(
+        db.put_owned("c", "r2", doc_u("three", "x")).is_err(),
+        "the live row holds the unique claim"
+    );
+
+    // [Put, Delete]: the delete is last -> the claim is released.
+    db.write_batch(vec![
+        BatchMutation::Put {
+            collection: "c".into(),
+            doc_id: "r1".into(),
+            doc: doc_u("four", "x"),
+        },
+        BatchMutation::Delete {
+            collection: "c".into(),
+            doc_id: "r1".into(),
+        },
+    ])
+    .expect("batch");
+    db.put_owned("c", "r3", doc_u("five", "x"))
+        .expect("the delete released the unique claim");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn the_replay_lands_on_the_same_state() {
     // Both same-id orders: the WAL carries the ops in the caller's order,
     // so the replay must land on the same state the live apply produced.
