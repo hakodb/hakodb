@@ -1,0 +1,212 @@
+//! The HQL abstract syntax tree.
+//!
+//! A plain data tree: the lowering is the only place that knows the engine.
+
+use crate::document::value::Value;
+
+/// One statement of an HQL script.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stmt {
+    /// A `SELECT` command.
+    Select(Select),
+}
+
+/// A `SELECT` command.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Select {
+    /// The projection: every field of the document, or the named columns.
+    pub projection: Projection,
+    /// The collection to read.
+    pub collection: CollectionPath,
+    /// The `WHERE` filter - the engine's boolean shape.
+    pub filter: Option<BoolExpr>,
+    /// The `ORDER BY` keys.
+    pub order_by: Vec<OrderItem>,
+    /// The `LIMIT` - the most rows to return.
+    pub limit: Option<usize>,
+    /// The `OFFSET` - the rows to skip.
+    pub offset: Option<usize>,
+    /// The cursor bounds.
+    pub cursor: Vec<CursorBound>,
+}
+
+/// The collection a `SELECT` reads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CollectionPath {
+    /// The path segments (`users` is one, `users/u1` is two).
+    pub segments: Vec<String>,
+    /// True when the name was quoted - a literal collection name.
+    pub quoted: bool,
+}
+
+/// The projection of a `SELECT`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Projection {
+    /// `SELECT *` - every field of the document.
+    All,
+    /// The named columns.
+    Items(Vec<SelectItem>),
+}
+
+/// One output column.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SelectItem {
+    /// The value of the column.
+    pub expr: Expr,
+    /// The `AS` name - the output name when present.
+    pub alias: Option<String>,
+}
+
+/// A value expression.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    /// A field path (dotted) - `profile.city`.
+    Path(String),
+    /// A literal value.
+    Literal(Value),
+    /// A bound parameter - `$name` or `$1`.
+    Param(String),
+}
+
+/// A boolean expression - the engine's shape (the study §7).
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoolExpr {
+    /// `a AND b`.
+    And(Box<BoolExpr>, Box<BoolExpr>),
+    /// `a OR b`.
+    Or(Box<BoolExpr>, Box<BoolExpr>),
+    /// `NOT a`.
+    Not(Box<BoolExpr>),
+    /// A predicate.
+    Predicate(Predicate),
+}
+
+/// A predicate over a field.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Predicate {
+    /// `path <op> value`.
+    Compare {
+        /// The field path.
+        path: String,
+        /// The comparison.
+        op: CompareOp,
+        /// The right-hand side.
+        value: Expr,
+    },
+    /// `path IN (...)` / `path NOT IN (...)`.
+    In {
+        /// The field path.
+        path: String,
+        /// The values of the list.
+        values: Vec<Expr>,
+        /// True for `NOT IN`.
+        negated: bool,
+    },
+    /// `path BETWEEN lo AND hi`.
+    Between {
+        /// The field path.
+        path: String,
+        /// The inclusive lower bound.
+        lo: Expr,
+        /// The inclusive upper bound.
+        hi: Expr,
+    },
+    /// `path LIKE 'pattern'`.
+    Like {
+        /// The field path.
+        path: String,
+        /// The pattern.
+        pattern: Expr,
+    },
+    /// `path EXISTS`.
+    Exists {
+        /// The field path.
+        path: String,
+    },
+    /// `path IS NULL` / `path IS NOT NULL`.
+    IsNull {
+        /// The field path.
+        path: String,
+        /// True for `IS NOT NULL`.
+        negated: bool,
+    },
+    /// `path ANY (f = v, ...)` - the elemMatch clause.
+    ElemMatch {
+        /// The field path (the array).
+        path: String,
+        /// The element-relative predicates.
+        filters: Vec<Predicate>,
+    },
+    /// `path ANY OF (v, ...)` - the array holds any of the values.
+    ArrayAnyOf {
+        /// The field path (the array).
+        path: String,
+        /// The values of the list.
+        values: Vec<Expr>,
+    },
+    /// `path ALL OF (v, ...)` - the array holds every value.
+    ArrayAllOf {
+        /// The field path (the array).
+        path: String,
+        /// The values of the list.
+        values: Vec<Expr>,
+    },
+    /// `path ALL WHERE <op> <value>` - every element satisfies the predicate.
+    ///
+    /// The engine's element predicate compares the **element itself** (the
+    /// operator and the value ride in the filter's value), so the spelling
+    /// carries no element-relative path.
+    ArrayAll {
+        /// The field path (the array).
+        path: String,
+        /// The comparison every element must satisfy.
+        op: CompareOp,
+        /// The right-hand side.
+        value: Expr,
+    },
+}
+
+/// A comparison operator - the engine's, without the scan markers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareOp {
+    /// `=` / `==`.
+    Eq,
+    /// `!=` / `<>`.
+    Ne,
+    /// `>`.
+    Gt,
+    /// `>=`.
+    Gte,
+    /// `<`.
+    Lt,
+    /// `<=`.
+    Lte,
+    /// `CONTAINS`.
+    Contains,
+    /// `STARTS WITH`.
+    StartsWith,
+    /// `ENDS WITH`.
+    EndsWith,
+}
+
+/// One `ORDER BY` key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderItem {
+    /// The field path to sort by.
+    pub path: String,
+    /// True for `ASC` (the default), false for `DESC`.
+    pub ascending: bool,
+}
+
+/// One cursor bound - the engine's four cursor windows.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CursorBound {
+    /// `AT (...)` - the inclusive lower bound.
+    At(Vec<Expr>),
+    /// `AFTER (...)` - the exclusive lower bound.
+    After(Vec<Expr>),
+    /// `BEFORE (...)` - the exclusive upper bound.
+    Before(Vec<Expr>),
+    /// `TO (...)` - the inclusive upper bound.
+    To(Vec<Expr>),
+}

@@ -1,0 +1,512 @@
+//! The HQL parser.
+//!
+//! A recursive-descent parser over the lexical layer. The keywords are
+//! case-insensitive; the identifiers are the engine's data and stay
+//! case-sensitive.
+
+use super::ast::*;
+use super::lexer::{lex, Tok, Token};
+use super::HqlError;
+
+/// Parse a script into its statements. The `;` between the statements is
+/// required; the one at the end is optional.
+pub fn parse(script: &str) -> Result<Vec<Stmt>, HqlError> {
+    let tokens = lex(script)?;
+    let mut parser = Parser {
+        src: script,
+        tokens,
+        pos: 0,
+    };
+    let mut statements = Vec::new();
+    loop {
+        while parser.eat_sym(";") {}
+        if parser.at_eof() {
+            break;
+        }
+        statements.push(parser.statement()?);
+        if !parser.eat_sym(";") && !parser.at_eof() {
+            return Err(parser.error("two statements need a `;` between them"));
+        }
+    }
+    Ok(statements)
+}
+
+/// The parser state.
+struct Parser<'a> {
+    /// The script (the error messages quote it).
+    src: &'a str,
+    /// The tokens of the script.
+    tokens: Vec<Token>,
+    /// The index of the current token.
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    /// The current token.
+    fn peek(&self) -> &Tok {
+        &self.tokens[self.pos].tok
+    }
+
+    /// The current token's byte offset.
+    fn pos(&self) -> usize {
+        self.tokens[self.pos].pos
+    }
+
+    /// True at the end of the script.
+    fn at_eof(&self) -> bool {
+        matches!(self.peek(), Tok::Eof)
+    }
+
+    /// True when the current token is the given keyword.
+    fn at_keyword(&self, keyword: &str) -> bool {
+        match self.peek() {
+            Tok::Ident(name) => name.eq_ignore_ascii_case(keyword),
+            _ => false,
+        }
+    }
+
+    /// True when the token `offset` positions ahead is the given keyword.
+    fn at_keyword_ahead(&self, offset: usize, keyword: &str) -> bool {
+        match self.tokens.get(self.pos + offset).map(|t| &t.tok) {
+            Some(Tok::Ident(name)) => name.eq_ignore_ascii_case(keyword),
+            _ => false,
+        }
+    }
+
+    /// Consume the given keyword when it is the current token.
+    fn eat_keyword(&mut self, keyword: &str) -> bool {
+        if self.at_keyword(keyword) {
+            self.pos += 1;
+            return true;
+        }
+        false
+    }
+
+    /// Consume the given keyword or fail.
+    fn expect_keyword(&mut self, keyword: &str) -> Result<(), HqlError> {
+        if self.eat_keyword(keyword) {
+            return Ok(());
+        }
+        Err(self.error(&format!("expected `{keyword}`")))
+    }
+
+    /// Consume the given symbol when it is the current token.
+    fn eat_sym(&mut self, sym: &str) -> bool {
+        if matches!(self.peek(), Tok::Sym(s) if *s == sym) {
+            self.pos += 1;
+            return true;
+        }
+        false
+    }
+
+    /// Consume the given symbol or fail.
+    fn expect_sym(&mut self, sym: &str) -> Result<(), HqlError> {
+        if self.eat_sym(sym) {
+            return Ok(());
+        }
+        Err(self.error(&format!("expected `{sym}`")))
+    }
+
+    /// A parse error at the current token.
+    fn error(&self, message: &str) -> HqlError {
+        let found = match self.peek() {
+            Tok::Ident(name) => format!("`{name}`"),
+            Tok::Quoted(name) => format!("`\"{name}\"`"),
+            Tok::Str(text) => format!("`'{text}'`"),
+            Tok::Int(n) => format!("`{n}`"),
+            Tok::Float(f) => format!("`{f}`"),
+            Tok::Param(name) => format!("`${name}`"),
+            Tok::Sym(sym) => format!("`{sym}`"),
+            Tok::Eof => "the end of the script".to_string(),
+        };
+        super::lexer::error(self.src, self.pos(), &format!("{message}, found {found}"))
+    }
+
+    /// One statement.
+    fn statement(&mut self) -> Result<Stmt, HqlError> {
+        if self.eat_keyword("SELECT") {
+            return Ok(Stmt::Select(self.select()?));
+        }
+        Err(self.error("this phase ships the `SELECT` command only"))
+    }
+
+    /// A `SELECT` command.
+    fn select(&mut self) -> Result<Select, HqlError> {
+        let projection = self.projection()?;
+        self.expect_keyword("FROM")?;
+        let collection = self.collection_path()?;
+        let filter = if self.eat_keyword("WHERE") {
+            Some(self.boolean()?)
+        } else {
+            None
+        };
+        let order_by = if self.eat_keyword("ORDER") {
+            self.expect_keyword("BY")?;
+            self.order_items()?
+        } else {
+            Vec::new()
+        };
+        let limit = if self.eat_keyword("LIMIT") {
+            Some(self.integer()?)
+        } else {
+            None
+        };
+        let offset = if self.eat_keyword("OFFSET") {
+            Some(self.integer()?)
+        } else {
+            None
+        };
+        let cursor = if self.eat_keyword("CURSOR") {
+            self.cursor_bounds()?
+        } else {
+            Vec::new()
+        };
+        Ok(Select {
+            projection,
+            collection,
+            filter,
+            order_by,
+            limit,
+            offset,
+            cursor,
+        })
+    }
+
+    /// The projection: `*` or the named columns.
+    fn projection(&mut self) -> Result<Projection, HqlError> {
+        if self.eat_sym("*") {
+            return Ok(Projection::All);
+        }
+        let mut items = Vec::new();
+        loop {
+            let path = self.path()?;
+            if matches!(self.peek(), Tok::Sym("*") | Tok::Sym("+") | Tok::Sym("-") | Tok::Sym("/")) {
+                return Err(self.error(
+                    "an expression in a projection is not supported yet - this phase projects a field",
+                ));
+            }
+            let alias = if self.eat_keyword("AS") {
+                Some(self.identifier()?)
+            } else {
+                None
+            };
+            items.push(SelectItem {
+                expr: Expr::Path(path),
+                alias,
+            });
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        Ok(Projection::Items(items))
+    }
+
+    /// The collection path.
+    fn collection_path(&mut self) -> Result<CollectionPath, HqlError> {
+        if let Tok::Quoted(name) = self.peek().clone() {
+            self.pos += 1;
+            return Ok(CollectionPath {
+                segments: vec![name],
+                quoted: true,
+            });
+        }
+        let mut segments = vec![self.identifier()?];
+        while self.eat_sym("/") {
+            segments.push(self.identifier()?);
+        }
+        Ok(CollectionPath {
+            segments,
+            quoted: false,
+        })
+    }
+
+    /// A boolean expression.
+    fn boolean(&mut self) -> Result<BoolExpr, HqlError> {
+        let mut left = self.conjunction()?;
+        while self.eat_keyword("OR") {
+            let right = self.conjunction()?;
+            left = BoolExpr::Or(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    /// A conjunction.
+    fn conjunction(&mut self) -> Result<BoolExpr, HqlError> {
+        let mut left = self.negation()?;
+        while self.eat_keyword("AND") {
+            let right = self.negation()?;
+            left = BoolExpr::And(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    /// A negation.
+    fn negation(&mut self) -> Result<BoolExpr, HqlError> {
+        if self.eat_keyword("NOT") {
+            let inner = self.negation()?;
+            return Ok(BoolExpr::Not(Box::new(inner)));
+        }
+        self.primary()
+    }
+
+    /// A primary boolean expression.
+    fn primary(&mut self) -> Result<BoolExpr, HqlError> {
+        if self.eat_sym("(") {
+            let inner = self.boolean()?;
+            self.expect_sym(")")?;
+            return Ok(inner);
+        }
+        Ok(BoolExpr::Predicate(self.predicate()?))
+    }
+
+    /// A predicate over a field.
+    fn predicate(&mut self) -> Result<Predicate, HqlError> {
+        let path = self.path()?;
+        if self.eat_keyword("IN") {
+            let values = self.value_list()?;
+            return Ok(Predicate::In {
+                path,
+                values,
+                negated: false,
+            });
+        }
+        if self.at_keyword("NOT") && self.at_keyword_ahead(1, "IN") {
+            self.pos += 2;
+            let values = self.value_list()?;
+            return Ok(Predicate::In {
+                path,
+                values,
+                negated: true,
+            });
+        }
+        if self.eat_keyword("BETWEEN") {
+            let lo = self.value()?;
+            self.expect_keyword("AND")?;
+            let hi = self.value()?;
+            return Ok(Predicate::Between { path, lo, hi });
+        }
+        if self.eat_keyword("LIKE") {
+            let pattern = self.value()?;
+            return Ok(Predicate::Like { path, pattern });
+        }
+        if self.eat_keyword("EXISTS") {
+            return Ok(Predicate::Exists { path });
+        }
+        if self.eat_keyword("IS") {
+            let negated = self.eat_keyword("NOT");
+            self.expect_keyword("NULL")?;
+            return Ok(Predicate::IsNull { path, negated });
+        }
+        if self.eat_keyword("ANY") {
+            if self.eat_keyword("OF") {
+                let values = self.value_list()?;
+                return Ok(Predicate::ArrayAnyOf { path, values });
+            }
+            self.expect_sym("(")?;
+            let mut filters = Vec::new();
+            if !self.eat_sym(")") {
+                loop {
+                    filters.push(self.predicate()?);
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                }
+                self.expect_sym(")")?;
+            }
+            if filters.is_empty() {
+                // The clause would be vacuously true and match every doc.
+                return Err(self.error("an elemMatch clause needs at least one predicate"));
+            }
+            return Ok(Predicate::ElemMatch { path, filters });
+        }
+        if self.eat_keyword("ALL") {
+            if self.eat_keyword("OF") {
+                let values = self.value_list()?;
+                return Ok(Predicate::ArrayAllOf { path, values });
+            }
+            self.expect_keyword("WHERE")?;
+            let op = self.compare_op()?;
+            let value = self.value()?;
+            return Ok(Predicate::ArrayAll { path, op, value });
+        }
+        if self.eat_keyword("CONTAINS") {
+            let value = self.value()?;
+            return Ok(Predicate::Compare {
+                path,
+                op: CompareOp::Contains,
+                value,
+            });
+        }
+        if self.eat_keyword("STARTS") {
+            self.expect_keyword("WITH")?;
+            let value = self.value()?;
+            return Ok(Predicate::Compare {
+                path,
+                op: CompareOp::StartsWith,
+                value,
+            });
+        }
+        if self.eat_keyword("ENDS") {
+            self.expect_keyword("WITH")?;
+            let value = self.value()?;
+            return Ok(Predicate::Compare {
+                path,
+                op: CompareOp::EndsWith,
+                value,
+            });
+        }
+        let op = self.compare_op()?;
+        let value = self.value()?;
+        Ok(Predicate::Compare { path, op, value })
+    }
+
+    /// A comparison operator.
+    fn compare_op(&mut self) -> Result<CompareOp, HqlError> {
+        let op = match self.peek() {
+            Tok::Sym("=") | Tok::Sym("==") => CompareOp::Eq,
+            Tok::Sym("!=") | Tok::Sym("<>") => CompareOp::Ne,
+            Tok::Sym(">") => CompareOp::Gt,
+            Tok::Sym(">=") => CompareOp::Gte,
+            Tok::Sym("<") => CompareOp::Lt,
+            Tok::Sym("<=") => CompareOp::Lte,
+            _ => return Err(self.error("expected a comparison operator")),
+        };
+        self.pos += 1;
+        Ok(op)
+    }
+
+    /// A dotted field path.
+    fn path(&mut self) -> Result<String, HqlError> {
+        let mut segments = vec![self.identifier()?];
+        while self.eat_sym(".") {
+            segments.push(self.identifier()?);
+        }
+        Ok(segments.join("."))
+    }
+
+    /// An identifier - bare or quoted.
+    fn identifier(&mut self) -> Result<String, HqlError> {
+        match self.peek().clone() {
+            Tok::Ident(name) => {
+                self.pos += 1;
+                Ok(name)
+            }
+            Tok::Quoted(name) => {
+                self.pos += 1;
+                Ok(name)
+            }
+            _ => Err(self.error("expected an identifier")),
+        }
+    }
+
+    /// A value: a literal or a parameter.
+    fn value(&mut self) -> Result<Expr, HqlError> {
+        match self.peek().clone() {
+            Tok::Int(n) => {
+                self.pos += 1;
+                Ok(Expr::Literal(crate::document::value::Value::Int(n)))
+            }
+            Tok::Float(f) => {
+                self.pos += 1;
+                Ok(Expr::Literal(crate::document::value::Value::Float(f)))
+            }
+            Tok::Str(text) => {
+                self.pos += 1;
+                Ok(Expr::Literal(crate::document::value::Value::String(text)))
+            }
+            Tok::Param(name) => {
+                self.pos += 1;
+                Ok(Expr::Param(name))
+            }
+            Tok::Ident(name) => {
+                let literal = if name.eq_ignore_ascii_case("TRUE") {
+                    Some(crate::document::value::Value::Bool(true))
+                } else if name.eq_ignore_ascii_case("FALSE") {
+                    Some(crate::document::value::Value::Bool(false))
+                } else if name.eq_ignore_ascii_case("NULL") {
+                    Some(crate::document::value::Value::Null)
+                } else {
+                    None
+                };
+                match literal {
+                    Some(value) => {
+                        self.pos += 1;
+                        Ok(Expr::Literal(value))
+                    }
+                    None => Err(self.error("expected a literal or a parameter")),
+                }
+            }
+            _ => Err(self.error("expected a literal or a parameter")),
+        }
+    }
+
+    /// A parenthesised list of values.
+    fn value_list(&mut self) -> Result<Vec<Expr>, HqlError> {
+        self.expect_sym("(")?;
+        let mut values = Vec::new();
+        if !self.eat_sym(")") {
+            loop {
+                values.push(self.value()?);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.expect_sym(")")?;
+        }
+        Ok(values)
+    }
+
+    /// The `ORDER BY` keys.
+    fn order_items(&mut self) -> Result<Vec<OrderItem>, HqlError> {
+        let mut items = Vec::new();
+        loop {
+            let path = self.path()?;
+            let ascending = if self.eat_keyword("DESC") {
+                false
+            } else {
+                self.eat_keyword("ASC");
+                true
+            };
+            items.push(OrderItem { path, ascending });
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        Ok(items)
+    }
+
+    /// The cursor bounds.
+    fn cursor_bounds(&mut self) -> Result<Vec<CursorBound>, HqlError> {
+        let mut bounds = Vec::new();
+        loop {
+            let bound = if self.eat_keyword("AT") {
+                CursorBound::At(self.value_list()?)
+            } else if self.eat_keyword("AFTER") {
+                CursorBound::After(self.value_list()?)
+            } else if self.eat_keyword("BEFORE") {
+                CursorBound::Before(self.value_list()?)
+            } else if self.eat_keyword("TO") {
+                CursorBound::To(self.value_list()?)
+            } else {
+                return Err(self.error("expected a cursor bound: AT, AFTER, BEFORE or TO"));
+            };
+            bounds.push(bound);
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        Ok(bounds)
+    }
+
+    /// A non-negative integer.
+    fn integer(&mut self) -> Result<usize, HqlError> {
+        match self.peek().clone() {
+            Tok::Int(n) if n >= 0 => {
+                self.pos += 1;
+                Ok(n as usize)
+            }
+            Tok::Int(_) => Err(self.error("expected a non-negative integer")),
+            _ => Err(self.error("expected a non-negative integer")),
+        }
+    }
+}
