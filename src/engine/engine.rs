@@ -831,6 +831,15 @@ fn version_bucket(doc_id: &str) -> usize {
     (fxhash::hash64(doc_id) % 32) as usize
 }
 
+/// The projected fields as the `(String, Value)` pairs the query path
+/// returns - the interned field names become owned strings.
+fn projected_pairs(fields: Vec<(Arc<str>, Value)>) -> Vec<(String, Value)> {
+    fields
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value))
+        .collect()
+}
+
 /// Set the version slot of one (collection, doc id) pair (#136).
 ///
 /// The slot of an id that already lives in another collection splits
@@ -3812,6 +3821,71 @@ impl Hako {
             return Ok(None);
         }
         Ok(Some(out))
+    }
+
+    /// Point read with a projection: decode **only** the requested fields.
+    ///
+    /// The generic projected point read: the stored bytes are decoded with
+    /// the projection, so the engine touches only the wanted fields. The
+    /// returned fields are the **top-level** names with the requested
+    /// sub-paths pruned - the same shape the query path's projection
+    /// returns.
+    ///
+    /// A blob-backed row falls back to the full decode + resolve, exactly
+    /// like [`Self::get_json`], so the values keep `get`'s contract. An
+    /// empty projection answers the whole document.
+    ///
+    /// `None` means missing or soft-deleted - the same as [`Self::get`].
+    pub fn get_projected(
+        &self,
+        collection: &str,
+        doc_id: &str,
+        fields: &[String],
+    ) -> Result<Option<Vec<(String, Value)>>> {
+        if !self.allowed(collection, AccessOp::Get) {
+            return Err(self.deny(AccessOp::Get, collection, Some(doc_id)));
+        }
+        // The hot-cache path: the document is decoded already - project it.
+        if let Some(ver) = self.current_version_in(collection, doc_id) {
+            if let Some(cached) = self.probe_doc_cache(collection, doc_id, ver) {
+                return Ok(Some(projected_pairs(cached.project_fields(fields))));
+            }
+        }
+        // The read path never registers a new collection (#6): a name never
+        // written answers `None`, exactly like `get`.
+        let Some(shard) = self.try_get_shard_on_disk(collection)? else {
+            return Ok(None);
+        };
+        // ponytail: lock-wait sample (the same signal as `get`).
+        let t_lock = Instant::now();
+        let storage = shard.safe_read()?;
+        LOCK_STATS.read_wait_ns.fetch_add(t_lock.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        LOCK_STATS.read_acqs.fetch_add(1, Ordering::Relaxed);
+        let Some(bytes) = storage.get_shared(doc_id)? else {
+            return Ok(None);
+        };
+        if self.config.enable_audit_log {
+            self.record_audit(AuditEntry {
+                op: AccessOp::Get,
+                collection: collection.into(),
+                doc_id: Some(doc_id.into()),
+                ok: true,
+            });
+        }
+        let Some(view) = crate::document::hako_doc::DocView::new(bytes) else {
+            return Ok(None);
+        };
+        if view.has_blob_links() {
+            let Some(mut doc) = view.to_owned_doc() else {
+                return Ok(None);
+            };
+            self.resolve_document_blobs(&mut doc, collection)?;
+            return Ok(Some(projected_pairs(doc.project_fields(fields))));
+        }
+        let Some(doc) = HakoDoc::decode_projected(view.as_bytes(), fields) else {
+            return Ok(None);
+        };
+        Ok(Some(projected_pairs(doc.fields)))
     }
 
     /// Insert or replace a whole document under `id`.

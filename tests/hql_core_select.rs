@@ -633,25 +633,22 @@ fn the_elem_match_in_an_or_group_is_refused() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-#[test]
-fn the_point_read_is_refused_in_this_phase() {
-    let (db, dir) = fixture("point-read");
-    expect_plan_error(
-        &db,
-        "SELECT * FROM users/u1",
-        "the point read",
-    );
-    std::fs::remove_dir_all(&dir).ok();
-}
+// The point read landed with the point-read phase (#630) - its tests are in
+// `hql_point_read.rs`.
 
 #[test]
 fn the_three_segment_path_is_refused() {
     let (db, dir) = fixture("three-segments");
-    expect_plan_error(
-        &db,
-        "SELECT * FROM users/u1/orders",
-        "is not a collection",
-    );
+    let error = db
+        .hql("SELECT * FROM users/u1/orders", &HqlParams::new())
+        .expect_err("the statement must be refused");
+    match error {
+        HqlError::Parse { message, .. } => assert!(
+            message.contains("at most two segments"),
+            "the message must name the refusal: {message}"
+        ),
+        other => panic!("expected a parse error, got {other:?}"),
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
 

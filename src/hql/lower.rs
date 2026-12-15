@@ -17,10 +17,21 @@ use super::{HqlError, HqlParams};
 /// A lowered statement: the engine's query and the output plan.
 #[derive(Debug, Clone)]
 pub struct Lowered {
-    /// The engine's query.
+    /// The engine's query - the collection path's plan.
     pub query: Query,
+    /// The point read, when the statement is one (`FROM collection/id`).
+    pub point_read: Option<PointRead>,
     /// The output columns of the statement.
     pub projection: ProjectionPlan,
+}
+
+/// A lowered point read - the document id in a collection.
+#[derive(Debug, Clone)]
+pub struct PointRead {
+    /// The collection.
+    pub collection: String,
+    /// The document's id.
+    pub doc_id: String,
 }
 
 /// The output plan of a `SELECT`.
@@ -50,8 +61,27 @@ pub fn lower(stmt: &Stmt, params: &HqlParams) -> Result<Lowered, HqlError> {
 
 /// Lower a `SELECT`.
 fn lower_select(select: &Select, params: &HqlParams) -> Result<Lowered, HqlError> {
-    let collection = lower_collection(&select.collection)?;
+    let (collection, point_read) = lower_target(&select.collection)?;
     let mut query = Query::new(&collection);
+    // A point read reads ONE document by id: the filtered path is the query
+    // path (`FROM users`) - the engine has no id-filtered query to lower to.
+    if point_read.is_some() {
+        if select.filter.is_some() {
+            return Err(plan_error(
+                "a point read cannot carry a `WHERE` - the filtered path is the query path (`FROM users`)",
+            ));
+        }
+        if !select.order_by.is_empty() {
+            return Err(plan_error(
+                "a point read cannot carry an `ORDER BY` - it reads one document",
+            ));
+        }
+        if !select.cursor.is_empty() {
+            return Err(plan_error(
+                "a point read cannot carry a cursor - it reads one document",
+            ));
+        }
+    }
     if let Some(filter) = &select.filter {
         lower_bool(filter, params, &mut query)?;
     }
@@ -103,20 +133,29 @@ fn lower_select(select: &Select, params: &HqlParams) -> Result<Lowered, HqlError
     query.projection = referenced_paths(&columns);
     Ok(Lowered {
         query,
+        point_read,
         projection: ProjectionPlan { all, columns },
     })
 }
 
-/// The collection name (the path model of the study §5).
-fn lower_collection(path: &CollectionPath) -> Result<String, HqlError> {
+/// Lower the collection path: the collection, or the point read (the path
+/// model of the study §5).
+fn lower_target(path: &CollectionPath) -> Result<(String, Option<PointRead>), HqlError> {
     if path.quoted {
-        return Ok(path.segments.join("/"));
+        // A quoted identifier names a collection literally - the derived
+        // names of the storage model.
+        return Ok((path.segments.join("/"), None));
     }
     match path.segments.len() {
-        1 => Ok(path.segments[0].clone()),
-        2 => Err(plan_error(
-            "the point read (`FROM collection/id`) is not part of this phase - it lands with the projection pushdown",
-        )),
+        1 => Ok((path.segments[0].clone(), None)),
+        2 => {
+            let collection = path.segments[0].clone();
+            let doc_id = path.segments[1].clone();
+            Ok((
+                collection.clone(),
+                Some(PointRead { collection, doc_id }),
+            ))
+        }
         _ => Err(plan_error(&format!(
             "the path `{}` is not a collection - quote the collection name",
             path.segments.join("/")

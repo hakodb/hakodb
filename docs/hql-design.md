@@ -416,7 +416,7 @@ and the language that does not expose them is the poorer one.
 | `SELECT * FROM c [WHERE ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...] [CURSOR ...]` | `Hako::query(Query)` |
 | `SELECT a, b FROM c ...` | `Hako::query_projected(Query, &["a","b"])` + HQL's evaluator |
 | `SELECT * FROM c/id` | `Hako::get(c, id)` (the point read) |
-| `SELECT a, b FROM c/id` | the projected point read (`Hako::get` + the projection, or the projected read path - Phase 4 decides the exact call, and proves the pushdown) |
+| `SELECT a, b FROM c/id` | the projected point read: `Hako::get_projected(c, id, &["a","b"])` + HQL's evaluator - the engine decodes only the wanted fields (the pushdown, Phase 4) |
 | `SELECT COUNT(*), SUM(x) FROM c [WHERE ...]` | `Hako::execute_aggregation(Query)` |
 | `SELECT dept, COUNT(*) FROM c GROUP BY dept` | `Hako::execute_grouped_aggregation(Query)` |
 | `INSERT INTO c ID 'u1' VALUES {...}` | `Hako::put(c, "u1", doc)` - the engine's insert **always** takes the document id (there is no id generation in the engine), so the language takes it explicitly; the id may be a parameter (`ID $id`) |
@@ -438,6 +438,13 @@ affect 0 documents** for an `Eq`/`In` filter on an **unindexed** field
 (#584). HQL inherits that behaviour until the bug is fixed, so Phase 6
 (the mutations) is blocked on #584 - and the fix ships on its own PR with
 its own measurement (a wrong-result fix never rides a feature PR).
+
+**The point read's refusals (Phase 4).** A point read answers **one**
+document by id, so it cannot carry a `WHERE`, an `ORDER BY` or a cursor:
+the filtered path is the query path (`FROM users`), and the engine has no
+id-filtered query to lower to. The `WHERE`'s boolean shape over a single
+document is the follow-up engine issue below (the boolean expression
+tree), not a phase special. The `LIMIT`/`OFFSET` apply to the one row.
 
 **The `ORDER BY` + `GROUP BY` shape:** the grouped aggregation answers
 from the index's posting lists when the group field is indexed (the
