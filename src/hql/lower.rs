@@ -241,15 +241,13 @@ fn lower_traverse(traverse: &Traverse, params: &HqlParams) -> Result<Lowered, Hq
     if let Some(filter) = &traverse.filter {
         lower_bool(filter, params, &mut query)?;
     }
-    // The engine's traverse scan answers **one conjunction**: the negated
-    // groups and the elemMatch clauses are dropped there (#641 - the fix
-    // ships on its own PR), and an OR group makes the planner refuse the
-    // traverse plan. HQL refuses the shapes rather than answer the wrong
-    // rows.
-    if !query.or_groups.is_empty() || !query.not_groups.is_empty() || !query.elem_match.is_empty()
-    {
+    // The engine's traverse scan answers **one conjunction**: it applies the
+    // negated groups and the elemMatch clauses (the engine's fix, #641),
+    // but the planner refuses the traverse plan for an OR group. HQL
+    // refuses that shape rather than answer the wrong rows.
+    if !query.or_groups.is_empty() {
         return Err(plan_error(
-            "the traverse scan answers one conjunction - an OR group, a negated group and an elemMatch clause are not supported",
+            "the traverse scan answers one conjunction - an OR group is not supported",
         ));
     }
     for item in &traverse.order_by {

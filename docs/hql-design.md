@@ -487,11 +487,11 @@ need **no new engine capability** - each one is an existing call:
   values follow), a non-numeric member is a parse error, and a dimension
   mismatch is the engine's hard error (a runtime error, never a silent
   truncation);
-* the **`TRAVERSE`'s `WHERE` is one conjunction** - the engine's traverse
-  scan drops the negated groups and the elemMatch clauses (#641 - the fix
-  ships on its own PR, a wrong-result fix never rides a feature PR) and
-  the planner refuses the traverse plan for an OR group. HQL **refuses**
-  those three shapes with a plan error rather than answer the wrong rows;
+* the **`TRAVERSE`'s `WHERE` is one conjunction** - the traverse scan
+  applies the negated groups and the elemMatch clauses (the engine's fix,
+  #641 - a wrong-result fix that shipped on its own PR), but the planner
+  refuses the traverse plan for an OR group. HQL **refuses** that shape
+  with a plan error rather than answer the wrong rows;
 * an **unindexed** vector field answers **no rows** (the engine's
   fail-closed behaviour). An incoming `TRAVERSE` without the reverse state
   answers **no rows** too (the query path's fail-closed rule), while the
