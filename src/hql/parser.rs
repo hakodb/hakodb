@@ -141,7 +141,21 @@ impl<'a> Parser<'a> {
         if self.eat_keyword("SELECT") {
             return Ok(Stmt::Select(self.select()?));
         }
-        Err(self.error("this phase ships the `SELECT` command only"))
+        if self.eat_keyword("TRAVERSE") {
+            return Ok(Stmt::Traverse(self.traverse()?));
+        }
+        if self.eat_keyword("MATCH") {
+            return Ok(Stmt::Match(self.match_command()?));
+        }
+        if self.eat_keyword("NEAR") {
+            return Ok(Stmt::Near(self.near()?));
+        }
+        if self.eat_keyword("HYBRID") {
+            return Ok(Stmt::Hybrid(self.hybrid()?));
+        }
+        Err(self.error(
+            "unknown command - the commands are `SELECT`, `TRAVERSE`, `MATCH`, `NEAR` and `HYBRID`",
+        ))
     }
 
     /// A `SELECT` command.
@@ -184,6 +198,217 @@ impl<'a> Parser<'a> {
             offset,
             cursor,
         })
+    }
+
+    /// A `TRAVERSE` command - the reachable set over the query path.
+    fn traverse(&mut self) -> Result<Traverse, HqlError> {
+        self.expect_keyword("FROM")?;
+        let anchor = self.anchor_path("TRAVERSE")?;
+        let mut edge = None;
+        let mut via = None;
+        let mut depth = None;
+        let mut direction = Direction::Outgoing;
+        loop {
+            if self.eat_keyword("EDGE") {
+                edge = Some(self.identifier()?);
+                continue;
+            }
+            if self.eat_keyword("VIA") {
+                via = Some(self.identifier()?);
+                continue;
+            }
+            if self.eat_keyword("DEPTH") {
+                depth = Some(self.integer()?);
+                continue;
+            }
+            if self.eat_keyword("DIR") {
+                direction = self.direction()?;
+                continue;
+            }
+            break;
+        }
+        let filter = if self.eat_keyword("WHERE") {
+            Some(self.boolean()?)
+        } else {
+            None
+        };
+        let order_by = if self.eat_keyword("ORDER") {
+            self.expect_keyword("BY")?;
+            self.order_items()?
+        } else {
+            Vec::new()
+        };
+        let limit = if self.eat_keyword("LIMIT") {
+            Some(self.integer()?)
+        } else {
+            None
+        };
+        Ok(Traverse {
+            anchor,
+            edge,
+            via,
+            depth,
+            direction,
+            filter,
+            order_by,
+            limit,
+        })
+    }
+
+    /// A `MATCH` command - the node walk with the paths.
+    ///
+    /// The spelling is `MATCH collection/id` - the anchor is the command's
+    /// subject, so there is no `FROM` (the study §3).
+    fn match_command(&mut self) -> Result<Match, HqlError> {
+        let anchor = self.anchor_path("MATCH")?;
+        let mut via = None;
+        let mut depth = None;
+        let mut limit = None;
+        loop {
+            if self.eat_keyword("VIA") {
+                via = Some(self.identifier()?);
+                continue;
+            }
+            if self.eat_keyword("DEPTH") {
+                depth = Some(self.integer()?);
+                continue;
+            }
+            if self.eat_keyword("LIMIT") {
+                limit = Some(self.integer()?);
+                continue;
+            }
+            break;
+        }
+        Ok(Match {
+            anchor,
+            via,
+            depth,
+            limit,
+        })
+    }
+
+    /// A `NEAR` command - the vector KNN.
+    fn near(&mut self) -> Result<Near, HqlError> {
+        let collection = self.identifier()?;
+        self.expect_keyword("FIELD")?;
+        let field = self.identifier()?;
+        self.expect_keyword("VECTOR")?;
+        let vector = self.vector()?;
+        if !self.eat_keyword("LIMIT") {
+            return Err(self.error("`NEAR` needs a `LIMIT` - the engine's `k` rides it"));
+        }
+        let k = self.integer()?;
+        Ok(Near {
+            collection,
+            field,
+            vector,
+            k,
+        })
+    }
+
+    /// A `HYBRID` command - the text + vector fusion.
+    ///
+    /// The spelling is `HYBRID c TEXT f 'q' VECTOR g VECTOR [...] LIMIT k`:
+    /// the first `VECTOR` names the **field**, the second one carries the
+    /// **query vector** (the study §3).
+    fn hybrid(&mut self) -> Result<Hybrid, HqlError> {
+        let collection = self.identifier()?;
+        self.expect_keyword("TEXT")?;
+        let text_field = self.identifier()?;
+        let text_query = self.factor()?;
+        self.expect_keyword("VECTOR")?;
+        let vector_field = self.identifier()?;
+        self.expect_keyword("VECTOR")?;
+        let vector = self.vector()?;
+        if !self.eat_keyword("LIMIT") {
+            return Err(self.error("`HYBRID` needs a `LIMIT` - the engine's `k` rides it"));
+        }
+        let k = self.integer()?;
+        Ok(Hybrid {
+            collection,
+            text_field,
+            text_query,
+            vector_field,
+            vector,
+            k,
+        })
+    }
+
+    /// The anchor of a walk - the collection and the document id.
+    fn anchor_path(&mut self, command: &str) -> Result<CollectionPath, HqlError> {
+        let path = self.collection_path()?;
+        if path.quoted || path.segments.len() != 2 {
+            return Err(self.error(&format!(
+                "a walk needs an anchor - `{command} collection/id`"
+            )));
+        }
+        Ok(path)
+    }
+
+    /// The walk's direction.
+    fn direction(&mut self) -> Result<Direction, HqlError> {
+        if self.eat_keyword("OUTGOING") {
+            return Ok(Direction::Outgoing);
+        }
+        if self.eat_keyword("INCOMING") {
+            return Ok(Direction::Incoming);
+        }
+        if self.eat_keyword("BOTH") {
+            return Ok(Direction::Both);
+        }
+        Err(self.error("the direction is `OUTGOING`, `INCOMING` or `BOTH`"))
+    }
+
+    /// The query vector - a bracketed list of constants or a parameter.
+    fn vector(&mut self) -> Result<VectorQuery, HqlError> {
+        if self.eat_sym("[") {
+            let mut items = Vec::new();
+            if !self.eat_sym("]") {
+                loop {
+                    items.push(self.vector_member()?);
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                }
+                self.expect_sym("]")?;
+            }
+            return Ok(VectorQuery::List(items));
+        }
+        if let Tok::Param(name) = self.peek().clone() {
+            self.pos += 1;
+            return Ok(VectorQuery::Param(name));
+        }
+        Err(self.error(
+            "the vector is a list of numbers - `VECTOR [0.1, 0.2]` - or a parameter",
+        ))
+    }
+
+    /// A vector member - a number.
+    ///
+    /// A literal that is not a number is a parse error. A path or a
+    /// parameter parses (the vector is a constant, and the lowering refuses
+    /// it with a plan error - the same rule the filter values follow).
+    fn vector_member(&mut self) -> Result<Expr, HqlError> {
+        let start = self.pos();
+        let expr = self.factor()?;
+        let number = |value: &crate::document::value::Value| {
+            matches!(
+                value,
+                crate::document::value::Value::Int(_) | crate::document::value::Value::Float(_)
+            )
+        };
+        match &expr {
+            Expr::Literal(value) if number(value) => Ok(expr),
+            Expr::Neg(inner) if matches!(inner.as_ref(), Expr::Literal(value) if number(value)) => {
+                Ok(expr)
+            }
+            Expr::Path(_) | Expr::Param(_) => Ok(expr),
+            _ => Err(super::lexer::error(
+                self.src,
+                start,
+                "a vector member is a number",
+            )),
+        }
     }
 
     /// The projection: `*` or the named columns.
