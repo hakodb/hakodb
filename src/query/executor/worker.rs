@@ -1265,6 +1265,14 @@ fn elem_match_pass(view: &HakoDocView, plan: &crate::query::plan::QueryPlan) -> 
         return true;
     }
     'clauses: for clause in &plan.elem_match {
+        // #651: an empty sub-filter list is refused at the admission
+        // boundary (the query entry points); the belt here matches
+        // NOTHING - never "every element vacuously holds all zero
+        // filters", which would match every document with a non-empty
+        // array.
+        if clause.filters.is_empty() {
+            return false;
+        }
         let Some(v) = view.get_path(&clause.field) else { return false };
         let Value::Array(items) = v else { return false };
         for elem in items {
