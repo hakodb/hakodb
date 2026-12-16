@@ -5218,7 +5218,7 @@ impl Hako {
             // set). The unordered shape keeps the cap: the BFS order IS
             // the answer.
             spec.limit = usize::MAX;
-        } else if !extra.is_empty() {
+        } else if !extra.is_empty() || !plan.not_groups.is_empty() || !plan.elem_match.is_empty() {
             // #494: the residual filters run AFTER the walk, so a cap
             // over the walk's CANDIDATES cuts the page short (most of
             // the candidates are then dropped) - and with an OFFSET the
@@ -5227,6 +5227,9 @@ impl Hako {
             // residual filter walks the whole set and cuts after the
             // filter (planner.rs: the limit is pushed into the scan
             // only when there is nothing to match).
+            // #641: the negated groups and the elemMatch clauses are
+            // residual filters too - they run after the walk as well, so
+            // the walk must not be capped before them.
             spec.limit = usize::MAX;
         } else if let Some(fetch) = plan.scan_limit {
             // scan_limit (limit+offset, planner-set) bounds the BFS fetch;
@@ -5262,6 +5265,17 @@ impl Hako {
                 }
             }
             if !pass {
+                continue;
+            }
+            // #641: the traverse scan used to DROP the query's negated
+            // groups and its elemMatch clauses - the walk answered the
+            // rows the filters should have removed (the other scans apply
+            // them in the executor's matcher, so the traverse path was the
+            // odd one out). The decoded lane: the walk hands the executor
+            // the decoded hits, not the raw bytes.
+            if !crate::query::executor::worker::not_groups_pass_decoded(&hit.doc, &hit.id, plan)
+                || !crate::query::executor::worker::elem_match_pass_decoded(&hit.doc, plan)
+            {
                 continue;
             }
             results.push((hit.id, hit.doc));

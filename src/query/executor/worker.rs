@@ -362,6 +362,167 @@ fn not_groups_pass(
         .all(|group| not_group_state(view, doc_id, group, blob_ctx) == Tri::False)
 }
 
+/// #641: the **negated** groups over a **decoded** document - the traverse
+/// path's shape (the graph walk hands the executor the decoded hits, not
+/// the raw bytes, so the raw-view lane above cannot run).
+///
+/// The rule is the raw path's rule, clause for clause: a value predicate
+/// over an absent field is UNKNOWN, a presence predicate is decided on an
+/// absent field, a duplicate field matches if ANY occurrence does, and
+/// the row matches iff EVERY NOT group's inner evaluation is FALSE.
+pub(crate) fn not_groups_pass_decoded(
+    doc: &HakoDoc,
+    doc_id: &str,
+    plan: &crate::query::plan::QueryPlan,
+) -> bool {
+    if plan.not_groups.is_empty() {
+        return true;
+    }
+    plan.not_groups
+        .iter()
+        .all(|group| not_group_state_decoded(doc, doc_id, group) == Tri::False)
+}
+
+/// The group's own logic decides how its members combine (the decoded
+/// lane's twin of `not_group_state`).
+fn not_group_state_decoded(
+    doc: &HakoDoc,
+    doc_id: &str,
+    group: &crate::query::filter::FilterGroup,
+) -> Tri {
+    use crate::query::filter::FilterLogic;
+    let mut unknown = false;
+    for f in &group.filters {
+        let state = not_filter_state_decoded(doc, doc_id, f);
+        match group.logic {
+            FilterLogic::And => match state {
+                // One FALSE decides the AND group.
+                Tri::False => return Tri::False,
+                Tri::Unknown => unknown = true,
+                Tri::True => {}
+            },
+            FilterLogic::Or => match state {
+                // One TRUE decides the OR group.
+                Tri::True => return Tri::True,
+                Tri::Unknown => unknown = true,
+                Tri::False => {}
+            },
+        }
+    }
+    if unknown {
+        Tri::Unknown
+    } else {
+        match group.logic {
+            FilterLogic::And => Tri::True,
+            FilterLogic::Or => Tri::False,
+        }
+    }
+}
+
+/// One predicate inside a NOT group, over the decoded document (the
+/// decoded lane's twin of `not_filter_state`).
+fn not_filter_state_decoded(
+    doc: &HakoDoc,
+    doc_id: &str,
+    f: &crate::query::filter::Filter,
+) -> Tri {
+    use crate::query::filter::compare_values;
+    // The metadata fields are always present.
+    if f.field == "id" {
+        return if matches_id_flexible(doc_id, &f.op, &f.value) {
+            Tri::True
+        } else {
+            Tri::False
+        };
+    }
+    if f.field == "_time" {
+        return if compare_values(&Value::Int(doc._time), &f.op, &f.value) {
+            Tri::True
+        } else {
+            Tri::False
+        };
+    }
+    // A dotted path: the document resolves it (Map-only descent).
+    if f.field.contains('.') {
+        return match doc.get_path(&f.field) {
+            Some(v) => {
+                if compare_values(v, &f.op, &f.value) {
+                    Tri::True
+                } else {
+                    Tri::False
+                }
+            }
+            None => absent_state(&f.op),
+        };
+    }
+    // A flat field: the decoded fields. A duplicate field matches if ANY
+    // occurrence does (the raw path's rule).
+    let mut seen = false;
+    for (key, value) in &doc.fields {
+        if key.as_ref() != f.field.as_str() {
+            continue;
+        }
+        seen = true;
+        // The presence predicates decide on the value alone.
+        match f.op {
+            Operator::Exists => return Tri::True,
+            Operator::IsNull => {
+                if matches!(value, Value::Null) {
+                    return Tri::True;
+                }
+            }
+            Operator::IsNotNull => {
+                if !matches!(value, Value::Null) {
+                    return Tri::True;
+                }
+            }
+            _ => {
+                // The ServerTimestamp placeholder (the raw lane's 0xC1):
+                // it carries no payload, so only the presence predicates
+                // can decide it - every value predicate is false.
+                if matches!(value, Value::ServerTimestamp) {
+                    continue;
+                }
+                if compare_values(value, &f.op, &f.value) {
+                    return Tri::True;
+                }
+            }
+        }
+    }
+    if seen { Tri::False } else { absent_state(&f.op) }
+}
+
+/// #641: the elemMatch clauses over a **decoded** document (the traverse
+/// path's shape). The rule is the raw path's rule: TRUE iff EVERY clause
+/// finds an array element holding all its sub-filters. Fail-closed: a
+/// missing stored field, a non-array value, a missing element path and
+/// an empty sub-filter list all match nothing.
+pub(crate) fn elem_match_pass_decoded(
+    doc: &HakoDoc,
+    plan: &crate::query::plan::QueryPlan,
+) -> bool {
+    use crate::query::filter::compare_values;
+    if plan.elem_match.is_empty() {
+        return true;
+    }
+    'clauses: for clause in &plan.elem_match {
+        let Some(v) = doc.get_path(&clause.field) else { return false };
+        let Value::Array(items) = v else { return false };
+        for elem in items {
+            if clause.filters.iter().all(|f| {
+                // Absent element path => the sub-filter fails (absent is
+                // never null); the element is just ineligible.
+                value_path(elem, &f.field)
+                    .is_some_and(|v| compare_values(v, &f.op, &f.value))
+            }) {
+                continue 'clauses;
+            }
+        }
+        return false;
+    }
+    true
+}
+
 /// The three-valued state of a predicate (or a group) inside a NOT.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tri {
