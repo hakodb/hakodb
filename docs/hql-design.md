@@ -74,7 +74,10 @@ select        = "SELECT" projection_list "FROM" path
 projection_list = "*" | select_item ( "," select_item )* ;
 select_item   = expression [ "AS" identifier ] ;
 
-path          = identifier ( "/" identifier )* ;      (* see §5 *)
+path          = identifier ( "/" identifier )* ;      (* see §5 - one segment is a
+                                                        collection, two are the point
+                                                        read, three or more are the
+                                                        nested collection path *)
 
 where_clause  = "WHERE" boolean ;
 group_clause  = "GROUP" "BY" path ( "," path )* ;
@@ -264,23 +267,31 @@ behaviour change**: every existing subcollection's data moves, and
 own migration story and its own measurement - it does not belong in a
 language round, and HQL v1 must not depend on it.
 
-Under (A), HQL addresses a collection in exactly two ways:
+Under (A), HQL addresses a collection in exactly these ways:
 
 | spelling | meaning |
 |---|---|
 | `FROM users` | the collection `users` |
 | `FROM users/u1` | the **point read**: the document `u1` in the collection `users` |
+| `FROM users/u1/orders` | the **nested collection** path: the collection named `users/u1/orders` - the **full** path |
 | `FROM "u1/orders"` | the collection `u1/orders` - a **quoted** identifier names a collection literally, including the model's derived names |
 
-And the **3- and 4-segment spellings are dropped**: `FROM users/u1/orders`
-is a **parse error**, not a silent alias for `"u1/orders"`. The reason is
-the collision: under (A) the path `users/u1/orders` and `carts/u1/orders`
-are the *same* collection, so a language that accepts the spelling would
-promise a distinction the engine does not have. The quoted form makes the
-**actual** collection name explicit, and a gateway that wants the parent
-collection in the name writes the parent collection's documents with the
-parent's own collection prefix (or the engine gets option (B) later, as
-its own issue).
+The **segment count decides**: one segment is a collection, two are the point
+read, three or more are the nested collection path - the same rule the
+engine's storage uses (a slash-name is one collection).
+
+The 3+-segment spelling stopped being a parse error when the **full-path
+nested family** landed in the engine (#637: `Hako::nested_collection` and its
+helpers). Under that family the nested collection's name **carries the parent
+collection** - `users/u1/orders` and `carts/u1/orders` are two different
+collections - so the spelling no longer promises a distinction the engine does
+not have; it names the collection that exists.
+
+**The legacy derivation is never re-interpreted**: `FROM users/u1/orders` is
+the full path, never the legacy `u1/orders`. The legacy derived collections
+are addressed by the **quoted** form (`FROM "u1/orders"`), which keeps
+working and never changes meaning - so the grammar never moves a consumer's
+data.
 
 **What happens to the data written under the other option:** nothing moves.
 Option (B) is a *future* storage issue; if it lands, the migration is its
@@ -427,6 +438,7 @@ and the language that does not expose them is the poorer one.
 | `SELECT a, b FROM c ...` | `Hako::query_projected(Query, &["a","b"])` + HQL's evaluator |
 | `SELECT * FROM c/id` | `Hako::get(c, id)` (the point read) |
 | `SELECT a, b FROM c/id` | the projected point read: `Hako::get_projected(c, id, &["a","b"])` + HQL's evaluator - the engine decodes only the wanted fields (the pushdown, Phase 4) |
+| `SELECT ... FROM c/p/s` | `Hako::query(Query)` over the collection named `c/p/s` - the **nested collection path** (the full path, the name the nested API builds) |
 | `SELECT COUNT(*), SUM(x) FROM c [WHERE ...]` | `Hako::execute_aggregation(Query)` |
 | `SELECT dept, COUNT(*) FROM c GROUP BY dept` | `Hako::execute_grouped_aggregation(Query)` |
 | `INSERT INTO c ID 'u1' VALUES {...}` | `Hako::put(c, "u1", doc)` - the engine's insert **always** takes the document id (there is no id generation in the engine), so the language takes it explicitly; the id may be a parameter (`ID $id`) |

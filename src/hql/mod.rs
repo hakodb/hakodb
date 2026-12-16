@@ -10,7 +10,7 @@
 //! # The command
 //!
 //! ```sql
-//! SELECT [ * | <expr> [AS <name>], ... ] FROM <collection>[/<id>]
+//! SELECT [ * | <expr> [AS <name>], ... ] FROM <collection>[/<id>[/<sub>...]]
 //!   [WHERE <boolean>]
 //!   [ORDER BY <field> [ASC|DESC], ...]
 //!   [LIMIT <n>] [OFFSET <n>]
@@ -35,8 +35,10 @@
 //!   cannot answer (two disjunctions, a conjunction inside an OR group) is
 //!   **refused with a plan error**, never silently re-associated;
 //! * the **path model is option (A)**: `FROM users` is a collection, `FROM
-//!   users/u1` is the **point read** of the document `u1`, a derived
-//!   collection name is quoted (`FROM "u1/orders"`), and the field paths are
+//!   users/u1` is the **point read** of the document `u1`, `FROM
+//!   users/u1/orders` is the **nested collection** path (the full path - the
+//!   name the nested API builds), a legacy derived collection name is quoted
+//!   (`FROM "u1/orders"`), and the field paths are
 //!   the engine's dotted paths (`profile.city`). A point read answers **one**
 //!   document (or none) and cannot carry a `WHERE`, an `ORDER BY` or a
 //!   cursor - the filtered path is the query path;
