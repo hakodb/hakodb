@@ -198,18 +198,17 @@ fn the_limit_and_the_offset_apply_to_the_one_row() {
 // ---------------------------------------------------------------- the refusals
 
 #[test]
-fn the_three_segment_path_is_a_parse_error() {
+fn the_three_segment_path_is_the_nested_collection_path() {
+    // The 3+-segment spelling is the **nested collection path** (#638),
+    // not a point read with a suffix - so it is not a parse error. The
+    // full behavior is in `hql_nested_path.rs`; here the spelling is
+    // accepted and addresses the collection of that name (which this
+    // fixture does not hold).
     let (db, dir) = fixture("three-segments");
-    let error = error_of(
-        &db,
-        "SELECT * FROM users/u1/orders",
-        &HqlParams::new(),
-    );
-    assert!(matches!(error, HqlError::Parse { .. }), "{error:?}");
-    assert!(
-        error.to_string().contains("at most two segments"),
-        "{error}"
-    );
+    let rows = db
+        .hql("SELECT * FROM users/u1/orders", &HqlParams::new())
+        .expect("the statement must be accepted");
+    assert!(rows.is_empty(), "the rows: {rows:?}");
     std::fs::remove_dir_all(&dir).ok();
 }
 

@@ -637,18 +637,16 @@ fn the_elem_match_in_an_or_group_is_refused() {
 // `hql_point_read.rs`.
 
 #[test]
-fn the_three_segment_path_is_refused() {
+fn the_three_segment_path_is_the_nested_collection_path() {
+    // The 3+-segment spelling is the **nested collection path** (#638) -
+    // it is not a parse error any more. The full behavior is in
+    // `hql_nested_path.rs`; here the spelling is accepted and addresses
+    // the collection of that name (which this fixture does not hold).
     let (db, dir) = fixture("three-segments");
-    let error = db
+    let rows = db
         .hql("SELECT * FROM users/u1/orders", &HqlParams::new())
-        .expect_err("the statement must be refused");
-    match error {
-        HqlError::Parse { message, .. } => assert!(
-            message.contains("at most two segments"),
-            "the message must name the refusal: {message}"
-        ),
-        other => panic!("expected a parse error, got {other:?}"),
-    }
+        .expect("the statement must be accepted");
+    assert!(rows.is_empty(), "the rows: {rows:?}");
     std::fs::remove_dir_all(&dir).ok();
 }
 

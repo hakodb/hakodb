@@ -390,8 +390,8 @@ fn traverse_dir(direction: Direction) -> TraverseDir {
     }
 }
 
-/// Lower the collection path: the collection, or the point read (the path
-/// model of the study §5).
+/// Lower the collection path: the collection, the point read or the nested
+/// collection path (the path model of the study §5).
 fn lower_target(path: &CollectionPath) -> Result<(String, Option<PointRead>), HqlError> {
     if path.quoted {
         // A quoted identifier names a collection literally - the derived
@@ -408,10 +408,11 @@ fn lower_target(path: &CollectionPath) -> Result<(String, Option<PointRead>), Hq
                 Some(PointRead { collection, doc_id }),
             ))
         }
-        _ => Err(plan_error(&format!(
-            "the path `{}` is not a collection - quote the collection name",
-            path.segments.join("/")
-        ))),
+        // The nested collection path: the **full** path
+        // `{parent}/{doc_id}/{subcollection}` - the name the nested API
+        // builds. The legacy derivation is never re-interpreted here: the
+        // path is the collection's name, as it is in the storage.
+        _ => Ok((path.segments.join("/"), None)),
     }
 }
 
