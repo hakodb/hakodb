@@ -2785,7 +2785,19 @@ fn hk_query_execute_inner(
         let engine = unsafe { &mut *engine };
         let query = unsafe { &*query };
 
-        let query_obj = query.query.clone();
+        hk_query_execute_query(engine, query.query.clone(), cancel)
+    })
+}
+
+/// The JSON egress over one engine query - the plain and the projected
+/// shapes (#647: the nested query mirror reuses it, so a projected nested
+/// query answers the projected rows exactly like `hk_query_execute`).
+fn hk_query_execute_query(
+    engine: &HK_Engine,
+    query_obj: Query,
+    cancel: Option<&CancelToken>,
+) -> *mut c_char {
+    safety_shield!(std::ptr::null_mut(), {
         let rows_res: Result<Vec<serde_json::Value>, String> = if query_obj.projection.is_empty() {
             engine
                 .db
@@ -7666,6 +7678,237 @@ pub extern "C" fn hk_engine_insert_subdoc(
             -1 // or ptr::null_mut() depending on function return type
         }
     }
+}
+
+// --- 3b. THE FULL-PATH NESTED FAMILY (#647) ---
+
+/// Read four C strings at once (the nested family's path).
+fn cstr4(
+    a: *const c_char,
+    b: *const c_char,
+    c: *const c_char,
+    d: *const c_char,
+) -> Result<(String, String, String, String), String> {
+    Ok((
+        cstr_to_string(a)?,
+        cstr_to_string(b)?,
+        cstr_to_string(c)?,
+        cstr_to_string(d)?,
+    ))
+}
+
+/// The canonical nested collection name: `{parent_collection}/{doc_id}/{subcollection}`.
+///
+/// The C mirror of [`crate::engine::Hako::nested_collection`]: the same
+/// segment validation (an empty segment or a segment carrying `/` is a
+/// loud error, never a malformed name). The builder needs no engine, but
+/// the handle keeps the `hk_engine_*` family shape.
+///
+/// Free with `hk_string_free`; NULL on failure (the reason is in the last
+/// error).
+#[no_mangle]
+pub extern "C" fn hk_engine_nested_collection(
+    _engine: *mut HK_Engine,
+    parent_collection: *const c_char,
+    doc_id: *const c_char,
+    subcollection: *const c_char,
+) -> *mut c_char {
+    safety_shield!(std::ptr::null_mut(), {
+        let parent = match cstr_to_string(parent_collection) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error_err(e);
+                return std::ptr::null_mut();
+            }
+        };
+        let id = match cstr_to_string(doc_id) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error_err(e);
+                return std::ptr::null_mut();
+            }
+        };
+        let sub = match cstr_to_string(subcollection) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error_err(e);
+                return std::ptr::null_mut();
+            }
+        };
+        match Hako::nested_collection(&parent, &id, &sub) {
+            Ok(name) => match CString::new(name) {
+                Ok(s) => {
+                    clear_last_error();
+                    s.into_raw()
+                }
+                Err(e) => {
+                    set_last_error_err(e.to_string());
+                    std::ptr::null_mut()
+                }
+            },
+            Err(e) => {
+                set_last_error_err(e);
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// Write a document into the nested collection of `doc_id`.
+///
+/// The C mirror of [`crate::engine::Hako::put_nested_document`]: the
+/// collection is the **full path** `{parent}/{doc_id}/{subcollection}`, so
+/// two parents never share a nested collection (the legacy
+/// `hk_engine_insert_subdoc` derives `{doc_id}/{subcollection}` and does).
+#[no_mangle]
+pub extern "C" fn hk_engine_put_nested_document(
+    engine: *mut HK_Engine,
+    parent_collection: *const c_char,
+    doc_id: *const c_char,
+    subcollection: *const c_char,
+    sub_id: *const c_char,
+    doc: *const HK_Doc,
+) -> i32 {
+    safety_shield!(-1, {
+        if engine.is_null() || doc.is_null() {
+            return set_last_error_err("null engine/doc handle");
+        }
+        let (parent, id, sub, sub_id) = match cstr4(parent_collection, doc_id, subcollection, sub_id) {
+            Ok(v) => v,
+            Err(e) => return set_last_error_err(e),
+        };
+        let engine = unsafe { &*engine };
+        let doc = unsafe { &*doc };
+        match engine
+            .db
+            .put_nested_document(&parent, &id, &sub, &sub_id, doc.hako())
+        {
+            Ok(_) => 0,
+            Err(e) => set_last_error_err(e),
+        }
+    })
+}
+
+/// Read a nested document.
+///
+/// The C mirror of [`crate::engine::Hako::get_nested_document`]: the
+/// missing document answers NULL, exactly like `hk_engine_get`. Free with
+/// `hk_doc_free`.
+#[no_mangle]
+pub extern "C" fn hk_engine_get_nested_document(
+    engine: *mut HK_Engine,
+    parent_collection: *const c_char,
+    doc_id: *const c_char,
+    subcollection: *const c_char,
+    sub_id: *const c_char,
+) -> *mut HK_Doc {
+    safety_shield!(std::ptr::null_mut(), {
+        if engine.is_null() {
+            set_last_error_err("null engine handle");
+            return ptr::null_mut();
+        }
+        let (parent, id, sub, sub_id) = match cstr4(parent_collection, doc_id, subcollection, sub_id) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error_err(e);
+                return std::ptr::null_mut();
+            }
+        };
+        let engine = unsafe { &*engine };
+        match engine.db.get_nested_document(&parent, &id, &sub, &sub_id) {
+            Ok(Some(doc)) => Box::into_raw(Box::new(HK_Doc {
+                id: sub_id,
+                doc: DocRef::Owned(doc),
+            })),
+            Ok(None) => std::ptr::null_mut(),
+            Err(e) => {
+                set_last_error_err(e);
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// Delete a nested document.
+///
+/// The C mirror of [`crate::engine::Hako::delete_nested_document`]: the
+/// soft delete, exactly like `hk_engine_delete`.
+#[no_mangle]
+pub extern "C" fn hk_engine_delete_nested_document(
+    engine: *mut HK_Engine,
+    parent_collection: *const c_char,
+    doc_id: *const c_char,
+    subcollection: *const c_char,
+    sub_id: *const c_char,
+) -> i32 {
+    safety_shield!(-1, {
+        if engine.is_null() {
+            return set_last_error_err("null engine handle");
+        }
+        let (parent, id, sub, sub_id) = match cstr4(parent_collection, doc_id, subcollection, sub_id) {
+            Ok(v) => v,
+            Err(e) => return set_last_error_err(e),
+        };
+        let engine = unsafe { &*engine };
+        match engine.db.delete_nested_document(&parent, &id, &sub, &sub_id) {
+            Ok(_) => 0,
+            Err(e) => set_last_error_err(e),
+        }
+    })
+}
+
+/// Query a nested collection.
+///
+/// The C mirror of [`crate::engine::Hako::query_nested`]: the engine's own
+/// query (the filters, the projection and the order are the engine's), over
+/// the full-path collection name. The JSON shape is the one
+/// `hk_query_execute` returns - free with `hk_string_free`.
+#[no_mangle]
+pub extern "C" fn hk_engine_query_nested(
+    engine: *mut HK_Engine,
+    parent_collection: *const c_char,
+    doc_id: *const c_char,
+    subcollection: *const c_char,
+    query: *const HK_Query,
+) -> *mut c_char {
+    safety_shield!(std::ptr::null_mut(), {
+        if engine.is_null() || query.is_null() {
+            set_last_error_err("null engine/query handle");
+            return std::ptr::null_mut();
+        }
+        let parent = match cstr_to_string(parent_collection) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error_err(e);
+                return std::ptr::null_mut();
+            }
+        };
+        let id = match cstr_to_string(doc_id) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error_err(e);
+                return std::ptr::null_mut();
+            }
+        };
+        let sub = match cstr_to_string(subcollection) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error_err(e);
+                return std::ptr::null_mut();
+            }
+        };
+        let engine = unsafe { &*engine };
+        let query = unsafe { &*query };
+        let mut query_obj = query.query.clone();
+        query_obj.collection = match Hako::nested_collection(&parent, &id, &sub) {
+            Ok(name) => name,
+            Err(e) => {
+                set_last_error_err(e);
+                return std::ptr::null_mut();
+            }
+        };
+        hk_query_execute_query(engine, query_obj, None)
+    })
 }
 
 // --- 4. DIAGNOSTICS & MAINTENANCE ---
