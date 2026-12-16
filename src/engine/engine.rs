@@ -5200,7 +5200,6 @@ impl Hako {
         plan: &crate::query::plan::QueryPlan,
         cancel: Option<&CancelToken>,
     ) -> Result<Vec<(String, HakoDoc)>> {
-        use crate::query::filter::compare_values;
         use crate::query::plan::ScanType;
         let (start_col, start_id, spec, extra) = match &plan.scan {
             ScanType::Traverse { start_col, start_id, spec, extra } => {
@@ -5236,6 +5235,24 @@ impl Hako {
             // fall back to the spec default when the planner left it open.
             spec.limit = fetch;
         }
+        // #650: the residual filters decide over the RAW bytes - the
+        // canonical lane (the matcher every other scan uses). The decoded
+        // document cannot tell a blob-backed String from an inline one
+        // (the blob store is type-erased raw bytes), so the decoded lane
+        // decided a `Binary` filter over a blob-backed field by the
+        // INFLATED type, while the sweep decides it by the FILTER's type
+        // (`blob_compare`): the two lanes answered different rows.
+        let has_filters = !extra.is_empty()
+            || !plan.not_groups.is_empty()
+            || !plan.elem_match.is_empty();
+        let blob_manager = if has_filters {
+            match self.try_get_shard_on_disk(&plan.collection)? {
+                Some(shard) => shard.read().unwrap().blob_manager.clone(),
+                None => None,
+            }
+        } else {
+            None
+        };
         let mut results: Vec<(String, HakoDoc)> = Vec::new();
         for hit in self.find_paths(&start_col, &start_id, &spec)? {
             if let Some(token) = cancel {
@@ -5244,39 +5261,20 @@ impl Hako {
             if hit.collection != plan.collection {
                 continue;
             }
-            let mut pass = true;
-            for f in extra.iter() {
-                // #497: a dotted filter names a NESTED value. The flat
-                // lookup found nothing, every hit's field read as
-                // absent and the filter rejected the whole walk. The
-                // decoded path's rule: descend into the Map, and an
-                // absent path fails the predicate closed.
-                match hit.doc.get_path(&f.field) {
-                    Some(v) => {
-                        if !compare_values(v, &f.op, &f.value) {
-                            pass = false;
-                            break;
-                        }
-                    }
-                    None => {
-                        pass = false;
-                        break;
-                    }
+            if has_filters {
+                // The walk hands the executor the DECODED hit; the matcher
+                // needs the stored bytes (the blob links intact).
+                let Some(bytes) = self.get_raw_bytes(&hit.collection, &hit.id)? else {
+                    continue;
+                };
+                if !crate::query::executor::worker::matches_filters_view(
+                    &hit.id,
+                    &bytes,
+                    plan,
+                    &mut crate::query::executor::worker::BlobCtx::new(blob_manager.as_ref()),
+                ) {
+                    continue;
                 }
-            }
-            if !pass {
-                continue;
-            }
-            // #641: the traverse scan used to DROP the query's negated
-            // groups and its elemMatch clauses - the walk answered the
-            // rows the filters should have removed (the other scans apply
-            // them in the executor's matcher, so the traverse path was the
-            // odd one out). The decoded lane: the walk hands the executor
-            // the decoded hits, not the raw bytes.
-            if !crate::query::executor::worker::not_groups_pass_decoded(&hit.doc, &hit.id, plan)
-                || !crate::query::executor::worker::elem_match_pass_decoded(&hit.doc, plan)
-            {
-                continue;
             }
             results.push((hit.id, hit.doc));
         }
