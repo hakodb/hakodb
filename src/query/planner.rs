@@ -657,6 +657,14 @@ impl QueryPlanner {
                     // serves the tag order (not the query's order) and
                     // its range bounds are tag-scoped too - the route
                     // must not serve such a field at all.
+                    //
+                    // #567: a blob-backed value is indexed under its link
+                    // (the offset), so this route's order is the OFFSET
+                    // order - but that is the BASE behaviour too (the sweep
+                    // sorts the link as well), and the wrong order is
+                    // #661's own bug. The route stays as it is: this fix
+                    // is about the FILTER claim, and changing the ORDER BY
+                    // plan here would change the row order of that lane.
                     if (covers_all || rejects_missing || Self::has_cursor_bounds(query))
                         && !index.has_mixed_numeric_keys()
                     {
@@ -1165,8 +1173,18 @@ impl QueryPlanner {
             }),
             Value::Float(_) => sec.map_or(no_claimer, |s| !s.has_noncanonical_numeric_string()),
             Value::String(s) if crate::query::filter::parse_bool_like(s).is_some() => {
-                sec.map_or(no_claimer, |s| !s.has_bool_key())
+                sec.map_or(no_claimer, |s| !s.has_bool_key() && !s.has_blob_key())
             }
+            // #567: a blob-backed value is indexed under its link (the
+            // offset), so the exact-key probe for the value's own type
+            // cannot see the row - while the sweep resolves the blob per
+            // the filter's type and does. The claim is not exhaustive.
+            // No secondary index: the claim holds (the old `true`) - only
+            // the blob-keyed index can hide the row.
+            Value::String(_) | Value::Binary(_) => match sec {
+                Some(s) => !s.has_blob_key(),
+                None => true,
+            },
             // #573: a Bool candidate reads as 0/1 against an Int, so a
             // stored `Int(0)`/`Int(1)` matches it - and the alternatives
             // union enumerates no numeric spelling for a Bool, so no
@@ -1390,8 +1408,13 @@ impl QueryPlanner {
         fn exact_risky(v: &Value) -> bool {
             // #573: a Bool candidate is risky too - the bool bridge
             // accepts the stored `Int(0)`/`Int(1)` rows.
-            matches!(v, Value::Int(_) | Value::Float(_) | Value::Bool(_))
-                || matches!(v, Value::String(s) if crate::query::filter::parse_bool_like(s).is_some())
+            // #567: a String/Binary candidate is risky over a blob-keyed
+            // index (the link key hides the row) - `claim_exhaustive` says
+            // so.
+            matches!(
+                v,
+                Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::String(_) | Value::Binary(_)
+            )
         }
         let check = |field: &str, op: &Operator, value: &Value| -> bool {
             match op {
