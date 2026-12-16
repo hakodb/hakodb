@@ -8,6 +8,7 @@ use hakodb::document::value::Value;
 use hakodb::engine::Hako;
 use hakodb::hql::{lower, parse, Command, HqlError, HqlParams, HqlRow};
 use hakodb::index::traverse::{TraverseDir, TraverseSpec};
+use hakodb::query::filter::{Filter, Operator};
 use hakodb::index::vector::{encode_f32s, Metric};
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -187,16 +188,74 @@ fn the_traverse_carries_the_where_the_order_and_the_limit() {
 #[test]
 fn the_traverse_refuses_the_shapes_the_scan_cannot_answer() {
     let (db, dir) = fixture("traverse-refuse");
-    // The negated group, the elemMatch and the OR group: the engine's
-    // traverse scan drops the first two (#641) and refuses the third.
-    for script in [
-        "TRAVERSE FROM users/u1 EDGE follows WHERE NOT active = TRUE",
-        "TRAVERSE FROM users/u1 EDGE follows WHERE tags ANY (tag = 'x')",
+    // The OR group: the planner refuses the traverse plan for it. The
+    // negated group and the elemMatch are applied by the scan (#641).
+    let error = error_of(
+        &db,
         "TRAVERSE FROM users/u1 EDGE follows WHERE active = TRUE OR age = 50",
-    ] {
-        let error = error_of(&db, script, &HqlParams::new());
-        assert!(matches!(error, HqlError::Plan { .. }), "{script}: {error:?}");
-    }
+        &HqlParams::new(),
+    );
+    assert!(matches!(error, HqlError::Plan { .. }), "{error:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The traverse scan applies the negated groups (#641): the walk answers
+/// the rows the negation keeps.
+#[test]
+fn the_traverse_applies_the_negated_group() {
+    let (db, dir) = fixture("traverse-not");
+    // The chain is u1 -> u2 -> u3; u2 is the only inactive user.
+    let hql = db
+        .hql(
+            "TRAVERSE FROM users/u1 EDGE follows DEPTH 3 WHERE NOT active = TRUE",
+            &HqlParams::new(),
+        )
+        .expect("hql");
+    assert_eq!(ids(&hql), vec!["u2"]);
+
+    // The same answer as the engine's own traverse query with the same
+    // negated group.
+    let engine = db
+        .collection("users")
+        .all()
+        .where_traverse("users", "u1", TraverseDir::Outgoing, Some("follows"), 3)
+        .where_not(vec![Filter {
+            field: "active".into(),
+            op: Operator::Eq,
+            value: Value::Bool(true),
+        }])
+        .get()
+        .expect("query");
+    let mut engine_ids: Vec<String> = engine.iter().map(|(id, _)| id.clone()).collect();
+    engine_ids.sort();
+    assert_eq!(engine_ids, vec!["u2".to_string()]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The traverse scan applies the elemMatch clauses (#641): the walk
+/// answers the rows whose array holds the element.
+#[test]
+fn the_traverse_applies_the_elem_match() {
+    let (db, dir) = fixture("traverse-elem");
+    // u3 carries the tag; u2 does not.
+    let mut tagged = user(None, true, 50);
+    tagged.insert(
+        "tags",
+        Value::Array(vec![Value::Map(vec![(
+            "tag".into(),
+            Value::String("x".into()),
+        )])]),
+    );
+    db.put("users", "u3", &tagged).expect("put");
+    assert!(db.await_quiescent(std::time::Duration::from_secs(60)));
+
+    let hql = db
+        .hql(
+            "TRAVERSE FROM users/u1 EDGE follows DEPTH 3 WHERE tags ANY (tag = 'x')",
+            &HqlParams::new(),
+        )
+        .expect("hql");
+    assert_eq!(ids(&hql), vec!["u3"]);
     std::fs::remove_dir_all(&dir).ok();
 }
 
