@@ -6465,7 +6465,7 @@ impl Hako {
     pub fn list_collections(&self) -> Result<Vec<String>> {
         let mut cols = Vec::new();
         let in_memory = self.collections_with_data_in_memory();
-        list_collection_tree(&self.root_path, "", 0, &mut cols, &in_memory);
+        collection_tree(&self.root_path, "", 0, &mut cols, CollectionWalk::Listing, &in_memory);
         cols.sort();
         cols.dedup();
         Ok(cols)
@@ -6603,22 +6603,36 @@ impl Hako {
     /// Sync is opt-out, not opt-in â€” `list_collections()` stays the
     /// user-visible listing with `_` hiding, but sync must never depend
     /// on naming conventions.
+    ///
+    /// The names are the **leaf** collection names - the full paths
+    /// (`u1/orders`, #644) - so a nested collection syncs under the name
+    /// the engine gives it. The withheld plane applies to the path: a
+    /// withheld ancestor withholds its nested collections too.
     pub fn sync_collections(&self) -> Result<Vec<String>> {
         let mut cols = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&self.root_path) {
-            for entry in entries.flatten() {
-                if let Ok(meta) = entry.metadata() {
-                    if meta.is_dir() {
-                        let name = entry.file_name().to_string_lossy().to_string();
-                        if name != "snapshots" && !self.is_sync_withheld(&name) {
-                            cols.push(name);
-                        }
-                    }
-                }
+        let in_memory = self.collections_with_data_in_memory();
+        collection_tree(&self.root_path, "", 0, &mut cols, CollectionWalk::Sync, &in_memory);
+        cols.retain(|col| !self.is_sync_withheld_path(col));
+        cols.sort();
+        cols.dedup();
+        Ok(cols)
+    }
+
+    /// The sync-withholding gate for a (possibly nested) collection path:
+    /// the full path, or any of its ancestors, withheld -> the nested
+    /// collection is withheld too (the parent's data does not leave the
+    /// device).
+    fn is_sync_withheld_path(&self, path: &str) -> bool {
+        let mut name = path;
+        loop {
+            if self.is_sync_withheld(name) {
+                return true;
+            }
+            match name.rfind('/') {
+                Some(idx) => name = &name[..idx],
+                None => return false,
             }
         }
-        cols.sort();
-        Ok(cols)
     }
 
     pub fn get_by_reference(&self, reference: &Value) -> Result<Option<HakoDoc>> {
@@ -11171,11 +11185,23 @@ format!("{}/{}", doc_id, subcollection)
 /// `u1/orders`) and is not reported - unless it holds data itself, so a
 /// real collection that has a nested collection under it (`posts` in
 /// `posts/abc/revisions`) stays visible.
-fn list_collection_tree(
+/// The walk's policy: the user-visible listing or the sync enumeration.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CollectionWalk {
+    /// The user-visible listing: the `_`-hidden directories and
+    /// `snapshots` are skipped.
+    Listing,
+    /// The sync enumeration: the `_`-hidden directories are included (the
+    /// internal collections sync too), `snapshots` is not.
+    Sync,
+}
+
+fn collection_tree(
     dir: &Path,
     prefix: &str,
     depth: usize,
     out: &mut Vec<String>,
+    walk: CollectionWalk,
     in_memory: &HashSet<String>,
 ) {
     if depth > MAX_TRAVERSE_DEPTH_CAP {
@@ -11191,7 +11217,7 @@ fn list_collection_tree(
         // is never descended into (no loop, no escape from the root).
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_dir() {
-            if name.starts_with('_') || name == "snapshots" {
+            if name == "snapshots" || (walk == CollectionWalk::Listing && name.starts_with('_')) {
                 continue;
             }
             children.push((entry.path(), name));
@@ -11209,7 +11235,7 @@ fn list_collection_tree(
         } else {
             format!("{prefix}/{name}")
         };
-        list_collection_tree(&path, &child_prefix, depth + 1, out, in_memory);
+        collection_tree(&path, &child_prefix, depth + 1, out, walk, in_memory);
     }
     // #655: a collection whose write is still in the write queue has not
     // reached the files yet - the file sizes alone would read it as an
