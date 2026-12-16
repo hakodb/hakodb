@@ -18,7 +18,7 @@ use crate::index::composite::definition::{CompositeIndexDefinition, SortDirectio
 use crate::index::manager::IndexManager;
 use crate::index::service::IndexingService;
 use crate::index::storage::index_storage::IndexStorage;
-use crate::index::traverse::TraverseSpec;
+use crate::index::traverse::{TraverseSpec, MAX_TRAVERSE_DEPTH_CAP};
 use crate::query::executor::executor::{ParallelQueryExecutor, MAX_GROUP_COUNT};
 use crate::query::join::{Join, JoinRow};
 use crate::query::plan_cache::PlanCache;
@@ -6429,21 +6429,27 @@ impl Hako {
         Ok(())
     }
 
+    /// The collection listing: the **leaf** collection names.
+    ///
+    /// A collection can live under a nested path (`u1/orders`, the shape
+    /// [`Self::put_subdocument`] derives), so the listing walks the
+    /// collection tree and reports the **full path** of every directory
+    /// that holds storage files (`wal.log` / `segment-l*.dat` /
+    /// `blobs.dat`). A directory that holds **only** sub-collections (no
+    /// data of its own) is an internal path segment, not a collection, and
+    /// is not reported - a collection that holds data stays visible even
+    /// when a nested collection lives under it (`posts` in
+    /// `posts/abc/revisions`). The internal directories (`_`-prefixed,
+    /// `snapshots`) stay excluded; the names come back sorted and
+    /// duplicate-free.
+    ///
+    /// The walk is bounded ([`MAX_TRAVERSE_DEPTH_CAP`] levels) and never
+    /// follows a symlink.
     pub fn list_collections(&self) -> Result<Vec<String>> {
         let mut cols = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&self.root_path) {
-            for entry in entries.flatten() {
-                if let Ok(meta) = entry.metadata() {
-                    if meta.is_dir() {
-                        let name = entry.file_name().to_string_lossy().to_string();
-                        if !name.starts_with('_') && name != "snapshots" {
-                            cols.push(name);
-                        }
-                    }
-                }
-            }
-        }
+        list_collection_tree(&self.root_path, "", 0, &mut cols);
         cols.sort();
+        cols.dedup();
         Ok(cols)
     }
 
@@ -11113,6 +11119,61 @@ pub(crate) fn resolve_doc_static(
 
 fn subcollection_prefix(_collection: &str, doc_id: &str, subcollection: &str) -> String {
 format!("{}/{}", doc_id, subcollection)
+}
+
+/// The collection-tree walk behind [`Hako::list_collections`].
+///
+/// A directory is a collection when it holds the storage engine's files
+/// (`wal.log`, `segment-l*.dat`, `blobs.dat`). A directory that holds
+/// **only** sub-collections is an internal path segment (`u1` in
+/// `u1/orders`) and is not reported - unless it holds data itself, so a
+/// real collection that has a nested collection under it (`posts` in
+/// `posts/abc/revisions`) stays visible.
+fn list_collection_tree(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<String>) {
+    if depth > MAX_TRAVERSE_DEPTH_CAP {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut has_storage = false;
+    let mut has_data = false;
+    let mut children = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        // `file_type` does not follow a symlink: a symlinked directory
+        // is never descended into (no loop, no escape from the root).
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            if name.starts_with('_') || name == "snapshots" {
+                continue;
+            }
+            children.push((entry.path(), name));
+        } else if ft.is_file() && is_collection_storage_file(&name) {
+            has_storage = true;
+            if entry.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                has_data = true;
+            }
+        }
+    }
+    let child_start = out.len();
+    for (path, name) in children {
+        let child_prefix = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        list_collection_tree(&path, &child_prefix, depth + 1, out);
+    }
+    if !prefix.is_empty() && has_storage && (out.len() == child_start || has_data) {
+        out.push(prefix.to_string());
+    }
+}
+
+/// The storage engine's per-collection files (`src/storage/engine.rs`):
+/// the WAL, the segments and the blob store.
+fn is_collection_storage_file(name: &str) -> bool {
+    name == "wal.log"
+        || name == "blobs.dat"
+        || (name.starts_with("segment-l") && name.ends_with(".dat"))
 }
 
 #[cfg(test)]
