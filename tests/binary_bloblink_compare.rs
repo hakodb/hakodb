@@ -214,9 +214,16 @@ fn string_filter_matches_blob_string() {
 
 /// Indexed plan actually taken: >50×worker_count rows so the planner's
 /// index heuristic engages (the 2-doc tests above ride the sweep). The
-/// mismatch shape must still not match the blob. The identical-bytes
-/// indexed shape is #567 (blob-backed index keys never match a Binary
-/// lookup) — deliberately not asserted here.
+/// mismatch shape must still not match the blob.
+///
+/// #567: the index here holds **one blob key** (the 1 MB document) next
+/// to the inline keys, so the index cannot claim the `Binary` filter -
+/// the exact-key probe is for the value's own type and the blob's link
+/// key hides the row - and the plan fails closed to the sweep. The
+/// answer is unchanged; the plan is the sweep.
+///
+/// The control (the same shape **without** the blob document) keeps the
+/// index plan: the index holds no blob key, so the claim holds.
 #[test]
 fn binary_filter_indexed_plan_matches() {
     let dir = tmp("blob-idxplan");
@@ -245,6 +252,47 @@ fn binary_filter_indexed_plan_matches() {
     let q = eq_token(Value::Binary(b"tok000123".to_vec()));
     let plan = db.explain(q.clone()).expect("explain");
     assert!(
+        !matches!(
+            plan.scan,
+            hakodb::query::plan::ScanType::SecondaryIndex { .. }
+                | hakodb::query::plan::ScanType::UnionIndex { .. }
+        ),
+        "an index that holds a blob key must not claim the filter, got {:?}",
+        plan.scan
+    );
+    assert_eq!(
+        ids(&db, q),
+        vec!["d0123"],
+        "the sweep must find the inline doc and not the blob"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The control: the same shape **without** the blob-backed document - the
+/// index holds no blob key, so the index plan is taken and the answer is
+/// the same.
+#[test]
+fn binary_filter_indexed_plan_without_a_blob_key() {
+    let dir = tmp("blob-idxplan-noblob");
+    let db = open_db(&dir);
+    let mut batch = Vec::new();
+    for i in 0..1000usize {
+        let mut d = HakoDoc::default();
+        d.insert("token", Value::Binary(format!("tok{i:06}").into_bytes()));
+        batch.push(hakodb::engine::BatchMutation::Put {
+            collection: "recs".into(),
+            doc_id: format!("d{i:04}"),
+            doc: d,
+        });
+    }
+    db.write_batch(batch).expect("seed");
+    db.create_index("recs", "token").expect("index");
+    quiesce(&db);
+
+    let q = eq_token(Value::Binary(b"tok000123".to_vec()));
+    let plan = db.explain(q.clone()).expect("explain");
+    assert!(
         matches!(
             plan.scan,
             hakodb::query::plan::ScanType::SecondaryIndex { .. }
@@ -256,7 +304,7 @@ fn binary_filter_indexed_plan_matches() {
     assert_eq!(
         ids(&db, q),
         vec!["d0123"],
-        "indexed Eq must find the inline doc and not the blob"
+        "indexed Eq must find the inline doc"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

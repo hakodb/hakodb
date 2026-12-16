@@ -76,6 +76,13 @@ pub struct SecondaryIndex {
     /// key can see them. Same derived/monotonic contract.
     #[serde(skip)]
     has_bridge_int_key: bool,
+    /// #567: any BlobLink key in this index? A blob-backed value is
+    /// indexed under its LINK (the offset), not under the value's own key,
+    /// so an exact-key probe for the value's type cannot see the row: the
+    /// sweep resolves the blob per the filter's type, the index cannot.
+    /// Same derived/monotonic contract.
+    #[serde(skip)]
+    has_blob_key: bool,
 }
 /// (#526 cross-type risk of one encoded key; #560 the numeric TYPE it
 /// carries): a Bool key (tag 1), or a String key (tag 4: len-prefixed
@@ -137,6 +144,7 @@ impl<'de> Deserialize<'de> for SecondaryIndex {
             (false, false, false);
         let (mut has_int_key, mut has_float_key, mut has_string_key, mut has_bridge_int_key) =
             (false, false, false, false);
+        let mut has_blob_key = false;
         for key in map.keys() {
             let (noncanonical, numeric, boolean, int, float, string) =
                 key_cross_type_risk(key.as_bytes());
@@ -147,6 +155,7 @@ impl<'de> Deserialize<'de> for SecondaryIndex {
             has_float_key |= float;
             has_string_key |= string;
             has_bridge_int_key |= is_bridge_int_key(key.as_bytes());
+            has_blob_key |= key.as_bytes().first() == Some(&11);
         }
         Ok(Self {
             map,
@@ -158,6 +167,7 @@ impl<'de> Deserialize<'de> for SecondaryIndex {
             has_float_key,
             has_string_key,
             has_bridge_int_key,
+            has_blob_key,
         })
     }
 }
@@ -207,6 +217,11 @@ impl SecondaryIndex {
         self.has_bridge_int_key
     }
 
+    /// #567: any BlobLink key in this index (see the field doc).
+    pub fn has_blob_key(&self) -> bool {
+        self.has_blob_key
+    }
+
     /// #560: does this index hold BOTH numeric types? Then its key order
     /// (the Int group before the Float group) is not the numeric order
     /// the semantic compare and the ORDER BY sort use.
@@ -228,6 +243,8 @@ impl SecondaryIndex {
         self.has_float_key |= float;
         self.has_string_key |= string;
         self.has_bridge_int_key |= is_bridge_int_key(bytes);
+        // #567: the BlobLink tag (11) - the blob's offset, not its value.
+        self.has_blob_key |= bytes.first() == Some(&11);
     }
 
     pub fn insert(&mut self, key: IndexKey, doc_id: String) {
