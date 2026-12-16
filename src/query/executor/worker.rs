@@ -477,6 +477,12 @@ fn not_filter_state_decoded(
                 }
             }
             _ => {
+                // The ServerTimestamp placeholder (the raw lane's 0xC1):
+                // it carries no payload, so only the presence predicates
+                // can decide it - every value predicate is false.
+                if matches!(value, Value::ServerTimestamp) {
+                    continue;
+                }
                 if compare_values(value, &f.op, &f.value) {
                     return Tri::True;
                 }

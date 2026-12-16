@@ -104,6 +104,14 @@ fn tag_is_y() -> Vec<Filter> {
     }]
 }
 
+fn tag_is_x() -> Vec<Filter> {
+    vec![Filter {
+        field: "k".into(),
+        op: Operator::Eq,
+        value: Value::String("x".into()),
+    }]
+}
+
 /// The walk answers both hits.
 #[test]
 fn the_walk_answers_both_hits() {
@@ -215,6 +223,50 @@ fn the_negated_group_does_not_cut_the_page_short() {
     assert_eq!(
         ids(&db, q),
         vec!["n01".to_string(), "n03".to_string(), "n05".to_string()],
+        "the page holds three matching rows, not the three walked candidates"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The elemMatch is a **residual** filter: it runs after the walk, so
+/// the walk must not be capped at the candidates (#494's rule - the same
+/// one the plain residual filter and the negated group follow).
+#[test]
+fn the_elem_match_does_not_cut_the_page_short() {
+    const NODES: usize = 12;
+    let (dir, db) = open_db("elem-page");
+    db.create_traverse_index("g").expect("traverse index");
+    for i in 0..NODES {
+        let mut doc = HakoDoc::default();
+        if i + 1 < NODES {
+            doc.insert(
+                "link",
+                Value::Reference {
+                    collection: "g".into(),
+                    doc_id: format!("n{:02}", i + 1),
+                },
+            );
+        }
+        // The even nodes carry the tag.
+        doc.insert(
+            "tags",
+            Value::Array(vec![Value::Map(vec![(
+                "k".to_string().into(),
+                Value::String(if i % 2 == 0 { "x".into() } else { "y".into() }),
+            )])]),
+        );
+        db.put_owned("g", &format!("n{i:02}"), doc).expect("put");
+    }
+    assert!(db.await_quiescent(Duration::from_secs(60)), "quiescent");
+
+    let f = traverse_filter("g", "n00", TraverseDir::Outgoing, None, NODES);
+    let q = Query::new("g")
+        .where_filter(&f.field, f.op, f.value)
+        .elem_match("tags", tag_is_x())
+        .limit(3);
+    assert_eq!(
+        ids(&db, q),
+        vec!["n02".to_string(), "n04".to_string(), "n06".to_string()],
         "the page holds three matching rows, not the three walked candidates"
     );
     let _ = std::fs::remove_dir_all(&dir);
