@@ -5822,9 +5822,13 @@ impl Hako {
             let mut union: HashSet<Arc<str>> = HashSet::new();
             for value in values {
                 let encoded = crate::index::index_key::encode_scalar(&value);
-                if let Some(ids) = indexes.lookup_secondary(&query.collection, &filter.field, &encoded) {
-                    union.extend(ids);
-                }
+                // A field with **no** secondary index cannot be answered
+                // from the index: the lookup answers `None` (not an empty
+                // posting list), so the scan answers the shape (#584).
+                // An empty posting list is an answer - no document holds
+                // the value.
+                let ids = indexes.lookup_secondary(&query.collection, &filter.field, &encoded)?;
+                union.extend(ids);
             }
             matched = Some(match matched {
                 None => union,
