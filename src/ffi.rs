@@ -7623,6 +7623,14 @@ pub extern "C" fn hk_transaction_free(tx: *mut HK_Transaction) {
 
 // --- 3. SUBCOLLECTION HELPERS ---
 
+/// The **legacy** nested write (the C mirror of
+/// [`crate::engine::Hako::put_subdocument`]).
+///
+/// The same trap, inherited from the Rust helper: the derived collection
+/// is `{document_id}/{subcollection}` and the `col` (the parent
+/// collection) is **ignored**, so two parents with the same document id
+/// share one collection. The forward path is the full-path family (the
+/// Rust API - the FFI mirrors are a separate round).
 #[no_mangle]
 pub extern "C" fn hk_engine_insert_subdoc(
     engine: *mut HK_Engine,
