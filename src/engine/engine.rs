@@ -6453,18 +6453,46 @@ impl Hako {
     /// data of its own) is an internal path segment, not a collection, and
     /// is not reported - a collection that holds data stays visible even
     /// when a nested collection lives under it (`posts` in
-    /// `posts/abc/revisions`). The internal directories (`_`-prefixed,
-    /// `snapshots`) stay excluded; the names come back sorted and
-    /// duplicate-free.
+    /// `posts/abc/revisions`). "Holds data" is the data **on disk** (a
+    /// non-empty storage file) **or** the data **in memory** (the open
+    /// shard's documents - a write that is still in the write queue has
+    /// not reached the files yet, #655). The internal directories
+    /// (`_`-prefixed, `snapshots`) stay excluded; the names come back
+    /// sorted and duplicate-free.
     ///
     /// The walk is bounded ([`MAX_TRAVERSE_DEPTH_CAP`] levels) and never
     /// follows a symlink.
     pub fn list_collections(&self) -> Result<Vec<String>> {
         let mut cols = Vec::new();
-        list_collection_tree(&self.root_path, "", 0, &mut cols);
+        let in_memory = self.collections_with_data_in_memory();
+        list_collection_tree(&self.root_path, "", 0, &mut cols, &in_memory);
         cols.sort();
         cols.dedup();
         Ok(cols)
+    }
+
+    /// The collections whose open shard holds documents (#655).
+    ///
+    /// A write that is still in the write queue has not reached the files
+    /// yet, so the storage files are still empty - the file sizes alone
+    /// would read such a collection as empty. The engine knows: the
+    /// shard's RAM index holds the documents.
+    ///
+    /// The shards are snapshotted first: the map's lock is released before
+    /// the per-shard locks are taken (the engine's lock order).
+    fn collections_with_data_in_memory(&self) -> HashSet<String> {
+        let shards: Vec<(String, Arc<RwLock<StorageEngine>>)> = self
+            .shards
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(name, shard)| (name.clone(), shard.clone()))
+            .collect();
+        shards
+            .into_iter()
+            .filter(|(_, shard)| !shard.read().unwrap().index.is_empty())
+            .map(|(name, _)| name)
+            .collect()
     }
 
     /// True when `col` must be withheld from all sync paths: builtin
@@ -11143,7 +11171,13 @@ format!("{}/{}", doc_id, subcollection)
 /// `u1/orders`) and is not reported - unless it holds data itself, so a
 /// real collection that has a nested collection under it (`posts` in
 /// `posts/abc/revisions`) stays visible.
-fn list_collection_tree(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<String>) {
+fn list_collection_tree(
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    out: &mut Vec<String>,
+    in_memory: &HashSet<String>,
+) {
     if depth > MAX_TRAVERSE_DEPTH_CAP {
         return;
     }
@@ -11175,9 +11209,17 @@ fn list_collection_tree(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<St
         } else {
             format!("{prefix}/{name}")
         };
-        list_collection_tree(&path, &child_prefix, depth + 1, out);
+        list_collection_tree(&path, &child_prefix, depth + 1, out, in_memory);
     }
-    if !prefix.is_empty() && has_storage && (out.len() == child_start || has_data) {
+    // #655: a collection whose write is still in the write queue has not
+    // reached the files yet - the file sizes alone would read it as an
+    // empty directory, and an empty directory that holds a nested
+    // collection is a path segment. The engine knows the documents: the
+    // open shard's index holds them.
+    if !prefix.is_empty()
+        && has_storage
+        && (out.len() == child_start || has_data || in_memory.contains(prefix))
+    {
         out.push(prefix.to_string());
     }
 }
