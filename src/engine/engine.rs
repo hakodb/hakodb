@@ -7426,6 +7426,21 @@ impl Hako {
         Ok(())
     }
 
+    /// The **legacy** nested write: the derived collection is
+    /// `{document_id}/{subcollection}` and the `col` (the parent
+    /// collection) is **ignored**.
+    ///
+    /// The trap: two parents with the same document id land in the
+    /// **same** collection - `put_subdocument("users", "u1", "orders",
+    /// ...)` and `put_subdocument("carts", "u1", "orders", ...)` write to
+    /// `u1/orders`, and the second write is visible through the first
+    /// parent's name.
+    ///
+    /// The derived name is the caller's only way back to the document
+    /// (the return value is the stored document id). The forward path is
+    /// the **full-path** family: [`Self::nested_collection`] and its
+    /// helpers, where the parent collection is part of the name and two
+    /// parents cannot collide.
     pub fn put_subdocument(
         &self,
         col: &str,
