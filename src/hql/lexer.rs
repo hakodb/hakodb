@@ -41,8 +41,8 @@ pub(crate) struct Token {
 const TWO_CHAR_SYMS: [&str; 5] = ["==", "!=", "<>", ">=", "<="];
 
 /// The one-character punctuation and operators.
-const ONE_CHAR_SYMS: [&str; 14] = [
-    "=", ">", "<", ",", "(", ")", "*", "/", "+", "-", ";", ".", "[", "]",
+const ONE_CHAR_SYMS: [&str; 17] = [
+    "=", ">", "<", ",", "(", ")", "*", "/", "+", "-", ";", ".", "[", "]", "{", "}", ":",
 ];
 
 /// Split the script into its tokens.

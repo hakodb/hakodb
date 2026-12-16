@@ -141,6 +141,26 @@ impl<'a> Parser<'a> {
         if self.eat_keyword("SELECT") {
             return Ok(Stmt::Select(self.select()?));
         }
+        if self.eat_keyword("INSERT") {
+            return Ok(Stmt::Insert(self.insert()?));
+        }
+        if self.eat_keyword("UPDATE") {
+            return Ok(Stmt::Update(self.update()?));
+        }
+        if self.eat_keyword("DELETE") {
+            return Ok(Stmt::Delete(self.delete()?));
+        }
+        if self.eat_keyword("BEGIN") {
+            // `BEGIN TRANSACTION` - the keyword is optional (the study §3).
+            self.eat_keyword("TRANSACTION");
+            return Ok(Stmt::Begin);
+        }
+        if self.eat_keyword("COMMIT") {
+            return Ok(Stmt::Commit);
+        }
+        if self.eat_keyword("ROLLBACK") {
+            return Ok(Stmt::Rollback);
+        }
         if self.eat_keyword("TRAVERSE") {
             return Ok(Stmt::Traverse(self.traverse()?));
         }
@@ -198,6 +218,86 @@ impl<'a> Parser<'a> {
             offset,
             cursor,
         })
+    }
+
+    /// An `INSERT` command - one document into a collection.
+    ///
+    /// The spelling is `INSERT INTO c ID 'u1' VALUES {name: 'alice'}`: the
+    /// engine's insert always takes the document's id, so the language
+    /// takes it explicitly (the study §8).
+    fn insert(&mut self) -> Result<Insert, HqlError> {
+        self.expect_keyword("INTO")?;
+        let collection = self.collection_path()?;
+        self.expect_keyword("ID")?;
+        let doc_id = self.expression()?;
+        self.expect_keyword("VALUES")?;
+        let values = self.object_literal()?;
+        Ok(Insert {
+            collection,
+            doc_id,
+            values,
+        })
+    }
+
+    /// The object literal - `{name: value, ...}`.
+    ///
+    /// The members' values are the **constant** expressions (a literal, a
+    /// parameter, the arithmetic over them) - the engine's document fields
+    /// are values, not expressions over a row.
+    fn object_literal(&mut self) -> Result<Vec<ObjectMember>, HqlError> {
+        self.expect_sym("{")?;
+        let mut members = Vec::new();
+        if !self.eat_sym("}") {
+            loop {
+                let name = self.identifier()?;
+                self.expect_sym(":")?;
+                let value = self.expression()?;
+                members.push(ObjectMember { name, value });
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.expect_sym("}")?;
+        }
+        Ok(members)
+    }
+
+    /// An `UPDATE` command - the fields to set, over the matching documents.
+    fn update(&mut self) -> Result<Update, HqlError> {
+        let collection = self.collection_path()?;
+        self.expect_keyword("SET")?;
+        let mut assignments = Vec::new();
+        loop {
+            let path = self.path()?;
+            self.expect_sym("=")?;
+            let value = self.expression()?;
+            assignments.push(Assignment { path, value });
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        let filter = if self.eat_keyword("WHERE") {
+            Some(self.boolean()?)
+        } else {
+            None
+        };
+        Ok(Update {
+            collection,
+            assignments,
+            filter,
+        })
+    }
+
+    /// A `DELETE` command - the matching documents.
+    fn delete(&mut self) -> Result<Delete, HqlError> {
+        self.expect_keyword("FROM")?;
+        let collection = self.collection_path()?;
+        let filter = if self.eat_keyword("WHERE") {
+            Some(self.boolean()?)
+        } else {
+            None
+        };
+        Ok(Delete { collection, filter })
     }
 
     /// A `TRAVERSE` command - the reachable set over the query path.

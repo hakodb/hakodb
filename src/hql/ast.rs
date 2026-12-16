@@ -9,6 +9,18 @@ use crate::document::value::Value;
 pub enum Stmt {
     /// A `SELECT` command.
     Select(Select),
+    /// An `INSERT` command.
+    Insert(Insert),
+    /// An `UPDATE` command.
+    Update(Update),
+    /// A `DELETE` command.
+    Delete(Delete),
+    /// A `BEGIN` command - the transaction starts.
+    Begin,
+    /// A `COMMIT` command - the transaction's mutations are applied.
+    Commit,
+    /// A `ROLLBACK` command - the transaction's mutations are dropped.
+    Rollback,
     /// A `TRAVERSE` command.
     Traverse(Traverse),
     /// A `MATCH` command.
@@ -17,6 +29,60 @@ pub enum Stmt {
     Near(Near),
     /// A `HYBRID` command.
     Hybrid(Hybrid),
+}
+
+/// An `INSERT` command - one document into a collection.
+///
+/// The engine's insert always takes the document's id (there is no id
+/// generation in the engine's API), so the language takes it explicitly -
+/// a literal or a parameter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Insert {
+    /// The collection to write into.
+    pub collection: CollectionPath,
+    /// The document's id - a constant (a literal or a parameter).
+    pub doc_id: Expr,
+    /// The document's fields - the object's members.
+    pub values: Vec<ObjectMember>,
+}
+
+/// One member of an object literal - a field and its value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObjectMember {
+    /// The field's name.
+    pub name: String,
+    /// The field's value - a constant expression.
+    pub value: Expr,
+}
+
+/// An `UPDATE` command - the fields to set, over the matching documents.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Update {
+    /// The collection to patch.
+    pub collection: CollectionPath,
+    /// The assignments - the fields to set.
+    pub assignments: Vec<Assignment>,
+    /// The `WHERE` filter - the matching documents.
+    pub filter: Option<BoolExpr>,
+}
+
+/// One assignment - a field and the value it gets.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Assignment {
+    /// The field's path - a **top-level** field (the engine's patch sets
+    /// one).
+    pub path: String,
+    /// The value - a constant expression.
+    pub value: Expr,
+}
+
+/// A `DELETE` command - the matching documents.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Delete {
+    /// The collection to delete from.
+    pub collection: CollectionPath,
+    /// The `WHERE` filter - the matching documents.
+    pub filter: Option<BoolExpr>,
 }
 
 /// A `TRAVERSE` command - the reachable set over the query path.
