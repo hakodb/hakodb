@@ -7438,6 +7438,101 @@ impl Hako {
         Ok(res)
     }
 
+    /// The canonical nested collection name: `{parent}/{doc_id}/{subcollection}`
+    /// (#637).
+    ///
+    /// The legacy [`Self::put_subdocument`] derives `{doc_id}/{subcollection}`
+    /// and **ignores** the parent collection, so two parents with the same
+    /// document id share one collection. The full path cannot collide: the
+    /// parent is part of the name.
+    ///
+    /// The segments are validated: an empty segment or a segment carrying
+    /// `/` is refused, so the name cannot escape its shape.
+    pub fn nested_collection(
+        parent_collection: &str,
+        doc_id: &str,
+        subcollection: &str,
+    ) -> Result<String> {
+        for (what, segment) in [
+            ("parent collection", parent_collection),
+            ("document id", doc_id),
+            ("subcollection", subcollection),
+        ] {
+            if segment.is_empty() {
+                return Err(HakoError::InvalidInput(format!(
+                    "the {what} segment must not be empty"
+                )));
+            }
+            if segment.contains('/') {
+                return Err(HakoError::InvalidInput(format!(
+                    "the {what} segment must not carry `/`"
+                )));
+            }
+        }
+        Ok(format!("{parent_collection}/{doc_id}/{subcollection}"))
+    }
+
+    /// Write a document into the nested collection of `doc_id` (#637).
+    ///
+    /// The collection is the full path
+    /// ([`Self::nested_collection`]), so the parent's collection is part of
+    /// the name and two parents never share a nested collection. The
+    /// parent's existence is not part of the name: the nested collection is
+    /// its own collection.
+    pub fn put_nested_document(
+        &self,
+        parent_collection: &str,
+        doc_id: &str,
+        subcollection: &str,
+        sub_id: &str,
+        doc: &HakoDoc,
+    ) -> Result<String> {
+        let col = Self::nested_collection(parent_collection, doc_id, subcollection)?;
+        self.put(&col, sub_id, doc)
+    }
+
+    /// Read a nested document (#637). The missing document answers `None`,
+    /// exactly like [`Self::get`].
+    pub fn get_nested_document(
+        &self,
+        parent_collection: &str,
+        doc_id: &str,
+        subcollection: &str,
+        sub_id: &str,
+    ) -> Result<Option<HakoDoc>> {
+        let col = Self::nested_collection(parent_collection, doc_id, subcollection)?;
+        self.get(&col, sub_id)
+    }
+
+    /// Delete a nested document (#637). The soft delete, exactly like
+    /// [`Self::delete`].
+    pub fn delete_nested_document(
+        &self,
+        parent_collection: &str,
+        doc_id: &str,
+        subcollection: &str,
+        sub_id: &str,
+    ) -> Result<String> {
+        let col = Self::nested_collection(parent_collection, doc_id, subcollection)?;
+        self.delete(&col, sub_id)
+    }
+
+    /// Query a nested collection (#637) - the engine's own query (the
+    /// filters, the projection and the order are the engine's), over the
+    /// full-path collection name.
+    pub fn query_nested(
+        &self,
+        parent_collection: &str,
+        doc_id: &str,
+        subcollection: &str,
+        query: Query,
+    ) -> Result<Vec<(String, HakoDoc)>> {
+        let col = Self::nested_collection(parent_collection, doc_id, subcollection)?;
+        let mut query = query;
+        query.collection = col;
+        self.query(query)
+    }
+
     pub fn audit_entries(&self) -> Vec<AuditEntry> {
         self.audit_data.read().unwrap().clone()
     }
