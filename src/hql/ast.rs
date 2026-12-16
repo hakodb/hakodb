@@ -9,6 +9,98 @@ use crate::document::value::Value;
 pub enum Stmt {
     /// A `SELECT` command.
     Select(Select),
+    /// A `TRAVERSE` command.
+    Traverse(Traverse),
+    /// A `MATCH` command.
+    Match(Match),
+    /// A `NEAR` command.
+    Near(Near),
+    /// A `HYBRID` command.
+    Hybrid(Hybrid),
+}
+
+/// A `TRAVERSE` command - the reachable set over the query path.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Traverse {
+    /// The anchor - the collection and the document id.
+    pub anchor: CollectionPath,
+    /// The reference field to follow (`EDGE`) - None follows any.
+    pub edge: Option<String>,
+    /// The edge collection (`VIA`) - the edge-document hops.
+    pub via: Option<String>,
+    /// The depth cap (`DEPTH`).
+    pub depth: Option<usize>,
+    /// The walk's direction (`DIR`).
+    pub direction: Direction,
+    /// The `WHERE` filter - the engine's boolean shape.
+    pub filter: Option<BoolExpr>,
+    /// The `ORDER BY` keys.
+    pub order_by: Vec<OrderItem>,
+    /// The `LIMIT` - the most rows to return.
+    pub limit: Option<usize>,
+}
+
+/// A `MATCH` command - the node walk with the paths.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Match {
+    /// The start node - the collection and the document id.
+    pub anchor: CollectionPath,
+    /// The edge collection (`VIA`) - the edge-document hops.
+    pub via: Option<String>,
+    /// The depth cap (`DEPTH`).
+    pub depth: Option<usize>,
+    /// The `LIMIT` - the most hits.
+    pub limit: Option<usize>,
+}
+
+/// A `NEAR` command - the vector KNN.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Near {
+    /// The collection to search.
+    pub collection: String,
+    /// The vector field.
+    pub field: String,
+    /// The query vector.
+    pub vector: VectorQuery,
+    /// The most hits (`LIMIT`).
+    pub k: usize,
+}
+
+/// A `HYBRID` command - the text + vector fusion.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hybrid {
+    /// The collection to search.
+    pub collection: String,
+    /// The text field.
+    pub text_field: String,
+    /// The text query.
+    pub text_query: Expr,
+    /// The vector field.
+    pub vector_field: String,
+    /// The query vector.
+    pub vector: VectorQuery,
+    /// The most hits (`LIMIT`).
+    pub k: usize,
+}
+
+/// The query vector - a constant list of numbers or a bound parameter.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VectorQuery {
+    /// The literal list - `[0.1, 0.2]`.
+    List(Vec<Expr>),
+    /// A bound parameter - `$v`.
+    Param(String),
+}
+
+/// A walk's direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// The outgoing references.
+    Outgoing,
+    /// The incoming references.
+    Incoming,
+    /// Both directions.
+    Both,
 }
 
 /// A `SELECT` command.

@@ -115,12 +115,22 @@ begin         = "BEGIN" [ "TRANSACTION" ] ;
 commit        = "COMMIT" ;
 rollback      = "ROLLBACK" ;
 
-traverse      = "TRAVERSE" "FROM" path where_clause? order_clause? limit_clause? ;
-match         = "MATCH" identifier "--" identifier "-->" identifier [ "DEPTH" integer ] ;
-near          = "NEAR" path "FIELD" identifier "VECTOR" vector_literal "LIMIT" integer ;
-hybrid        = "HYBRID" path "TEXT" identifier string
+traverse      = "TRAVERSE" "FROM" path [ "EDGE" identifier ] [ "VIA" identifier ]
+                        [ "DEPTH" integer ] [ "DIR" ( "OUTGOING" | "INCOMING" | "BOTH" ) ]
+                        where_clause? order_clause? limit_clause? ;
+match         = "MATCH" path [ "VIA" identifier ] [ "DEPTH" integer ] [ "LIMIT" integer ] ;
+near          = "NEAR" identifier "FIELD" identifier "VECTOR" vector_literal "LIMIT" integer ;
+hybrid        = "HYBRID" identifier "TEXT" identifier string
                         "VECTOR" identifier vector_literal "LIMIT" integer ;
 ```
+
+**The graph and vector commands (Phase 5's spellings).** The study's
+first draft spelled the walk `MATCH a -- e --> b`; the engine cannot
+filter on a target (the filters are field-based, and the document id is
+not a field), so the arrow form is **dropped**: the `MATCH` walks from
+the anchor and the path rides in the row (`_path`). The `HYBRID` names
+the vector field with the same `VECTOR` keyword it uses for the query
+vector (`HYBRID c TEXT f 'q' VECTOR g VECTOR [...] LIMIT k`).
 
 ### 3.1 The expressions
 
@@ -423,10 +433,10 @@ and the language that does not expose them is the poorer one.
 | `UPDATE c SET a = 1 WHERE ...` | `Hako::patch_where(Query, updates)` |
 | `DELETE FROM c WHERE ...` | `Hako::delete_where(Query)` |
 | `BEGIN` / `COMMIT` / `ROLLBACK` | `Hako::begin_serializable_transaction()` + `tx.commit(&db)` (§9) |
-| `TRAVERSE FROM c ...` | the traverse scan (`Operator::Traverse` + `ScanType::Traverse`) |
-| `MATCH a -- e --> b [DEPTH n]` | `Hako::find_paths(...)` |
-| `NEAR c FIELD f VECTOR [...] LIMIT k` | `Hako::find_near(...)` |
-| `HYBRID c TEXT f 'q' VECTOR f VECTOR [...] LIMIT k` | `Hako::hybrid_search_filtered(...)` (the filters become the admission filters, applied **before** the rank truncation) |
+| `TRAVERSE FROM c/id [EDGE f] [VIA edges] [DEPTH n] [DIR outgoing\|incoming\|both] [WHERE ...] [ORDER BY ...] [LIMIT n]` | the traverse scan: the engine's own traverse filter (the one `QueryBuilder::where_traverse` builds) - the query path, so the WHERE/ORDER/LIMIT ride the engine's machinery |
+| `MATCH c/id [VIA edges] [DEPTH n] [LIMIT k]` | `Hako::find_paths(...)` (the node walk) |
+| `NEAR c FIELD f VECTOR [...] LIMIT k` | `Hako::find_near_scored(...)` (the exact rescore) |
+| `HYBRID c TEXT f 'q' VECTOR g VECTOR [...] LIMIT k` | `Hako::hybrid_search_filtered(...)` (the RRF fusion) |
 
 **Every lowering is the existing API.** The planner, the index selection,
 the residual filters, the cursor windows and the projection pushdown are
@@ -445,6 +455,35 @@ the filtered path is the query path (`FROM users`), and the engine has no
 id-filtered query to lower to. The `WHERE`'s boolean shape over a single
 document is the follow-up engine issue below (the boolean expression
 tree), not a phase special. The `LIMIT`/`OFFSET` apply to the one row.
+
+**The graph and vector commands' rules (Phase 5).** The four commands
+need **no new engine capability** - each one is an existing call:
+
+* the **`TRAVERSE`** is the traverse **scan** (the query path), so the
+  `WHERE`, the `ORDER BY` and the `LIMIT` ride the engine's own
+  machinery. The anchor's depth cap is the query path's (32); the
+  `MATCH`'s is the walk's (256);
+* the **`MATCH`** walks from the anchor and answers the **reachable set**
+  - the arrow form (`MATCH a -- e --> b`) is dropped, because the
+  engine's filters are field-based and the document id is not a field.
+  The path rides in the row;
+* the **`NEAR`/`HYBRID` need a `LIMIT`** - the engine's `k` rides it and
+  the language does not guess a `k`. The `MATCH`'s limit defaults to the
+  engine's 100 and the `TRAVERSE`'s to the query's default;
+* the **vector query is a constant** - a list of numbers or a parameter.
+  A field reference there is a plan error (the same rule the filter
+  values follow), a non-numeric member is a parse error, and a dimension
+  mismatch is the engine's hard error (a runtime error, never a silent
+  truncation);
+* the **`TRAVERSE`'s `WHERE` is one conjunction** - the engine's traverse
+  scan drops the negated groups and the elemMatch clauses (#641 - the fix
+  ships on its own PR, a wrong-result fix never rides a feature PR) and
+  the planner refuses the traverse plan for an OR group. HQL **refuses**
+  those three shapes with a plan error rather than answer the wrong rows;
+* an **unindexed** vector field answers **no rows** (the engine's
+  fail-closed behaviour). An incoming `TRAVERSE` without the reverse state
+  answers **no rows** too (the query path's fail-closed rule), while the
+  `MATCH`'s walk is **loud** there (the engine's runtime error).
 
 **The `ORDER BY` + `GROUP BY` shape:** the grouped aggregation answers
 from the index's posting lists when the group field is indexed (the
@@ -510,6 +549,18 @@ pub struct HqlRow {
   aggregate-only row is one row with the map's entries;
 * a **grouped** row (`GROUP BY`): the id is empty, the fields are the
   group key columns + the aggregate columns (the engine's `GroupRow`).
+
+**The reserved columns (Phase 5).** The graph and vector commands carry
+their metadata in the row, next to the document's fields:
+
+| column | command | the value |
+|---|---|---|
+| `_depth` | `MATCH` | the hop count (an `Int`) |
+| `_path` | `MATCH` | the path's `collection/id` strings (an `Array`) |
+| `_score` | `NEAR`, `HYBRID` | the engine's score (a `Float`) - the `NEAR`'s is the **distance** (lower is closer), the `HYBRID`'s is the **RRF score** (higher is better) |
+
+The `TRAVERSE` carries neither: the traverse scan is the query path, and
+the engine's scan answers the documents, not the walk's metadata.
 
 The columns are in the **`SELECT`'s order** (the engine's projected row
 carries them in the document's order - the two are compared by name). A
@@ -707,7 +758,7 @@ that adds no FFI symbol keeps the header byte-identical.
 | **2** | the core commands: `SELECT` (the filter, the projection, the alias, the order, the limit/offset, the cursor) over the generic API | this study |
 | **3** | the expression layer: the arithmetic (`+`, `-`, `*`, `/`), the closed function set (§13) and the `timestamp()` conversion - **no type layer** (the study says: no layer) | - |
 | **4** | the point read with the projection pushdown: `SELECT ... FROM collection/id` | the pushdown evidence (Phase 2's projection path) |
-| **5** | the graph/traverse + the vector commands | - |
+| **5** | the graph/traverse + the vector commands: `TRAVERSE` (the traverse scan), `MATCH` (the node walk), `NEAR` (the scored KNN), `HYBRID` (the RRF fusion) - the reserved columns `_depth`/`_path`/`_score` | - (done) |
 | **6** | the mutation commands + the transactions | Phase 2's differential tests **and #584** (the `patch_where`/`delete_where` bug - a wrong-result fix ships alone) |
 | **7** | the FFI + hakojs exposure, the docs | Phase 2-6 |
 

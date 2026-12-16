@@ -15,6 +15,13 @@
 //!   [ORDER BY <field> [ASC|DESC], ...]
 //!   [LIMIT <n>] [OFFSET <n>]
 //!   [CURSOR AT(...)|AFTER(...)|BEFORE(...)|TO(...)]
+//!
+//! TRAVERSE FROM <collection>/<id> [EDGE <field>] [VIA <edges>] [DEPTH <n>]
+//!   [DIR OUTGOING|INCOMING|BOTH] [WHERE <boolean>] [ORDER BY <field> ...] [LIMIT <n>]
+//! MATCH <collection>/<id> [VIA <edges>] [DEPTH <n>] [LIMIT <k>]
+//! NEAR <collection> FIELD <field> VECTOR [<number>, ...] | $<param> LIMIT <k>
+//! HYBRID <collection> TEXT <field> '<text>' VECTOR <field>
+//!   VECTOR [<number>, ...] | $<param> LIMIT <k>
 //! ```
 //!
 //! # The rules
@@ -40,7 +47,16 @@
 //!   error;
 //! * a **filter's value is a constant** - a literal, a parameter or an
 //!   expression over the constants. A field reference there is a plan error,
-//!   because the engine's filter values are constants.
+//!   because the engine's filter values are constants;
+//! * the **graph and vector commands** are the engine's own calls: the
+//!   `TRAVERSE` is the traverse scan (the query path), the `MATCH` is the
+//!   node walk, the `NEAR` is the scored KNN and the `HYBRID` is the RRF
+//!   fusion. Their **reserved columns** ride in the row: `_depth` and
+//!   `_path` for the `MATCH`, `_score` for the `NEAR` and the `HYBRID`.
+//!   The vector query is a **constant** (a list of numbers or a parameter)
+//!   - a field reference there is a plan error;
+//! * the **`NEAR`/`HYBRID` need a `LIMIT`** - the engine's `k` rides it and
+//!   the language does not guess a `k`.
 //!
 //! # The example
 //!
@@ -75,10 +91,12 @@ use crate::engine::Hako;
 use crate::error::HakoError;
 
 pub use ast::{
-    ArithOp, BoolExpr, CollectionPath, CompareOp, CursorBound, Expr, OrderItem, Predicate, Projection,
-    Select, SelectItem, Stmt,
+    ArithOp, BoolExpr, CollectionPath, CompareOp, CursorBound, Direction, Expr, Hybrid, Match,
+    Near, OrderItem, Predicate, Projection, Select, SelectItem, Stmt, Traverse, VectorQuery,
 };
-pub use lower::{lower, Column, Lowered, PointRead, ProjectionPlan};
+pub use lower::{
+    lower, Column, Command, HybridPlan, Lowered, MatchPlan, NearPlan, PointRead, ProjectionPlan,
+};
 pub use parser::parse;
 
 /// One row of an HQL result.
@@ -193,8 +211,8 @@ impl Hako {
     /// Run an HQL script against the engine.
     ///
     /// The script is one or more statements separated by `;`. Every statement
-    /// is a `SELECT` in this phase, and the rows of the script are the rows
-    /// of its statements, in order.
+    /// is a `SELECT`, a `TRAVERSE`, a `MATCH`, a `NEAR` or a `HYBRID`, and
+    /// the rows of the script are the rows of its statements, in order.
     ///
     /// # The errors
     ///
@@ -215,6 +233,20 @@ impl Hako {
 
     /// The rows of one lowered statement.
     fn hql_rows(&self, lowered: &Lowered, params: &HqlParams) -> Result<Vec<HqlRow>, HqlError> {
+        match &lowered.command {
+            Command::Query => self.hql_query_rows(lowered, params),
+            Command::Match(plan) => self.match_rows(plan),
+            Command::Near(plan) => self.near_rows(plan),
+            Command::Hybrid(plan) => self.hybrid_rows(plan),
+        }
+    }
+
+    /// The rows of the query path - a `SELECT` or a `TRAVERSE`.
+    fn hql_query_rows(
+        &self,
+        lowered: &Lowered,
+        params: &HqlParams,
+    ) -> Result<Vec<HqlRow>, HqlError> {
         if let Some(point) = &lowered.point_read {
             return self.point_read_rows(point, lowered, params);
         }
@@ -285,4 +317,84 @@ impl Hako {
             fields: columns,
         }])
     }
+
+    /// The rows of a node walk - a `MATCH`.
+    ///
+    /// The walk's metadata rides in the **reserved columns**: `_depth` (the
+    /// hop count) and `_path` (the `collection/id` strings of the path).
+    fn match_rows(&self, plan: &MatchPlan) -> Result<Vec<HqlRow>, HqlError> {
+        let hits = self.find_paths(&plan.collection, &plan.doc_id, &plan.spec)?;
+        Ok(hits
+            .into_iter()
+            .map(|hit| {
+                let mut fields = document_fields(&hit.doc);
+                fields.push(("_depth".to_string(), Value::Int(hit.depth as i64)));
+                fields.push((
+                    "_path".to_string(),
+                    Value::Array(
+                        hit.path
+                            .iter()
+                            .map(|(collection, id)| Value::String(format!("{collection}/{id}")))
+                            .collect(),
+                    ),
+                ));
+                HqlRow {
+                    id: hit.id,
+                    fields,
+                }
+            })
+            .collect())
+    }
+
+    /// The rows of a vector KNN - a `NEAR`.
+    ///
+    /// The **reserved column** `_score` carries the engine's score: the
+    /// distance, **lower is closer** (the engine's own convention).
+    fn near_rows(&self, plan: &NearPlan) -> Result<Vec<HqlRow>, HqlError> {
+        let hits = self.find_near_scored(&plan.collection, &plan.field, &plan.vector, plan.k, None)?;
+        Ok(hits
+            .into_iter()
+            .map(|(id, score, doc)| {
+                let mut fields = document_fields(&doc);
+                fields.push(("_score".to_string(), Value::Float(score)));
+                HqlRow { id, fields }
+            })
+            .collect())
+    }
+
+    /// The rows of a text + vector fusion - a `HYBRID`.
+    ///
+    /// The **reserved column** `_score` carries the engine's fused score
+    /// (the RRF score, **higher is better**).
+    fn hybrid_rows(&self, plan: &HybridPlan) -> Result<Vec<HqlRow>, HqlError> {
+        let hits = self.hybrid_search_filtered(
+            &plan.collection,
+            &plan.text_field,
+            &plan.text_query,
+            &plan.vector_field,
+            &plan.vector,
+            plan.k,
+            RRF_K,
+            &[],
+        )?;
+        Ok(hits
+            .into_iter()
+            .map(|(id, score, doc)| {
+                let mut fields = document_fields(&doc);
+                fields.push(("_score".to_string(), Value::Float(score)));
+                HqlRow { id, fields }
+            })
+            .collect())
+    }
+}
+
+/// The RRF constant of the hybrid fusion - the engine's default.
+const RRF_K: usize = 60;
+
+/// The document's fields - the output columns of the ranked commands.
+fn document_fields(doc: &crate::document::hako_doc::HakoDoc) -> Vec<(String, Value)> {
+    doc.fields
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.clone()))
+        .collect()
 }

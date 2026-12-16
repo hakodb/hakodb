@@ -6,6 +6,8 @@
 //! silently re-associated (the study §7).
 
 use crate::document::value::Value;
+use crate::index::traverse::{TraverseDir, TraverseSpec, MAX_TRAVERSE_DEPTH};
+use crate::query::builder::{traverse_filter, traverse_filter_weighted};
 use crate::query::filter::{array_all_predicate, Filter, FilterGroup, FilterLogic, Operator};
 use crate::query::order::OrderBy;
 use crate::query::query::{ElemMatch, Query};
@@ -17,12 +19,71 @@ use super::{HqlError, HqlParams};
 /// A lowered statement: the engine's query and the output plan.
 #[derive(Debug, Clone)]
 pub struct Lowered {
-    /// The engine's query - the collection path's plan.
+    /// The engine's query - the collection path's plan. The query path's
+    /// commands (`SELECT`, `TRAVERSE`) carry the plan here; the other
+    /// commands carry the collection only.
     pub query: Query,
     /// The point read, when the statement is one (`FROM collection/id`).
     pub point_read: Option<PointRead>,
     /// The output columns of the statement.
     pub projection: ProjectionPlan,
+    /// The command the statement lowered to.
+    pub command: Command,
+}
+
+/// The command a statement lowers to.
+#[derive(Debug, Clone)]
+pub enum Command {
+    /// The query path - a `SELECT` or a `TRAVERSE`.
+    Query,
+    /// The node walk - a `MATCH`.
+    Match(MatchPlan),
+    /// The vector KNN - a `NEAR`.
+    Near(NearPlan),
+    /// The text + vector fusion - a `HYBRID`.
+    Hybrid(HybridPlan),
+}
+
+/// The plan of a `MATCH` - the node walk.
+#[derive(Debug, Clone)]
+pub struct MatchPlan {
+    /// The anchor collection.
+    pub collection: String,
+    /// The anchor's document id.
+    pub doc_id: String,
+    /// The walk's spec - the engine's own (boxed: the spec is big, and the
+    /// command enum carries the plans).
+    pub spec: Box<TraverseSpec>,
+}
+
+/// The plan of a `NEAR` - the vector KNN.
+#[derive(Debug, Clone)]
+pub struct NearPlan {
+    /// The collection to search.
+    pub collection: String,
+    /// The vector field.
+    pub field: String,
+    /// The query vector.
+    pub vector: Vec<f32>,
+    /// The most hits - the engine's `k`.
+    pub k: usize,
+}
+
+/// The plan of a `HYBRID` - the text + vector fusion.
+#[derive(Debug, Clone)]
+pub struct HybridPlan {
+    /// The collection to search.
+    pub collection: String,
+    /// The text field.
+    pub text_field: String,
+    /// The text query.
+    pub text_query: String,
+    /// The vector field.
+    pub vector_field: String,
+    /// The query vector.
+    pub vector: Vec<f32>,
+    /// The most hits - the engine's `k`.
+    pub k: usize,
 }
 
 /// A lowered point read - the document id in a collection.
@@ -56,6 +117,10 @@ pub struct Column {
 pub fn lower(stmt: &Stmt, params: &HqlParams) -> Result<Lowered, HqlError> {
     match stmt {
         Stmt::Select(select) => lower_select(select, params),
+        Stmt::Traverse(traverse) => lower_traverse(traverse, params),
+        Stmt::Match(command) => lower_match(command),
+        Stmt::Near(near) => lower_near(near, params),
+        Stmt::Hybrid(hybrid) => lower_hybrid(hybrid, params),
     }
 }
 
@@ -135,7 +200,194 @@ fn lower_select(select: &Select, params: &HqlParams) -> Result<Lowered, HqlError
         query,
         point_read,
         projection: ProjectionPlan { all, columns },
+        command: Command::Query,
     })
+}
+
+/// Lower a `TRAVERSE` - the reachable set over the query path.
+///
+/// The traverse is the engine's own traverse filter (the one the builder's
+/// `where_traverse` builds), so the scan, the planner, the residual filters,
+/// the ordering and the limit are the engine's.
+fn lower_traverse(traverse: &Traverse, params: &HqlParams) -> Result<Lowered, HqlError> {
+    let (collection, point_read) = lower_target(&traverse.anchor)?;
+    let Some(point_read) = point_read else {
+        return Err(plan_error(
+            "a traverse needs an anchor - `TRAVERSE FROM collection/id`",
+        ));
+    };
+    let depth = traverse.depth.unwrap_or(MAX_TRAVERSE_DEPTH);
+    let direction = traverse_dir(traverse.direction);
+    let marker = match &traverse.via {
+        Some(via) => traverse_filter_weighted(
+            &collection,
+            &point_read.doc_id,
+            direction,
+            traverse.edge.as_deref(),
+            depth,
+            via,
+            None,
+        ),
+        None => traverse_filter(
+            &collection,
+            &point_read.doc_id,
+            direction,
+            traverse.edge.as_deref(),
+            depth,
+        ),
+    };
+    let mut query = Query::new(&collection);
+    query.filters.push(marker);
+    if let Some(filter) = &traverse.filter {
+        lower_bool(filter, params, &mut query)?;
+    }
+    // The engine's traverse scan answers **one conjunction**: the negated
+    // groups and the elemMatch clauses are dropped there (#641 - the fix
+    // ships on its own PR), and an OR group makes the planner refuse the
+    // traverse plan. HQL refuses the shapes rather than answer the wrong
+    // rows.
+    if !query.or_groups.is_empty() || !query.not_groups.is_empty() || !query.elem_match.is_empty()
+    {
+        return Err(plan_error(
+            "the traverse scan answers one conjunction - an OR group, a negated group and an elemMatch clause are not supported",
+        ));
+    }
+    for item in &traverse.order_by {
+        query.order_by.push(OrderBy {
+            field: item.path.clone(),
+            ascending: item.ascending,
+        });
+    }
+    query.limit = traverse.limit;
+    Ok(Lowered {
+        query,
+        point_read: None,
+        // The traverse scan answers the documents, not the walk's metadata.
+        projection: ProjectionPlan {
+            all: true,
+            columns: Vec::new(),
+        },
+        command: Command::Query,
+    })
+}
+
+/// Lower a `MATCH` - the node walk with the paths.
+fn lower_match(command: &Match) -> Result<Lowered, HqlError> {
+    let (collection, point_read) = lower_target(&command.anchor)?;
+    let Some(point_read) = point_read else {
+        return Err(plan_error("a match needs an anchor - `MATCH collection/id`"));
+    };
+    let spec = TraverseSpec {
+        direction: TraverseDir::Outgoing,
+        edge_field: None,
+        max_depth: command.depth.unwrap_or(MAX_TRAVERSE_DEPTH),
+        limit: command.limit.unwrap_or(100),
+        via_edge: command.via.clone(),
+        weight_field: None,
+        node_match: None,
+        edge_type: None,
+        edge_match: None,
+        // The path rides in the `_path` column - the walk builds it.
+        include_path: true,
+        include_via: false,
+    };
+    Ok(Lowered {
+        query: Query::new(&collection),
+        point_read: None,
+        projection: ProjectionPlan {
+            all: true,
+            columns: Vec::new(),
+        },
+        command: Command::Match(MatchPlan {
+            collection,
+            doc_id: point_read.doc_id,
+            spec: Box::new(spec),
+        }),
+    })
+}
+
+/// Lower a `NEAR` - the vector KNN.
+fn lower_near(near: &Near, params: &HqlParams) -> Result<Lowered, HqlError> {
+    let vector = lower_vector(&near.vector, params)?;
+    Ok(Lowered {
+        query: Query::new(&near.collection),
+        point_read: None,
+        projection: ProjectionPlan {
+            all: true,
+            columns: Vec::new(),
+        },
+        command: Command::Near(NearPlan {
+            collection: near.collection.clone(),
+            field: near.field.clone(),
+            vector,
+            k: near.k,
+        }),
+    })
+}
+
+/// Lower a `HYBRID` - the text + vector fusion.
+fn lower_hybrid(hybrid: &Hybrid, params: &HqlParams) -> Result<Lowered, HqlError> {
+    let vector = lower_vector(&hybrid.vector, params)?;
+    let text_query = match lower_value(&hybrid.text_query, params)? {
+        Value::String(text) => text,
+        _ => return Err(plan_error("the text query is a string")),
+    };
+    Ok(Lowered {
+        query: Query::new(&hybrid.collection),
+        point_read: None,
+        projection: ProjectionPlan {
+            all: true,
+            columns: Vec::new(),
+        },
+        command: Command::Hybrid(HybridPlan {
+            collection: hybrid.collection.clone(),
+            text_field: hybrid.text_field.clone(),
+            text_query,
+            vector_field: hybrid.vector_field.clone(),
+            vector,
+            k: hybrid.k,
+        }),
+    })
+}
+
+/// Lower the query vector - a constant list of numbers or a parameter.
+fn lower_vector(vector: &VectorQuery, params: &HqlParams) -> Result<Vec<f32>, HqlError> {
+    match vector {
+        VectorQuery::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(vector_number(&lower_value(item, params)?)?);
+            }
+            Ok(out)
+        }
+        VectorQuery::Param(name) => {
+            let value = params
+                .get(name)
+                .ok_or_else(|| plan_error(&format!("parameter `${name}` was not bound")))?;
+            match value {
+                Value::Array(items) => items.iter().map(vector_number).collect(),
+                _ => Err(plan_error("the vector parameter is a list of numbers")),
+            }
+        }
+    }
+}
+
+/// A vector member - a number.
+fn vector_number(value: &Value) -> Result<f32, HqlError> {
+    match value {
+        Value::Int(number) => Ok(*number as f32),
+        Value::Float(number) => Ok(*number as f32),
+        _ => Err(plan_error("the vector is a list of numbers")),
+    }
+}
+
+/// The walk's direction - the engine's.
+fn traverse_dir(direction: Direction) -> TraverseDir {
+    match direction {
+        Direction::Outgoing => TraverseDir::Outgoing,
+        Direction::Incoming => TraverseDir::Incoming,
+        Direction::Both => TraverseDir::Both,
+    }
 }
 
 /// Lower the collection path: the collection, or the point read (the path
