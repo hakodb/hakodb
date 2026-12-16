@@ -48,6 +48,18 @@ fn dir(tag: &str) -> std::path::PathBuf {
     p
 }
 
+/// The composite-grouping counter is **process-global**, and the tests
+/// read it - so the tests must not run in parallel (another test's run
+/// moves the counter under the assertion, #658).
+static COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The guard that serializes the tests reading the counter. The tests that
+/// only *trigger* the path take it too: their runs move the counter as
+/// well.
+fn counter_guard() -> std::sync::MutexGuard<'static, ()> {
+    COUNTER_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// The seed: every document carries `tenant` and `score` (so the composite
 /// covers the whole collection - the coverage guard), and `score` is the
 /// document's index.
@@ -125,6 +137,7 @@ fn expected_sum(k: usize) -> f64 {
 /// read (the firing counter is the proof).
 #[test]
 fn the_composite_path_answers_the_groups() {
+    let _guard = counter_guard();
     let d = dir("answers");
     let db = open(&d, DOCS);
     composite(&db);
@@ -161,6 +174,7 @@ fn the_composite_path_answers_the_groups() {
 /// filter), and the filter keeps every row.
 #[test]
 fn the_composite_path_agrees_with_the_document_path() {
+    let _guard = counter_guard();
     let d = dir("parity");
     let db = open(&d, DOCS);
     composite(&db);
@@ -188,6 +202,7 @@ fn the_composite_path_agrees_with_the_document_path() {
 /// documents (the count must still include that document).
 #[test]
 fn a_document_without_a_composite_field_falls_back() {
+    let _guard = counter_guard();
     let d = dir("coverage");
     let db = open(&d, DOCS);
     // One document without a `score`: the composite cannot hold it.
@@ -225,6 +240,7 @@ fn a_document_without_a_composite_field_falls_back() {
 /// document path's JSON fallback groups the values apart.
 #[test]
 fn a_map_in_the_group_field_falls_back() {
+    let _guard = counter_guard();
     let d = dir("map");
     let db = open(&d, DOCS);
     let mut doc = HakoDoc::default();
@@ -258,6 +274,7 @@ fn a_map_in_the_group_field_falls_back() {
 /// to the documents.
 #[test]
 fn a_group_field_outside_the_leading_fields_falls_back() {
+    let _guard = counter_guard();
     let d = dir("leading");
     let db = open(&d, DOCS);
     composite(&db);
@@ -281,6 +298,7 @@ fn a_group_field_outside_the_leading_fields_falls_back() {
 /// fields carry it.
 #[test]
 fn several_group_fields() {
+    let _guard = counter_guard();
     let d = dir("tuple");
     let db = open(&d, DOCS);
     composite(&db);
@@ -311,6 +329,7 @@ fn several_group_fields() {
 /// path declines the shape (the document path keeps the value).
 #[test]
 fn a_server_timestamp_in_the_group_field_falls_back() {
+    let _guard = counter_guard();
     let d = dir("st");
     let db = open(&d, DOCS);
     let mut doc = HakoDoc::default();
@@ -335,6 +354,7 @@ fn a_server_timestamp_in_the_group_field_falls_back() {
 /// The page still cuts over the **groups** (the shared page code).
 #[test]
 fn the_page_cuts_over_the_groups() {
+    let _guard = counter_guard();
     let d = dir("page");
     let db = open(&d, DOCS);
     composite(&db);
