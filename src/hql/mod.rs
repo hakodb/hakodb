@@ -10,7 +10,7 @@
 //! # The command
 //!
 //! ```sql
-//! SELECT [ * | <expr> [AS <name>], ... ] FROM <collection>[/<id>[/<sub>...]]
+//! SELECT [DISTINCT] [ * | <expr> [AS <name>], ... ] FROM <collection>[/<id>[/<sub>...]]
 //!   [WHERE <boolean>]
 //!   [ORDER BY <field> [ASC|DESC], ...]
 //!   [LIMIT <n>] [OFFSET <n>]
@@ -65,6 +65,16 @@
 //! * a **filter's value is a constant** - a literal, a parameter or an
 //!   expression over the constants. A field reference there is a plan error,
 //!   because the engine's filter values are constants;
+//! * the **`DISTINCT` is the engine's de-dup** (`Query::distinct`, #675): the
+//!   command keeps **one row per distinct value of the selected fields** (the
+//!   SQL rule - `DISTINCT` applies to the projected row), the **first**
+//!   occurrence's values survive, in the engine's own row order, and the
+//!   `LIMIT`/`OFFSET` count the **distinct** rows (the engine cuts the page
+//!   after the de-dup). The keys are the **selected fields**, so `SELECT
+//!   DISTINCT *` and a `DISTINCT` over an expression are refused with a plan
+//!   error - and so is a `DISTINCT` with an aggregate. The keyword is the
+//!   flag only when a projection follows it: `SELECT distinct FROM c` reads
+//!   the **field** `distinct` (the same rule the aggregate names follow);
 //! * the **aggregate commands are the engine's two calls**: the aggregate-only
 //!   `SELECT` (`COUNT(*)`, `SUM(x)`, ...) answers **one** row and the grouped
 //!   `SELECT` (`GROUP BY`) answers **one row per group** - the id is empty and

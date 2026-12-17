@@ -228,6 +228,9 @@ pub enum Direction {
 pub struct Select {
     /// The projection: every field of the document, or the named columns.
     pub projection: Projection,
+    /// The `DISTINCT` flag - one row per distinct value of the **selected
+    /// fields** (#693). The de-dup is the engine's (#675).
+    pub distinct: bool,
     /// The aggregate columns - `COUNT(*)`, `SUM(x)`, ...
     pub aggregates: Vec<AggregateItem>,
     /// The `GROUP BY` fields - the grouping. Empty for the aggregate-only

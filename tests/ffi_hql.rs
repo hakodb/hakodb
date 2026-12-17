@@ -348,6 +348,45 @@ fn the_upsert_answers_its_row_as_json() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The `DISTINCT` command rides the **same** script path - no new symbol.
+/// The row keeps one row per distinct value of the selected fields.
+#[test]
+fn the_distinct_answers_its_rows_as_json() {
+    let (engine, dir) = open_with_departments("distinct");
+    let json = unsafe {
+        hk_hql_execute(
+            engine,
+            cs("SELECT DISTINCT dept FROM users").as_ptr(),
+            std::ptr::null(),
+        )
+    };
+    let rows = read_cstr(json);
+    let parsed: serde_json::Value = serde_json::from_str(&rows).expect("json");
+    let list = parsed.as_array().expect("an array").clone();
+    assert_eq!(list.len(), 2, "one row per department: {rows}");
+    // The row's shape: the key under `_id`, the column by its name.
+    for row in &list {
+        assert!(row.get("_id").is_some(), "the row carries the key: {rows}");
+        assert!(row.get("dept").is_some(), "the row carries the column: {rows}");
+    }
+    // The order is the engine's own row order (the de-dup never reorders
+    // what survives), so the set is what the test pins.
+    let mut depts: Vec<String> = list
+        .iter()
+        .map(|row| {
+            row.get("dept")
+                .and_then(|value| value.as_str())
+                .unwrap_or("<null>")
+                .to_string()
+        })
+        .collect();
+    depts.sort();
+    assert_eq!(depts, vec!["eng".to_string(), "ops".to_string()]);
+
+    unsafe { hk_engine_free(engine) };
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The named parameters bind from a JSON object.
 #[test]
 fn the_named_parameters_bind_from_a_json_object() {

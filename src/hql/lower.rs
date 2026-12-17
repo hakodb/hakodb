@@ -430,6 +430,39 @@ fn lower_select(select: &Select, params: &HqlParams) -> Result<Lowered, HqlError
             CursorBound::To(values) => query.end_at = Some(lower_values(values, params)?),
         }
     }
+    // The `DISTINCT` keys (#693): the **selected fields** (the SQL rule:
+    // `DISTINCT` applies to the projected row). The de-dup itself is the
+    // engine's capability (#675) - the language only names the keys.
+    let distinct = if select.distinct {
+        if !select.aggregates.is_empty() {
+            return Err(plan_error(
+                "a `DISTINCT` cannot carry an aggregate - the aggregate answers a value, not a row set",
+            ));
+        }
+        match &select.projection {
+            Projection::All => {
+                return Err(plan_error(
+                    "a `DISTINCT` needs the named columns - the engine de-duplicates on the selected fields",
+                ));
+            }
+            Projection::Items(items) => {
+                let mut fields = Vec::with_capacity(items.len());
+                for item in items {
+                    match &item.expr {
+                        Expr::Path(path) => fields.push(path.clone()),
+                        _ => {
+                            return Err(plan_error(
+                                "a `DISTINCT` column must be a field - the engine de-duplicates on the selected fields",
+                            ))
+                        }
+                    }
+                }
+                fields
+            }
+        }
+    } else {
+        Vec::new()
+    };
     // The aggregate commands: the engine's two calls, not the query path.
     if !select.aggregates.is_empty() {
         return lower_aggregate(select, query, point_read, params);
@@ -479,6 +512,8 @@ fn lower_select(select: &Select, params: &HqlParams) -> Result<Lowered, HqlError
     // The engine's projection carries only the field paths - the pushdown is
     // preserved (the study §6).
     query.projection = referenced_paths(&columns);
+    // The `DISTINCT` keys ride the query: the engine's de-dup (#675).
+    query.distinct = distinct;
     Ok(Lowered {
         query,
         point_read,

@@ -273,6 +273,31 @@ shape in the clause, a column no row carries, and a cursor with the clause
 
 ---
 
+## 10b. The `DISTINCT`
+
+```rust
+// One row per distinct value of the selected fields - the SQL rule.
+let rows = db.hql("SELECT DISTINCT city FROM users", &HqlParams::new())?;
+assert_eq!(rows.len(), 2); // Paris and Lyon
+
+// The first occurrence's values survive, in the engine's own row order.
+assert_eq!(rows[0].fields[0], ("city".to_string(), Value::String("Paris".to_string())));
+
+// The page counts the DISTINCT rows.
+let rows = db.hql("SELECT DISTINCT city FROM users LIMIT 1", &HqlParams::new())?;
+assert_eq!(rows.len(), 1);
+```
+
+The de-dup is the **engine's** capability (`Query::distinct`, #675): the
+command only names the keys (the selected fields), so the HQL row and the
+engine's own query answer the same rows.
+
+**The refusals are loud:** `SELECT DISTINCT *` (the keys are the selected
+fields), a `DISTINCT` over an expression, and a `DISTINCT` with an
+aggregate.
+
+---
+
 ## 11. The join
 
 ```rust

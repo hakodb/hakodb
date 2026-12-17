@@ -187,6 +187,15 @@ impl<'a> Parser<'a> {
 
     /// A `SELECT` command.
     fn select(&mut self) -> Result<Select, HqlError> {
+        // The `DISTINCT` flag (#693): the keyword is the flag only when a
+        // projection follows it - `SELECT distinct FROM c` reads the field
+        // `distinct` (the same rule the aggregate names follow).
+        let distinct = self.at_keyword("DISTINCT")
+            && !self.at_keyword_ahead(1, "FROM")
+            && !matches!(self.tokens.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Sym(",")));
+        if distinct {
+            self.pos += 1;
+        }
         let (projection, aggregates) = self.projection()?;
         self.expect_keyword("FROM")?;
         let collection = self.collection_path()?;
@@ -235,6 +244,7 @@ impl<'a> Parser<'a> {
         };
         Ok(Select {
             projection,
+            distinct,
             aggregates,
             group_by,
             having,

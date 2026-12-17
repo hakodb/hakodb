@@ -61,7 +61,7 @@ A runnable tour is in [`hql-examples.md`](hql-examples.md).
 ## The commands
 
 ```
-SELECT [ * | <expr> [AS <name>], ... ] FROM <collection>[/<id>[/<sub>...]]
+SELECT [DISTINCT] [ * | <expr> [AS <name>], ... ] FROM <collection>[/<id>[/<sub>...]]
   [WHERE <boolean>]
   [ORDER BY <field> [ASC|DESC], ...]
   [LIMIT <n>] [OFFSET <n>]
@@ -97,6 +97,7 @@ rows of its statements, in order.
 |---|---|
 | `SELECT ... FROM c` | `Hako::query(Query)` |
 | `SELECT a, b FROM c` | `Hako::query_projected(Query, &["a","b"])` + HQL's evaluator |
+| `SELECT DISTINCT a FROM c` | `Hako::query_projected(Query, &["a"])` - the query carries the distinct keys (the engine's de-dup) |
 | `SELECT ... FROM c/id` | the point read (`Hako::get_projected` with the projection) |
 | `SELECT ... FROM c/p/s` | `Hako::query(Query)` over the collection named `c/p/s` |
 | `SELECT COUNT(*), SUM(x) FROM c` | `Hako::execute_aggregation(Query)` |
@@ -149,6 +150,36 @@ alias. The columns are in the `SELECT`'s order.
 **A field the document does not carry is absent from the row** - not
 `NULL`. The difference between "the document has no such field" and "the
 field is null" stays visible.
+
+---
+
+## The DISTINCT
+
+`SELECT DISTINCT <fields> FROM <collection>` keeps **one row per distinct
+value** of the selected fields - the SQL rule: `DISTINCT` applies to the
+projected row.
+
+```sql
+SELECT DISTINCT dept FROM users;          -- one row per department
+SELECT DISTINCT dept, name FROM users;    -- one row per (dept, name) pair
+```
+
+* the **first occurrence** wins - its values are the row's values, in the
+  engine's own row order (the de-dup never reorders what survives);
+* the **`LIMIT`/`OFFSET` count the distinct rows** - the page is cut after
+  the de-dup;
+* the **`ORDER BY` ranks the distinct rows** (the engine's rule);
+* a **missing field is one group of its own** (the SQL rule);
+* the **keys are the selected fields**: `SELECT DISTINCT *` and a `DISTINCT`
+  over an expression are **refused** with a plan error, and so is a
+  `DISTINCT` with an aggregate;
+* the keyword is the flag only when a projection follows it: `SELECT
+  distinct FROM users` reads the **field** `distinct` (the same rule the
+  aggregate names follow).
+
+The de-dup is the **engine's** capability (`Query::distinct`, #675): the
+command only names the keys, so the HQL row and the engine's own query
+answer the same rows.
 
 ---
 
