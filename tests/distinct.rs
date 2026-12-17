@@ -347,3 +347,38 @@ fn the_projected_lane_answers_the_same_distinct_rows() {
         .collect();
     assert_eq!(projected, decoded);
 }
+
+/// The projected lane answers the same distinct rows as the decoded lane -
+/// also for a **dotted** field: the projected row carries the pruned map
+/// (`profile` -> `{score}`), so the key must descend into it.
+#[test]
+fn the_projected_lane_answers_the_same_distinct_rows_for_a_dotted_field() {
+    let db = open("projected-dotted");
+    for (id, score) in [("s1", 10), ("s2", 10), ("s3", 20)] {
+        let mut d = HakoDoc::default();
+        d.insert(
+            "profile",
+            Value::Map(vec![(std::sync::Arc::from("score"), Value::Int(score))]),
+        );
+        db.put("scores", id, &d).expect("put");
+    }
+    assert!(db.await_quiescent(std::time::Duration::from_secs(30)));
+    let decoded: Vec<String> = db
+        .query(Query::new("scores").select("profile.score").distinct("profile.score"))
+        .expect("query")
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(decoded.len(), 2, "two distinct scores");
+    let fields = vec!["profile.score".to_string()];
+    let projected: Vec<String> = db
+        .query_projected(Query::new("scores").distinct("profile.score"), &fields)
+        .expect("query")
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(
+        projected, decoded,
+        "the projected lane answers the same distinct rows"
+    );
+}

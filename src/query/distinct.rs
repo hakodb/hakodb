@@ -137,15 +137,34 @@ pub(crate) fn doc_key(id: &str, doc: &HakoDoc, fields: &[String]) -> Vec<u8> {
 
 /// The row key of a projected row (the pairs the projected lane returns).
 pub(crate) fn projected_key(id: &str, row: &[(String, Value)], fields: &[String]) -> Vec<u8> {
-    field_key(
-        id,
-        |field| {
-            row.iter()
-                .find(|(name, _)| name == field)
-                .map(|(_, value)| value.clone())
-        },
-        fields,
-    )
+    field_key(id, |field| projected_value_of(row, field), fields)
+}
+
+/// The value of a field in a projected row.
+///
+/// The projected row carries the **top-level** fields - a nested value is
+/// pruned, not split (the projection names `profile.score`, the row holds
+/// `profile`) - so a dotted path descends into the row's map, the same
+/// rule the document path's `get_path` uses.
+fn projected_value_of(row: &[(String, Value)], field: &str) -> Option<Value> {
+    if let Some((_, value)) = row.iter().find(|(name, _)| name == field) {
+        return Some(value.clone());
+    }
+    let (head, rest) = field.split_once('.')?;
+    let (_, value) = row.iter().find(|(name, _)| name == head)?;
+    let mut current = value.clone();
+    for segment in rest.split('.') {
+        current = match current {
+            Value::Map(fields) => {
+                let (_, value) = fields
+                    .iter()
+                    .find(|(name, _)| name.as_ref() == segment)?;
+                value.clone()
+            }
+            _ => return None,
+        };
+    }
+    Some(current)
 }
 
 /// The de-dup: keep the first row of every distinct key, then cut the
