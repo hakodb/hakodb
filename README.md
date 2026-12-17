@@ -29,7 +29,7 @@ Your app *is* the database host: ideal for local-first/offline-first products, d
 
 ## Key features
 
-- **Engine** — `open/put/get/delete/query`, atomic `write_batch`, serializable transactions, `watch_collection` streams, subcollections; `open_exclusive` refuses a second writable engine on one data dir, `ensure_indexes` declares the boot schema in one idempotent call.
+- **Engine** — `open/put/get/delete/query`, atomic `write_batch`, serializable transactions, `upsert` (write, or update the document that holds the conflict target's value), `watch_collection` streams, subcollections; `open_exclusive` refuses a second writable engine on one data dir, `ensure_indexes` declares the boot schema in one idempotent call.
 - **Queries** — `eq/ne/gt/gte/lt/lte/in/notIn/arrayContains/match/contains/startsWith`, ordering, limit/offset, cursor bounds, `count/sum/avg/min/max`, `distinct` (one row per distinct value), cost-aware parallel planner with projection pushdown.
 - **Indexes** — secondary B-Tree, composite, full-text, HNSW vector (KNN, plus scored/filtered variants and RRF-fused hybrid text+vector search), graph (BFS/Dijkstra) with edge predicates; built asynchronously in the background, or declared up front with idempotent `ensure_indexes`.
 - **Storage** — tiered compaction, group-commit WAL, blob offloading, optional zstd compression (`compression` feature, default-on).
@@ -112,7 +112,7 @@ The same script from C (`hk_hql_execute`) and from JS (`db.hql(...)`). The refer
 
 ## C ABI (multi-language)
 
-Flat C API over opaque handles (`HK_Engine`, `HK_Doc`, `HK_Query`, `HK_Batch`, `HK_Transaction`, `HK_Watch`, `HK_ResultSet`, `HK_HqlSession`, sync handles): CRUD, batches, transactions, queries, HQL, watch, result sets, sync. Build outputs: `target/release/libhakodb.so` (Linux), `.dylib` (macOS), `hakodb.dll` (Windows) + per-target `hakodb.h`.
+Flat C API over opaque handles (`HK_Engine`, `HK_Doc`, `HK_Query`, `HK_Batch`, `HK_Transaction`, `HK_Watch`, `HK_ResultSet`, `HK_HqlSession`, sync handles): CRUD, upserts, batches, transactions, queries, HQL, watch, result sets, sync. Build outputs: `target/release/libhakodb.so` (Linux), `.dylib` (macOS), `hakodb.dll` (Windows) + per-target `hakodb.h`.
 
 Use `hk_query_execute_ex` as the canonical query executor; plain page queries now take a pinned-byte JSON fast path, while projected/cancellable shapes keep the decoded path. Existing execute entry points remain for compatibility but are advisory-deprecated. For index schema lifecycle use `hk_engine_ensure_indexes` / `hk_engine_drop_indexes`; `hk_engine_effective_config` reports durability, index definitions, quiescence, and stats in one call. See [docs/ffi-query-lanes.md](docs/ffi-query-lanes.md) for the materialization trade-offs — the entry points differ in what they return, and only `execute_to_handles` matches `benchmark.cpp`.
 

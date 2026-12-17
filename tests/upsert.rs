@@ -1,0 +1,381 @@
+//! #689: the engine's upsert by conflict target.
+//!
+//! Write the document, or update the one that holds the conflict target's
+//! value: the engine resolves the key (one query - the index when there is
+//! one), then writes once (the engine's own batch). The outcome says which
+//! branch ran.
+//!
+//! The refusals are the point of the shape: an ambiguous conflict target, a
+//! taken id and a conflict field that is not written all **fail loudly** -
+//! never a silently wrong document.
+
+use hakodb::config::{DurabilityMode, HakoConfig};
+use hakodb::document::hako_doc::HakoDoc;
+use hakodb::document::value::Value;
+use hakodb::engine::Hako;
+use hakodb::error::ErrorKind;
+use hakodb::query::query::Query;
+
+fn dir(tag: &str) -> std::path::PathBuf {
+    let p = std::env::temp_dir().join(format!(
+        "hako-upsert-{}-{}-{}",
+        tag,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&p);
+    p
+}
+
+fn open(tag: &str) -> Hako {
+    let cfg = HakoConfig {
+        durability_mode: DurabilityMode::Manual,
+        ..Default::default()
+    };
+    Hako::open(dir(tag), cfg).expect("open")
+}
+
+fn s(v: &str) -> Value {
+    Value::String(v.into())
+}
+
+fn fields(pairs: &[(&str, Value)]) -> Vec<(String, Value)> {
+    pairs
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.clone()))
+        .collect()
+}
+
+fn seed(db: &Hako, id: &str, email: &str, name: &str) {
+    let mut doc = HakoDoc::default();
+    doc.insert("email", s(email));
+    doc.insert("name", s(name));
+    doc.insert("city", s("paris"));
+    db.put("users", id, &doc).expect("put");
+}
+
+/// The collection's documents - the id and the sorted field list (the map's
+/// own order is not the engine's answer).
+fn dump(db: &Hako) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = db
+        .query(Query::new("users"))
+        .expect("query")
+        .into_iter()
+        .map(|(id, doc)| {
+            let mut fields: Vec<String> = doc
+                .fields
+                .iter()
+                .map(|(name, value)| format!("{name}={value:?}"))
+                .collect();
+            fields.sort();
+            (id, fields.join(","))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The hand-written read-then-write - the SDK's own equivalent today: a
+/// query for the conflict target, then a put or a patch.
+fn manual_upsert(
+    db: &Hako,
+    conflict_field: &str,
+    doc_id: &str,
+    fields: &[(String, Value)],
+) -> (String, bool) {
+    let value = fields
+        .iter()
+        .find(|(name, _)| name == conflict_field)
+        .expect("the conflict field")
+        .1
+        .clone();
+    let mut query = Query::new("users");
+    query = query.where_eq(conflict_field, value);
+    let ids: Vec<String> = db
+        .query(query)
+        .expect("query")
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    match ids.as_slice() {
+        [matched] => {
+            db.patch("users", matched, fields.to_vec()).expect("patch");
+            (matched.clone(), false)
+        }
+        [] => {
+            let mut doc = HakoDoc::default();
+            for (name, value) in fields {
+                doc.insert(name, value.clone());
+            }
+            db.put("users", doc_id, &doc).expect("put");
+            (doc_id.to_string(), true)
+        }
+        _ => panic!("the conflict target must identify one document"),
+    }
+}
+
+/// The conflict target is free: the document is **inserted** under the given
+/// id.
+#[test]
+fn the_upsert_inserts_when_the_conflict_target_is_free() {
+    let db = open("insert");
+    let outcome = db
+        .upsert(
+            "users",
+            "email",
+            "u1",
+            fields(&[("email", s("a@b")), ("name", s("alice"))]),
+        )
+        .expect("upsert");
+    assert!(outcome.inserted, "the insert branch");
+    assert_eq!(outcome.doc_id, "u1");
+    let doc = db.get("users", "u1").expect("get").expect("the document");
+    assert_eq!(doc.get_path("email").cloned(), Some(s("a@b")));
+    assert_eq!(doc.get_path("name").cloned(), Some(s("alice")));
+}
+
+/// The conflict target is taken: the matched document is **updated** (the
+/// fields are merged - the unnamed ones survive) and its id is kept.
+#[test]
+fn the_upsert_updates_the_matched_document() {
+    let db = open("update");
+    seed(&db, "existing", "a@b", "alice");
+
+    let outcome = db
+        .upsert(
+            "users",
+            "email",
+            "other-id",
+            fields(&[("email", s("a@b")), ("name", s("alice2"))]),
+        )
+        .expect("upsert");
+    assert!(!outcome.inserted, "the update branch");
+    assert_eq!(outcome.doc_id, "existing", "the matched document's id is kept");
+
+    let doc = db.get("users", "existing").expect("get").expect("the document");
+    assert_eq!(doc.get_path("name").cloned(), Some(s("alice2")), "the named field");
+    assert_eq!(doc.get_path("city").cloned(), Some(s("paris")), "the unnamed field survives");
+    assert!(
+        db.get("users", "other-id").expect("get").is_none(),
+        "the given id is not used on the update branch"
+    );
+}
+
+/// The differential: the upsert answers the same document - and the same
+/// outcome - as the hand-written read-then-write, on both branches.
+#[test]
+fn the_upsert_answers_the_same_as_the_hand_written_read_then_write() {
+    let engine = open("differential-engine");
+    let manual = open("differential-manual");
+    for db in [&engine, &manual] {
+        seed(db, "u1", "a@b", "alice");
+        seed(db, "u2", "c@d", "carol");
+    }
+
+    // The insert branch: the conflict target is free.
+    let written = fields(&[("email", s("new@b")), ("name", s("dave"))]);
+    let a = engine.upsert("users", "email", "u3", written.clone()).expect("upsert");
+    let b = manual_upsert(&manual, "email", "u3", &written);
+    assert_eq!((a.doc_id, a.inserted), (b.0, b.1), "the same outcome");
+    assert_eq!(dump(&engine), dump(&manual), "the same documents");
+
+    // The update branch: the conflict target is taken.
+    let written = fields(&[("email", s("a@b")), ("name", s("alice2"))]);
+    let a = engine.upsert("users", "email", "u4", written.clone()).expect("upsert");
+    let b = manual_upsert(&manual, "email", "u4", &written);
+    assert_eq!((a.doc_id, a.inserted), (b.0, b.1), "the same outcome");
+    assert_eq!(dump(&engine), dump(&manual), "the same documents");
+}
+
+/// The index lane: with a secondary index on the conflict field the upsert
+/// answers the same (the lookup is the index's point lookup).
+#[test]
+fn the_upsert_answers_the_same_over_the_index_lane() {
+    let db = open("indexed");
+    db.create_index("users", "email").expect("index");
+    seed(&db, "u1", "a@b", "alice");
+
+    let outcome = db
+        .upsert(
+            "users",
+            "email",
+            "other-id",
+            fields(&[("email", s("a@b")), ("name", s("alice2"))]),
+        )
+        .expect("upsert");
+    assert!(!outcome.inserted);
+    assert_eq!(outcome.doc_id, "u1");
+    let doc = db.get("users", "u1").expect("get").expect("the document");
+    assert_eq!(doc.get_path("name").cloned(), Some(s("alice2")));
+}
+
+/// The index is created **after** the write: the backfill is in flight and
+/// the index answers a partial match set - the upsert must not read the
+/// stale "no match" and insert a **duplicate**.
+#[test]
+fn the_upsert_does_not_duplicate_while_the_index_backfills() {
+    let db = open("backfill");
+    seed(&db, "u1", "a@b", "alice");
+    db.create_index("users", "email").expect("index");
+
+    let outcome = db
+        .upsert(
+            "users",
+            "email",
+            "u2",
+            fields(&[("email", s("a@b")), ("name", s("alice2"))]),
+        )
+        .expect("upsert");
+    assert!(!outcome.inserted, "the matched document is updated");
+    assert_eq!(outcome.doc_id, "u1");
+
+    let ids: Vec<String> = db
+        .query(Query::new("users"))
+        .expect("query")
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(ids.len(), 1, "no duplicate: {ids:?}");
+}
+
+/// The id is already taken while the conflict target does not match: the
+/// insert would **replace** that document - the upsert refuses, loudly.
+#[test]
+fn the_upsert_refuses_to_replace_a_document_under_another_id() {
+    let db = open("id-taken");
+    seed(&db, "u1", "other@b", "bob");
+
+    let err = db
+        .upsert(
+            "users",
+            "email",
+            "u1",
+            fields(&[("email", s("a@b")), ("name", s("alice"))]),
+        )
+        .expect_err("the insert would replace the document");
+    assert!(err.to_string().contains("already exists"), "{err}");
+    let doc = db.get("users", "u1").expect("get").expect("the document");
+    assert_eq!(doc.get_path("name").cloned(), Some(s("bob")), "the document survives");
+}
+
+/// The conflict target does not identify a document: the upsert refuses.
+#[test]
+fn the_upsert_refuses_an_ambiguous_conflict_target() {
+    let db = open("ambiguous");
+    seed(&db, "u1", "a@b", "alice");
+    seed(&db, "u2", "a@b", "alice2");
+
+    let err = db
+        .upsert("users", "email", "u3", fields(&[("email", s("a@b"))]))
+        .expect_err("the conflict target does not identify a document");
+    assert!(err.to_string().contains("more than one document"), "{err}");
+    assert!(
+        db.get("users", "u3").expect("get").is_none(),
+        "nothing was written"
+    );
+}
+
+/// The conflict target's value is unknown: the field is not among the
+/// written fields - the upsert refuses.
+#[test]
+fn the_upsert_refuses_a_conflict_field_that_is_not_written() {
+    let db = open("not-written");
+    let err = db
+        .upsert("users", "email", "u1", fields(&[("name", s("alice"))]))
+        .expect_err("the conflict target's value is unknown");
+    assert!(err.to_string().contains("not among the written fields"), "{err}");
+    assert!(
+        db.get("users", "u1").expect("get").is_none(),
+        "nothing was written"
+    );
+}
+
+/// The conflict target is a **top-level** field: a nested one is refused.
+#[test]
+fn the_upsert_refuses_a_nested_conflict_field() {
+    let db = open("nested");
+    let err = db
+        .upsert(
+            "users",
+            "profile.email",
+            "u1",
+            fields(&[("profile.email", s("a@b"))]),
+        )
+        .expect_err("the conflict target must be top-level");
+    assert!(err.to_string().contains("top-level"), "{err}");
+}
+
+/// The uniqueness gate applies as it does to every write: the update branch
+/// re-claims the **same** document's tuple (a rewrite - allowed), while a
+/// second document claiming the tuple is refused by the admission gate.
+#[test]
+fn the_upsert_runs_under_the_unique_index_gate() {
+    let db = open("unique");
+    db.create_composite_index_ex(
+        "users",
+        vec![(
+            "email".into(),
+            hakodb::index::composite::definition::SortDirection::Asc,
+        )],
+        true,
+        false,
+        None,
+    )
+    .expect("the unique index");
+
+    // The insert branch: the tuple is free.
+    let outcome = db
+        .upsert(
+            "users",
+            "email",
+            "u1",
+            fields(&[("email", s("a@b")), ("name", s("alice"))]),
+        )
+        .expect("upsert");
+    assert!(outcome.inserted);
+
+    // The update branch: the same document re-claims its own tuple - a
+    // rewrite, not a new claim.
+    let outcome = db
+        .upsert(
+            "users",
+            "email",
+            "u2",
+            fields(&[("email", s("a@b")), ("name", s("alice2"))]),
+        )
+        .expect("upsert");
+    assert!(!outcome.inserted);
+    assert_eq!(outcome.doc_id, "u1");
+
+    // A different document claiming the tuple: the gate refuses.
+    let mut doc = HakoDoc::default();
+    doc.insert("email", s("a@b"));
+    let err = db.put("users", "u3", &doc).expect_err("the gate refuses");
+    assert!(matches!(err.kind(), ErrorKind::UniqueViolation), "{err:?}");
+}
+
+/// The conflict target's value is not a string: the lookup keys on the
+/// value's own shape.
+#[test]
+fn the_upsert_works_on_a_numeric_conflict_target() {
+    let db = open("numeric");
+    let mut doc = HakoDoc::default();
+    doc.insert("serial", Value::Int(42));
+    db.put("things", "t1", &doc).expect("put");
+
+    let outcome = db
+        .upsert(
+            "things",
+            "serial",
+            "t2",
+            fields(&[("serial", Value::Int(42)), ("name", s("thing"))]),
+        )
+        .expect("upsert");
+    assert!(!outcome.inserted);
+    assert_eq!(outcome.doc_id, "t1");
+    let doc = db.get("things", "t1").expect("get").expect("the document");
+    assert_eq!(doc.get_path("name").cloned(), Some(s("thing")));
+}

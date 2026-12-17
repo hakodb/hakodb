@@ -6,5 +6,5 @@ pub mod softdel;
 pub use engine::{
     AccessOp, AuditEntry, BatchMutation, ChangeEvent, ChangeKind, ExplainReport, Hako,
     IndexSchema, QuiescenceStatus, RetryPolicy, SecurityRule, SerializableTransaction,
-    TraverseHit, Transaction,
+    TraverseHit, Transaction, UpsertOutcome,
 };
