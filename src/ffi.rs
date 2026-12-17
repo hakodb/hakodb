@@ -7911,6 +7911,318 @@ pub extern "C" fn hk_engine_query_nested(
     })
 }
 
+// --- 3c. THE HQL SURFACE (#668) ---
+
+/// An HQL session handle - the transaction state between the statements.
+///
+/// The session holds the engine (so the engine cannot be freed under it)
+/// and the open transaction. Free with [`hk_hql_free`].
+#[allow(non_camel_case_types)]
+pub struct HK_HqlSession {
+    engine: std::sync::Arc<Hako>,
+    tx: Option<crate::engine::SerializableTransaction>,
+}
+
+/// The class of the last HQL error on this thread (the HQL surface's own
+/// taxonomy - the engine's `hk_error_last_kind` carries the **engine**
+/// classification, e.g. the retryable conflict of a failed commit).
+///
+/// 0 = none, 1 = parse, 2 = plan, 3 = runtime.
+#[no_mangle]
+pub extern "C" fn hk_hql_error_kind() -> i32 {
+    HQL_ERROR_KIND.with(|k| k.get())
+}
+
+thread_local! {
+    /// The class of the last HQL error (see [`hk_hql_error_kind`]).
+    static HQL_ERROR_KIND: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+/// Record an HQL failure: the message (with its class prefix) and the
+/// class. A runtime failure keeps the engine's classification (the failed
+/// commit's conflict stays retryable).
+fn set_hql_error(error: &crate::hql::HqlError) -> i32 {
+    use crate::hql::HqlError;
+    match error {
+        HqlError::Parse { .. } => HQL_ERROR_KIND.with(|k| k.set(1)),
+        HqlError::Plan { .. } => HQL_ERROR_KIND.with(|k| k.set(2)),
+        HqlError::Runtime { .. } => HQL_ERROR_KIND.with(|k| k.set(3)),
+    }
+    match error {
+        HqlError::Runtime {
+            engine: Some(engine),
+            ..
+        } => set_last_error_err(engine),
+        _ => set_last_error_err(error.to_string()),
+    }
+}
+
+/// The HQL parameters from the caller's JSON: an object binds the **named**
+/// parameters (`{"min": 18}`), an array binds the **positional** ones
+/// (`[18]`), and NULL/empty binds none.
+fn hql_params_from_json(params_json: *const c_char) -> Result<crate::hql::HqlParams, String> {
+    if params_json.is_null() {
+        return Ok(crate::hql::HqlParams::new());
+    }
+    let text = cstr_to_string(params_json)?;
+    if text.trim().is_empty() {
+        return Ok(crate::hql::HqlParams::new());
+    }
+    let json: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| format!("the parameters are not valid JSON: {e}"))?;
+    match json {
+        serde_json::Value::Null => Ok(crate::hql::HqlParams::new()),
+        serde_json::Value::Object(map) => {
+            let mut params = crate::hql::HqlParams::new();
+            for (name, value) in map {
+                let value = crate::document::value::Value::from_json(value)
+                    .map_err(|e| format!("the parameter `{name}` is not a value: {e}"))?;
+                params = params.with(&name, value);
+            }
+            Ok(params)
+        }
+        serde_json::Value::Array(items) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                values.push(
+                    crate::document::value::Value::from_json(item)
+                        .map_err(|e| format!("a positional parameter is not a value: {e}"))?,
+                );
+            }
+            Ok(crate::hql::HqlParams::positional(values))
+        }
+        _ => Err("the parameters are a JSON object or an array".into()),
+    }
+}
+
+/// The HQL rows as the FFI's JSON shape (the study's §10): one object per
+/// row, the document's key under `_id` (absent for a row that is not a
+/// document) and the output columns beside it.
+///
+/// The shape is written by hand: the **key comes first** and the columns
+/// keep the **SELECT's order** - `serde_json`'s map sorts the keys, and a
+/// sorted row would lose the order the Rust API keeps.
+///
+/// The key rides under `_id` (HQL's reserved, underscore-prefixed
+/// namespace), **not** under `id`: a document's own `id` field is common,
+/// and the flat JSON has one `id` slot - the two would collide, and one of
+/// them would be lost.
+fn hql_rows_to_json(rows: &[crate::hql::HqlRow]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128);
+    out.push(b'[');
+    for (index, row) in rows.iter().enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        out.push(b'{');
+        let mut first = true;
+        if !row.id.is_empty() {
+            out.extend_from_slice(b"\"_id\":");
+            push_json_string(&mut out, &row.id);
+            first = false;
+        }
+        for (name, value) in &row.fields {
+            if !first {
+                out.push(b',');
+            }
+            first = false;
+            push_json_string(&mut out, name);
+            out.push(b':');
+            let encoded = serde_json::to_string(&value_to_json(value)).expect("a value serializes");
+            out.extend_from_slice(encoded.as_bytes());
+        }
+        out.push(b'}');
+    }
+    out.push(b']');
+    out
+}
+
+/// Append a JSON string (quoted and escaped).
+fn push_json_string(out: &mut Vec<u8>, text: &str) {
+    let encoded = serde_json::to_string(text).expect("a string serializes");
+    out.extend_from_slice(encoded.as_bytes());
+}
+
+/// Run an HQL script against the engine.
+///
+/// `hql` is the script, `params_json` the parameters (a JSON object for
+/// the named parameters, a JSON array for the positional ones, NULL for
+/// none). The result is the rows as a JSON array - the same shape the
+/// study's §10 fixes for the SDKs. Free with `hk_string_free`; NULL on
+/// failure (the message is in the last error, the class in
+/// `hk_hql_error_kind`).
+#[no_mangle]
+pub extern "C" fn hk_hql_execute(
+    engine: *mut HK_Engine,
+    hql: *const c_char,
+    params_json: *const c_char,
+) -> *mut c_char {
+    safety_shield!(std::ptr::null_mut(), {
+        if engine.is_null() {
+            set_last_error_err("null engine handle");
+            return std::ptr::null_mut();
+        }
+        let script = match cstr_to_string(hql) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error_err(e);
+                return std::ptr::null_mut();
+            }
+        };
+        let params = match hql_params_from_json(params_json) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error_err(e);
+                return std::ptr::null_mut();
+            }
+        };
+        let engine = unsafe { &*engine };
+        match engine.db.hql(&script, &params) {
+            Ok(rows) => {
+                clear_last_error();
+                HQL_ERROR_KIND.with(|k| k.set(0));
+                json_to_cstring(hql_rows_to_json(&rows)).into_raw()
+            }
+            Err(e) => {
+                set_hql_error(&e);
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// Open an HQL session - the transaction state between the statements.
+///
+/// The session holds the engine and the transaction, so a `BEGIN` in one
+/// call and a `COMMIT` in the next are one transaction. Free with
+/// `hk_hql_free`; NULL on failure.
+#[no_mangle]
+pub extern "C" fn hk_hql_begin(engine: *mut HK_Engine) -> *mut HK_HqlSession {
+    safety_shield!(std::ptr::null_mut(), {
+        if engine.is_null() {
+            set_last_error_err("null engine handle");
+            return std::ptr::null_mut();
+        }
+        let engine = unsafe { &*engine };
+        Box::into_raw(Box::new(HK_HqlSession {
+            engine: engine.db.clone(),
+            tx: None,
+        }))
+    })
+}
+
+/// Run an HQL script in the session.
+///
+/// The rows as a JSON array (the same shape as `hk_hql_execute`); free
+/// with `hk_string_free`; NULL on failure (the message is in the last
+/// error, the class in `hk_hql_error_kind`).
+#[no_mangle]
+pub extern "C" fn hk_hql_execute_in(
+    session: *mut HK_HqlSession,
+    hql: *const c_char,
+    params_json: *const c_char,
+) -> *mut c_char {
+    safety_shield!(std::ptr::null_mut(), {
+        if session.is_null() {
+            set_last_error_err("null HQL session handle");
+            return std::ptr::null_mut();
+        }
+        let script = match cstr_to_string(hql) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error_err(e);
+                return std::ptr::null_mut();
+            }
+        };
+        let params = match hql_params_from_json(params_json) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error_err(e);
+                return std::ptr::null_mut();
+            }
+        };
+        let session = unsafe { &mut *session };
+        match crate::hql::execute_script(&session.engine, &mut session.tx, &script, &params) {
+            Ok(rows) => {
+                clear_last_error();
+                HQL_ERROR_KIND.with(|k| k.set(0));
+                json_to_cstring(hql_rows_to_json(&rows)).into_raw()
+            }
+            Err(e) => {
+                set_hql_error(&e);
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// Commit the session's transaction - the engine's own conflict detection.
+///
+/// 0 = committed, -1 = the conflict (the message is in the last error; the
+/// engine's classification stays retryable - `hk_error_is_retryable`).
+#[no_mangle]
+pub extern "C" fn hk_hql_commit(session: *mut HK_HqlSession) -> i32 {
+    safety_shield!(-1, {
+        if session.is_null() {
+            set_last_error_err("null HQL session handle");
+            return -1;
+        }
+        let session = unsafe { &mut *session };
+        let Some(tx) = session.tx.take() else {
+            set_last_error_err("`COMMIT` without a `BEGIN`");
+            HQL_ERROR_KIND.with(|k| k.set(2));
+            return -1;
+        };
+        match tx.commit(&session.engine) {
+            Ok(_) => {
+                clear_last_error();
+                HQL_ERROR_KIND.with(|k| k.set(0));
+                0
+            }
+            Err(e) => {
+                set_last_error_err(e);
+                HQL_ERROR_KIND.with(|k| k.set(3));
+                -1
+            }
+        }
+    })
+}
+
+/// Roll the session's transaction back - the mutations never reach the
+/// engine.
+///
+/// 0 = rolled back, -1 = the failure (the message is in the last error).
+#[no_mangle]
+pub extern "C" fn hk_hql_rollback(session: *mut HK_HqlSession) -> i32 {
+    safety_shield!(-1, {
+        if session.is_null() {
+            set_last_error_err("null HQL session handle");
+            return -1;
+        }
+        let session = unsafe { &mut *session };
+        let Some(tx) = session.tx.take() else {
+            set_last_error_err("`ROLLBACK` without a `BEGIN`");
+            HQL_ERROR_KIND.with(|k| k.set(2));
+            return -1;
+        };
+        drop(tx);
+        clear_last_error();
+        HQL_ERROR_KIND.with(|k| k.set(0));
+        0
+    })
+}
+
+/// Free an HQL session. The open transaction (if any) is dropped - the
+/// mutations never reach the engine.
+#[no_mangle]
+pub extern "C" fn hk_hql_free(session: *mut HK_HqlSession) {
+    safety_shield!((), {
+        if !session.is_null() {
+            drop(unsafe { Box::from_raw(session) });
+        }
+    })
+}
+
 // --- 4. DIAGNOSTICS & MAINTENANCE ---
 
 #[no_mangle]

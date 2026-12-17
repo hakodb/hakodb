@@ -99,9 +99,20 @@ See [`example/rust/basic`](example/rust/basic) for a complete runnable project.
 
 > **Sync carries defs, not state** — backlink/edge indexes rebuild locally from replicated documents, same as HNSW graphs.
 
+## HQL (the command language)
+
+HQL is the **command language** over HakoDB's generic NoSQL API - a CQL/SQL-like surface for the select, the mutation, the transaction, the graph and the vector commands. It is not a second query engine: every statement lowers to the engine's own calls, so the planner, the index selection, the residual filters, the cursor window and the ordering are the engine's.
+
+```rust,ignore
+let rows = db.hql("SELECT name, age FROM users WHERE age >= $min ORDER BY age DESC LIMIT 10",
+    &HqlParams::new().with("min", Value::Int(18)))?;
+```
+
+The same script from C (`hk_hql_execute`) and from JS (`db.hql(...)`). The reference is in [docs/hql-reference.md](docs/hql-reference.md), the runnable tour in [docs/hql-examples.md](docs/hql-examples.md), and the study behind the language in [docs/hql-design.md](docs/hql-design.md).
+
 ## C ABI (multi-language)
 
-Flat C API over opaque handles (`HK_Engine`, `HK_Doc`, `HK_Query`, `HK_Batch`, `HK_Transaction`, `HK_Watch`, `HK_ResultSet`, sync handles): CRUD, batches, transactions, queries, watch, result sets, sync. Build outputs: `target/release/libhakodb.so` (Linux), `.dylib` (macOS), `hakodb.dll` (Windows) + per-target `hakodb.h`.
+Flat C API over opaque handles (`HK_Engine`, `HK_Doc`, `HK_Query`, `HK_Batch`, `HK_Transaction`, `HK_Watch`, `HK_ResultSet`, `HK_HqlSession`, sync handles): CRUD, batches, transactions, queries, HQL, watch, result sets, sync. Build outputs: `target/release/libhakodb.so` (Linux), `.dylib` (macOS), `hakodb.dll` (Windows) + per-target `hakodb.h`.
 
 Use `hk_query_execute_ex` as the canonical query executor; plain page queries now take a pinned-byte JSON fast path, while projected/cancellable shapes keep the decoded path. Existing execute entry points remain for compatibility but are advisory-deprecated. For index schema lifecycle use `hk_engine_ensure_indexes` / `hk_engine_drop_indexes`; `hk_engine_effective_config` reports durability, index definitions, quiescence, and stats in one call. See [docs/ffi-query-lanes.md](docs/ffi-query-lanes.md) for the materialization trade-offs — the entry points differ in what they return, and only `execute_to_handles` matches `benchmark.cpp`.
 

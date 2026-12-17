@@ -1,0 +1,331 @@
+// The HQL surface in the FFI (#668, the HQL Phase 7).
+//
+// The Rust surface (`hakodb::hql`, Phases 2-6) landed in the Rust API
+// only: a C/JS consumer could not run an HQL script, could not bind the
+// parameters, and could not open a session (the transaction state between
+// the statements).
+//
+// The tests bind to the cdylib via extern "C" - the same style as the
+// other FFI tests (`ffi_nested_family.rs`).
+
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_int};
+use std::path::PathBuf;
+
+#[repr(C)]
+pub struct HK_Engine {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct HK_HqlSession {
+    _private: [u8; 0],
+}
+
+#[cfg_attr(windows, link(name = "hakodb.dll", kind = "dylib"))]
+#[cfg_attr(not(windows), link(name = "hakodb", kind = "dylib"))]
+extern "C" {
+    fn hk_engine_open(path: *const c_char) -> *mut HK_Engine;
+    fn hk_engine_free(engine: *mut HK_Engine);
+    fn hk_engine_is_indexes_ready(engine: *mut HK_Engine) -> bool;
+    fn hk_doc_new() -> *mut HK_Doc;
+    fn hk_doc_free(doc: *mut HK_Doc);
+    fn hk_doc_insert_str(doc: *mut HK_Doc, key: *const c_char, value: *const c_char) -> c_int;
+    fn hk_doc_insert_int(doc: *mut HK_Doc, key: *const c_char, value: i64) -> c_int;
+    fn hk_engine_insert(engine: *mut HK_Engine, collection: *const c_char, id: *const c_char, doc: *const HK_Doc) -> c_int;
+    fn hk_engine_get(engine: *mut HK_Engine, collection: *const c_char, id: *const c_char) -> *mut HK_Doc;
+    fn hk_hql_execute(
+        engine: *mut HK_Engine,
+        hql: *const c_char,
+        params_json: *const c_char,
+    ) -> *mut c_char;
+    fn hk_hql_begin(engine: *mut HK_Engine) -> *mut HK_HqlSession;
+    fn hk_hql_execute_in(
+        session: *mut HK_HqlSession,
+        hql: *const c_char,
+        params_json: *const c_char,
+    ) -> *mut c_char;
+    fn hk_hql_commit(session: *mut HK_HqlSession) -> c_int;
+    fn hk_hql_rollback(session: *mut HK_HqlSession) -> c_int;
+    fn hk_hql_free(session: *mut HK_HqlSession);
+    fn hk_hql_error_kind() -> c_int;
+    fn hk_string_free(s: *mut c_char);
+    fn hk_last_error() -> *const c_char;
+}
+
+#[repr(C)]
+pub struct HK_Doc {
+    _private: [u8; 0],
+}
+
+fn cs(s: &str) -> CString {
+    CString::new(s).unwrap()
+}
+
+fn read_cstr(ptr: *mut c_char) -> String {
+    assert!(!ptr.is_null(), "null C string from FFI");
+    let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+    unsafe { hk_string_free(ptr) };
+    s
+}
+
+fn last_error() -> String {
+    let ptr = unsafe { hk_last_error() };
+    if ptr.is_null() {
+        return String::new();
+    }
+    unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+}
+
+fn temp_dir(suffix: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tid = format!("{:?}", std::thread::current().id());
+    std::env::temp_dir().join(format!("fl-hql-{suffix}-{nanos}-{tid}"))
+}
+
+/// Wait for the async recovery thread - a query fired immediately after
+/// open() can fall through the planner's readiness guard.
+fn wait_for_indexes(engine: *mut HK_Engine) {
+    for _ in 0..200 {
+        if unsafe { hk_engine_is_indexes_ready(engine) } {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("indexes never became ready");
+}
+
+/// Open an engine with one user in it.
+fn open_with_user(suffix: &str) -> (*mut HK_Engine, PathBuf) {
+    let dir = temp_dir(suffix);
+    let path = cs(dir.to_str().unwrap());
+    let engine = unsafe { hk_engine_open(path.as_ptr()) };
+    assert!(!engine.is_null(), "engine open");
+    wait_for_indexes(engine);
+
+    let doc = unsafe { hk_doc_new() };
+    unsafe {
+        hk_doc_insert_str(doc, cs("name").as_ptr(), cs("alice").as_ptr());
+        hk_doc_insert_int(doc, cs("age").as_ptr(), 30);
+        assert_eq!(
+            hk_engine_insert(engine, cs("users").as_ptr(), cs("u1").as_ptr(), doc),
+            0
+        );
+        hk_doc_free(doc);
+    }
+    (engine, dir)
+}
+
+/// The script answers the rows as a JSON array - the shape the study's §10
+/// fixes for the SDKs: the **key first** (under `_id`), the columns in the
+/// **SELECT's order**.
+#[test]
+fn the_script_answers_the_rows_as_json() {
+    let (engine, dir) = open_with_user("rows");
+    let json = unsafe { hk_hql_execute(engine, cs("SELECT name, age FROM users").as_ptr(), std::ptr::null()) };
+    let rows = read_cstr(json);
+    assert_eq!(
+        rows, r#"[{"_id":"u1","name":"alice","age":30}]"#,
+        "the row carries the key and the columns, in order"
+    );
+
+    unsafe { hk_engine_free(engine) };
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A document's own `id` field keeps its name - the key rides under `_id`,
+/// so the two never collide.
+#[test]
+fn a_document_id_field_does_not_collide_with_the_key() {
+    let (engine, dir) = open_with_user("idfield");
+    let doc = unsafe { hk_doc_new() };
+    unsafe {
+        hk_doc_insert_str(doc, cs("id").as_ptr(), cs("external-1").as_ptr());
+        assert_eq!(
+            hk_engine_insert(engine, cs("users").as_ptr(), cs("u1").as_ptr(), doc),
+            0
+        );
+        hk_doc_free(doc);
+    }
+    let json = unsafe { hk_hql_execute(engine, cs("SELECT * FROM users").as_ptr(), std::ptr::null()) };
+    let rows = read_cstr(json);
+    assert_eq!(
+        rows, r#"[{"_id":"u1","id":"external-1"}]"#,
+        "the key and the field keep their own names"
+    );
+
+    unsafe { hk_engine_free(engine) };
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The named parameters bind from a JSON object.
+#[test]
+fn the_named_parameters_bind_from_a_json_object() {
+    let (engine, dir) = open_with_user("named");
+    let json = unsafe {
+        hk_hql_execute(
+            engine,
+            cs("SELECT name FROM users WHERE age = $age").as_ptr(),
+            cs("{\"age\":30}").as_ptr(),
+        )
+    };
+    let rows = read_cstr(json);
+    assert!(rows.contains("alice"), "the filter matched: {rows}");
+
+    // A parameter that does not match answers no rows.
+    let json = unsafe {
+        hk_hql_execute(
+            engine,
+            cs("SELECT name FROM users WHERE age = $age").as_ptr(),
+            cs("{\"age\":99}").as_ptr(),
+        )
+    };
+    assert_eq!(read_cstr(json), "[]", "the filter matched nothing");
+
+    unsafe { hk_engine_free(engine) };
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The positional parameters bind from a JSON array.
+#[test]
+fn the_positional_parameters_bind_from_a_json_array() {
+    let (engine, dir) = open_with_user("positional");
+    let json = unsafe {
+        hk_hql_execute(
+            engine,
+            cs("SELECT name FROM users WHERE age = $1").as_ptr(),
+            cs("[30]").as_ptr(),
+        )
+    };
+    let rows = read_cstr(json);
+    assert!(rows.contains("alice"), "the filter matched: {rows}");
+
+    unsafe { hk_engine_free(engine) };
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The session holds the transaction across the calls - the commit applies
+/// the writes.
+#[test]
+fn the_session_commits_its_writes() {
+    let (engine, dir) = open_with_user("commit");
+    let session = unsafe { hk_hql_begin(engine) };
+    assert!(!session.is_null(), "session begin");
+
+    let json = unsafe {
+        hk_hql_execute_in(
+            session,
+            cs("BEGIN; INSERT INTO users ID 'u2' VALUES {name: 'bob', age: 25}").as_ptr(),
+            std::ptr::null(),
+        )
+    };
+    assert!(!json.is_null(), "the insert ran: {}", last_error());
+    read_cstr(json);
+
+    // Before the commit the write is still buffered.
+    let doc = unsafe { hk_engine_get(engine, cs("users").as_ptr(), cs("u2").as_ptr()) };
+    assert!(doc.is_null(), "the buffered write is not in the engine yet");
+    unsafe { hk_doc_free(doc) };
+
+    assert_eq!(unsafe { hk_hql_commit(session) }, 0, "the commit");
+    let doc = unsafe { hk_engine_get(engine, cs("users").as_ptr(), cs("u2").as_ptr()) };
+    assert!(!doc.is_null(), "the write landed");
+    unsafe { hk_doc_free(doc) };
+
+    unsafe { hk_hql_free(session) };
+    unsafe { hk_engine_free(engine) };
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The rollback drops the writes - they never reach the engine.
+#[test]
+fn the_session_rollback_drops_the_writes() {
+    let (engine, dir) = open_with_user("rollback");
+    let session = unsafe { hk_hql_begin(engine) };
+    let json = unsafe {
+        hk_hql_execute_in(
+            session,
+            cs("BEGIN; INSERT INTO users ID 'u2' VALUES {name: 'bob', age: 25}").as_ptr(),
+            std::ptr::null(),
+        )
+    };
+    assert!(!json.is_null(), "the insert ran: {}", last_error());
+    read_cstr(json);
+
+    assert_eq!(unsafe { hk_hql_rollback(session) }, 0, "the rollback");
+    let doc = unsafe { hk_engine_get(engine, cs("users").as_ptr(), cs("u2").as_ptr()) };
+    assert!(doc.is_null(), "the rolled-back write never landed");
+    unsafe { hk_doc_free(doc) };
+
+    unsafe { hk_hql_free(session) };
+    unsafe { hk_engine_free(engine) };
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The error classes are distinguishable - the parse, the plan and the
+/// runtime class (the study's §10 error taxonomy, typed for the SDKs).
+#[test]
+fn the_error_classes_are_distinguishable() {
+    let (engine, dir) = open_with_user("errors");
+
+    // The parse class.
+    let json = unsafe { hk_hql_execute(engine, cs("SELECT FROM users").as_ptr(), std::ptr::null()) };
+    assert!(json.is_null(), "the broken script must fail");
+    assert_eq!(unsafe { hk_hql_error_kind() }, 1, "the parse class");
+    assert!(
+        last_error().starts_with("parse:"),
+        "the message names the class: {}",
+        last_error()
+    );
+
+    // The plan class - a mutation on the point-read path.
+    let json = unsafe {
+        hk_hql_execute(
+            engine,
+            cs("INSERT INTO users/u1 ID 'x' VALUES {name: 'x'}").as_ptr(),
+            std::ptr::null(),
+        )
+    };
+    assert!(json.is_null(), "the refused mutation must fail");
+    assert_eq!(unsafe { hk_hql_error_kind() }, 2, "the plan class");
+    assert!(
+        last_error().starts_with("plan:"),
+        "the message names the class: {}",
+        last_error()
+    );
+
+    // The runtime class - the engine failed (the arithmetic over a string
+    // is a runtime error, never a silent zero).
+    let json = unsafe {
+        hk_hql_execute(
+            engine,
+            cs("SELECT name * 2 AS doubled FROM users").as_ptr(),
+            std::ptr::null(),
+        )
+    };
+    assert!(json.is_null(), "the broken arithmetic must fail");
+    assert_eq!(unsafe { hk_hql_error_kind() }, 3, "the runtime class");
+    assert!(
+        last_error().starts_with("runtime:"),
+        "the message names the class: {}",
+        last_error()
+    );
+
+    unsafe { hk_engine_free(engine) };
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The commit without a begin is refused - and the class says so.
+#[test]
+fn the_commit_without_a_begin_is_refused() {
+    let (engine, dir) = open_with_user("nobegin");
+    let session = unsafe { hk_hql_begin(engine) };
+    assert_eq!(unsafe { hk_hql_commit(session) }, -1, "the commit");
+    assert_eq!(unsafe { hk_hql_error_kind() }, 2, "the plan class");
+
+    unsafe { hk_hql_free(session) };
+    unsafe { hk_engine_free(engine) };
+    std::fs::remove_dir_all(&dir).ok();
+}

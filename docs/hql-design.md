@@ -439,8 +439,8 @@ and the language that does not expose them is the poorer one.
 | `SELECT * FROM c/id` | `Hako::get(c, id)` (the point read) |
 | `SELECT a, b FROM c/id` | the projected point read: `Hako::get_projected(c, id, &["a","b"])` + HQL's evaluator - the engine decodes only the wanted fields (the pushdown, Phase 4) |
 | `SELECT ... FROM c/p/s` | `Hako::query(Query)` over the collection named `c/p/s` - the **nested collection path** (the full path, the name the nested API builds) |
-| `SELECT COUNT(*), SUM(x) FROM c [WHERE ...]` | `Hako::execute_aggregation(Query)` |
-| `SELECT dept, COUNT(*) FROM c GROUP BY dept` | `Hako::execute_grouped_aggregation(Query)` |
+| `SELECT COUNT(*), SUM(x) FROM c [WHERE ...]` | `Hako::execute_aggregation(Query)` - **Phase 8** (the engine call exists; the language does not expose it yet) |
+| `SELECT dept, COUNT(*) FROM c GROUP BY dept` | `Hako::execute_grouped_aggregation(Query)` - **Phase 8** (the engine call exists; the language does not expose it yet) |
 | `INSERT INTO c ID 'u1' VALUES {...}` | `Hako::put(c, "u1", doc)` - the engine's insert **always** takes the document id (there is no id generation in the engine), so the language takes it explicitly; the id may be a parameter (`ID $id`) |
 | `UPDATE c SET a = 1 WHERE ...` | `Hako::patch_where(Query, updates)` |
 | `DELETE FROM c WHERE ...` | `Hako::delete_where(Query)` |
@@ -582,12 +582,13 @@ pub struct HqlRow {
 ```
 
 * a `SELECT` row: the id + the projected columns;
-* an **aggregate-only** row (`SELECT COUNT(*) FROM c`): the id is empty
-  and the fields are the aggregates (`count`, `sum_x`, ...) - the engine's
-  `execute_aggregation` returns a `HashMap<String, f64>`, so HQL's
-  aggregate-only row is one row with the map's entries;
-* a **grouped** row (`GROUP BY`): the id is empty, the fields are the
-  group key columns + the aggregate columns (the engine's `GroupRow`).
+* an **aggregate-only** row (`SELECT COUNT(*) FROM c` - **Phase 8**): the
+  id is empty and the fields are the aggregates (`count`, `sum_x`, ...) -
+  the engine's `execute_aggregation` returns a `HashMap<String, f64>`, so
+  HQL's aggregate-only row is one row with the map's entries;
+* a **grouped** row (`GROUP BY` - **Phase 8**): the id is empty, the
+  fields are the group key columns + the aggregate columns (the engine's
+  `GroupRow`).
 
 **The mutation rows (Phase 6).** The mutation commands answer **one row**
 each - the write's own result, not the documents it touched:
@@ -629,10 +630,20 @@ row, not `NULL` and not an error. A stored `NULL` is a value: the
 arithmetic over it is a runtime error, never a silent `NULL` (§12.4).
 
 **The FFI/JS shape:** one JSON object per row -
-`{"id":"u1","name":"alice","doubleScore":60}` - and for an aggregate-only
-or grouped result, one object per group/row without an `id` key. The FFI
+`{"_id":"u1","name":"alice","doubleScore":60}` - and for an aggregate-only
+or grouped result, one object per group/row without an `_id` key. The FFI
 returns the same JSON string shape as `hk_query_execute` (a `char*` the
 caller frees), so the SDKs have one row decoder.
+
+**The key rides under `_id`, not under `id`.** The Rust shape keeps the
+document's key (`HqlRow.id`) **apart** from the columns, so a document's
+own `id` field is just another column there. The flat JSON has **one**
+`id` slot - and a document's own `id` field is common. Under `id` one of
+the two would be lost (a duplicate key is not a JSON contract); under
+`_id` - HQL's **reserved, underscore-prefixed** namespace, next to
+`_depth`/`_path`/`_score` - they never collide. The rule is the same one
+the reserved columns follow: an underscore-prefixed name is the
+language's, not the document's.
 
 ---
 
@@ -790,10 +801,20 @@ hk_hql_execute_in(session, hql, params_json) -> char*
 hk_hql_commit(session) -> int
 hk_hql_rollback(session) -> int
 hk_hql_free(session)
+hk_hql_error_kind() -> int                          // 0 none, 1 parse, 2 plan, 3 runtime
 ```
 
 The JSON row shape is the one in §10, so the SDKs have one decoder. The
 parameters are a JSON object (or array).
+
+**The error class is a code, not a string.** §14 puts the class in the
+message's prefix (`parse:`, `plan:`, `runtime:`) for the humans; the SDKs
+need it **typed**, and an SDK that parses the prefix is string-matching an
+error message. So the HQL surface carries its own classification
+(`hk_hql_error_kind`: 1 = parse, 2 = plan, 3 = runtime) next to the
+message - separate from the engine's `hk_error_last_kind`, which carries
+the **engine** classification (e.g. the retryable conflict of a failed
+commit).
 
 **The JS SDK** (hakojs): `hql(query, params?)` -> the rows; and a session
 for the transaction form. The SDK maps in the SDK language, as with every
@@ -815,7 +836,8 @@ that adds no FFI symbol keeps the header byte-identical.
 | **5** | the graph/traverse + the vector commands: `TRAVERSE` (the traverse scan), `MATCH` (the node walk), `NEAR` (the scored KNN), `HYBRID` (the RRF fusion) - the reserved columns `_depth`/`_path`/`_score` | - (done) |
 | **6** | the mutation commands + the transactions | Phase 2's differential tests **and #584** (the `patch_where`/`delete_where` bug - a wrong-result fix ships alone) |
 | **7** | the FFI + hakojs exposure, the docs | Phase 2-6 |
-| **8** | the performance tuning round: the §8.2 queue, worked as one phase (each item its own issue, its own PR, its own measurement) | the §8.1 capability studies (done) |
+| **8** | the SQL surface: the aggregate + grouped commands, `HAVING`, the `JOIN` command, `UPSERT`, `DISTINCT` - each item its own issue, its own PR, its own measurement | the language-only items need nothing; `DISTINCT`, the subquery and the window functions need their **generic engine issues** first (#675, #676, #677) |
+| **9** | the performance tuning round: the §8.2 queue, worked as one phase (each item its own issue, its own PR, its own measurement) - **the last phase** | the §8.1 capability studies (done) |
 
 **The release cadence:** every phase ships with a **patch bump** after it
 (the version lands on `main` through its own PR, then the tag, then the
