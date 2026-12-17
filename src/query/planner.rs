@@ -1391,7 +1391,11 @@ impl QueryPlanner {
     /// apart? A numeric String bridges to the numeric rows (the compare
     /// parses it), a bool-like String to the Bool rows, a Bool to the Int
     /// rows (as 0/1).
-    fn bridged_bound(value: &Value) -> bool {
+    ///
+    /// #701: the engine's index-only id lane asks the same question - a
+    /// bound that does **not** bridge needs no alternatives closure (its
+    /// own key is the whole match set).
+    pub(crate) fn bridged_bound(value: &Value) -> bool {
         match value {
             Value::Int(_) | Value::Float(_) | Value::Bool(_) => true,
             Value::String(s) => {

@@ -6055,16 +6055,28 @@ impl Hako {
                 _ => return None,
             };
             let mut union: HashSet<Arc<str>> = HashSet::new();
+            // One probe: the posting list of one encoded key. `None` means
+            // the index cannot answer (no secondary index for the field) -
+            // the scan answers the shape (#584).
+            let mut probe = |value: &Value| -> Option<()> {
+                let encoded = crate::index::index_key::encode_scalar(value);
+                // An empty posting list is an answer - no document holds the
+                // value.
+                let ids = indexes.lookup_secondary(&query.collection, &filter.field, &encoded)?;
+                union.extend(ids);
+                Some(())
+            };
             for value in values {
                 // #701: the index's keys are **type-tagged** (an `Int(42)`
                 // and a `Float(42.0)` are different keys), but the compare
-                // joins the numeric types - so the probe must try every
-                // spelling the compare accepts (the planner's alternatives
-                // closure). And the index's flags must show the closure is
-                // **exhaustive** for this field (the planner's claim gate):
-                // otherwise the lookup answers a **partial** match set and
-                // its "no match" is a wrong answer - a missed update for a
-                // mutation, a **duplicate** for an upsert.
+                // joins the numeric types - so a bound that **bridges** to
+                // another type must probe every spelling the compare
+                // accepts (the planner's alternatives closure). And the
+                // index's flags must show the closure is **exhaustive** for
+                // this field (the planner's claim gate): otherwise the
+                // lookup answers a **partial** match set and its "no match"
+                // is a wrong answer - a missed update for a mutation, a
+                // **duplicate** for an upsert.
                 if !crate::query::planner::QueryPlanner::claim_exhaustive(
                     &indexes,
                     &query.collection,
@@ -6073,17 +6085,17 @@ impl Hako {
                 ) {
                     return None;
                 }
-                for alternative in
-                    crate::query::planner::QueryPlanner::numeric_alternatives(&value)
-                {
-                    let encoded = crate::index::index_key::encode_scalar(&alternative);
-                    // A field with **no** secondary index cannot be answered
-                    // from the index: the lookup answers `None` (not an empty
-                    // posting list), so the scan answers the shape (#584).
-                    // An empty posting list is an answer - no document holds
-                    // the value.
-                    let ids = indexes.lookup_secondary(&query.collection, &filter.field, &encoded)?;
-                    union.extend(ids);
+                // A bound that does not bridge needs no closure: its own key
+                // is the whole match set (and the hot path - a plain string
+                // key - pays no allocation).
+                if crate::query::planner::QueryPlanner::bridged_bound(&value) {
+                    for alternative in
+                        crate::query::planner::QueryPlanner::numeric_alternatives(&value)
+                    {
+                        probe(&alternative)?;
+                    }
+                } else {
+                    probe(&value)?;
                 }
             }
             matched = Some(match matched {
