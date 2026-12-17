@@ -15,6 +15,7 @@ reference**.
 - [The projection](#the-projection)
 - [The WHERE](#the-where)
 - [The aggregates and the groups](#the-aggregates-and-the-groups)
+- [The join](#the-join)
 - [The expressions and the functions](#the-expressions-and-the-functions)
 - [The parameters](#the-parameters)
 - [The rows](#the-rows)
@@ -71,6 +72,10 @@ SELECT <group key>, <aggregate> [AS <name>], ... FROM <collection>
   [WHERE <boolean>] [GROUP BY <field> [, ...]] [HAVING <boolean>]
   [ORDER BY <group field> [ASC|DESC]] [LIMIT <n>] [OFFSET <n>]
 
+JOIN <outer collection> <inner collection> ON <outer field> = <inner field>
+  [WHERE <boolean>] [ORDER BY <field> [ASC|DESC], ...]
+  [LIMIT <n>] [OFFSET <n>]
+
 INSERT INTO <collection> ID <id> VALUES {<field>: <value>, ...}
 UPDATE <collection> SET <field> = <value>, ... [WHERE <boolean>]
 DELETE FROM <collection> [WHERE <boolean>]
@@ -95,6 +100,7 @@ rows of its statements, in order.
 | `SELECT ... FROM c/p/s` | `Hako::query(Query)` over the collection named `c/p/s` |
 | `SELECT COUNT(*), SUM(x) FROM c` | `Hako::execute_aggregation(Query)` |
 | `SELECT dept, COUNT(*) FROM c GROUP BY dept` | `Hako::execute_grouped_aggregation(Query)` |
+| `JOIN a b ON a.f = b.g` | `Hako::join(Query, Join)` (the keyed join) |
 | `INSERT INTO c ID 'u1' VALUES {...}` | `Hako::put(c, "u1", doc)` |
 | `UPDATE c SET a = 1 WHERE ...` | `Hako::patch_where(Query, updates)` |
 | `DELETE FROM c WHERE ...` | `Hako::delete_where(Query)` (the soft delete) |
@@ -264,6 +270,54 @@ count > 1` is the HQL spelling; `HAVING COUNT(*) > 1` is a parse error.
 
 ---
 
+## The join
+
+A join is a **separate command** - not a `FROM` clause - because a join's
+result is a **joined row**, not a document:
+
+```
+JOIN <outer collection> <inner collection> ON <outer field> = <inner field>
+```
+
+The outer rows are scanned; the inner side is looked up by the key the
+outer row carries:
+
+| the `ON` clause | the inner side |
+|---|---|
+| `ON <outer field> = _id` | the inner document's **id** (the reserved namespace) |
+| `ON <outer field> = <inner field>` | an **indexed** inner field (the engine refuses an unindexed one - it would be a cross product) |
+
+The rules are the engine's:
+
+* it is an **inner join** - only the matched pairs come back (an outer row
+  with no match contributes no row);
+* the `WHERE` filters the **outer** rows (the filter layer works over
+  documents, never over a joined row);
+* the `ORDER BY` is the outer query's order (the inner rows of one outer
+  row follow the index's posting-list order);
+* the `LIMIT`/`OFFSET` cut the **joined** rows, not the outer ones;
+* the key is **byte-exact**: a stored `Int` and a `"7"` string do not match,
+  and the by-id shape needs a **string** (the inner document's id).
+
+**The row:** the id is the **outer** document's id, and the fields are the
+outer document's fields + the inner document's fields, which ride in the
+**reserved namespace** (`_inner_id`, `_inner_<field>`) - the two sides never
+collide.
+
+**The refusals (loud, never a silent wrong answer):**
+
+| the shape | why |
+|---|---|
+| a point-read side (`JOIN a b/id ON ...`) | a join side is a collection, not one document |
+| a dotted key (`ON profile.author = _id`) | the engine reads the outer row's key with a **top-level** fetch - a dotted path would never match |
+| an unindexed inner field | the engine refuses it (the join would be a cross product) |
+
+**Not in the command yet:** a projection (the join takes the whole outer
+document), the hash join (an unindexed inner field) and the reference join
+(the outer field holds a `Reference`).
+
+---
+
 ## The expressions and the functions
 
 The arithmetic is `+`, `-`, `*`, `/` over the **numeric** values. A
@@ -317,6 +371,7 @@ pub struct HqlRow {
 | `SELECT` | the document's id | the projected columns |
 | an aggregate-only `SELECT` (`COUNT(*)`, `SUM(x)`) | empty | the aggregates |
 | a grouped `SELECT` (`GROUP BY`) | empty | the group key columns + the aggregate columns |
+| a `JOIN` | the **outer** document's id | the outer document's fields + the inner document's fields (`_inner_id`, `_inner_<field>`) |
 | `INSERT` | the document's id | the inserted fields |
 | `UPDATE` | empty | `updated` - the number of the patched documents |
 | `DELETE` | empty | `deleted` - the number of the deleted documents |
@@ -428,9 +483,10 @@ The honest list:
 * a `COUNT(field)` - the engine's count is the **row** count;
 * a subquery (`WHERE x IN (SELECT ...)`) - the engine has no subquery
   plan;
-* a join in the language - the engine has the join *APIs*, but a join's
-  result is a joined row, not a document; a join command is a separate
-  command, not a `FROM` clause;
+* a **left** join (the outer rows with no match) - the engine's join is an
+  inner join;
+* the hash join and the reference join - the command reaches the engine's
+  **keyed** join only;
 * a dotted assignment in an `UPDATE` (`SET profile.city = ...`) - the
   engine's patch sets a **top-level** field;
 * a mutation on the point-read path (`c/id`) - a mutation needs a

@@ -145,6 +145,36 @@ fn open_with_departments(suffix: &str) -> (*mut HK_Engine, PathBuf) {
     (engine, dir)
 }
 
+/// Open an engine with one author and one book that points at it.
+fn open_with_a_book(suffix: &str) -> (*mut HK_Engine, PathBuf) {
+    let dir = temp_dir(suffix);
+    let path = cs(dir.to_str().unwrap());
+    let engine = unsafe { hk_engine_open(path.as_ptr()) };
+    assert!(!engine.is_null(), "engine open");
+    wait_for_indexes(engine);
+
+    let author = unsafe { hk_doc_new() };
+    unsafe {
+        hk_doc_insert_str(author, cs("name").as_ptr(), cs("alice").as_ptr());
+        assert_eq!(
+            hk_engine_insert(engine, cs("authors").as_ptr(), cs("a1").as_ptr(), author),
+            0
+        );
+        hk_doc_free(author);
+    }
+    let book = unsafe { hk_doc_new() };
+    unsafe {
+        hk_doc_insert_str(book, cs("title").as_ptr(), cs("Rust").as_ptr());
+        hk_doc_insert_str(book, cs("author").as_ptr(), cs("a1").as_ptr());
+        assert_eq!(
+            hk_engine_insert(engine, cs("books").as_ptr(), cs("b1").as_ptr(), book),
+            0
+        );
+        hk_doc_free(book);
+    }
+    (engine, dir)
+}
+
 /// The script answers the rows as a JSON array - the shape the study's §10
 /// fixes for the SDKs: the **key first** (under `_id`), the columns in the
 /// **SELECT's order**.
@@ -242,6 +272,30 @@ fn the_having_filters_the_groups_over_the_ffi() {
         rows,
         r#"[{"dept":"eng","count":1.0}]"#,
         "the clause filtered the groups"
+    );
+
+    unsafe { hk_engine_free(engine) };
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The `JOIN` command rides the **same** script path - no new symbol. The
+/// row carries the outer document's key under `_id` and the inner document's
+/// fields in the reserved namespace.
+#[test]
+fn the_join_answers_its_rows_as_json() {
+    let (engine, dir) = open_with_a_book("join");
+    let json = unsafe {
+        hk_hql_execute(
+            engine,
+            cs("JOIN books authors ON author = _id").as_ptr(),
+            std::ptr::null(),
+        )
+    };
+    let rows = read_cstr(json);
+    assert_eq!(
+        rows,
+        r#"[{"_id":"b1","author":"a1","title":"Rust","_inner_id":"a1","_inner_name":"alice"}]"#,
+        "the joined row carries both sides"
     );
 
     unsafe { hk_engine_free(engine) };

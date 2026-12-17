@@ -255,7 +255,33 @@ shape in the clause, a column no row carries, and a cursor with the clause
 
 ---
 
-## 11. The errors
+## 11. The join
+
+```rust
+// The join is a SEPARATE command - a join's result is a joined row, not
+// a document.
+let rows = db.hql(
+    "JOIN books authors ON author = _id",
+    &HqlParams::new(),
+)?;
+// The row's id is the OUTER document's id; the inner document's fields
+// ride in the reserved namespace.
+assert_eq!(rows[0].id, "b1");
+assert_eq!(rows[0].fields[3], ("_inner_id".to_string(), Value::String("a1".to_string())));
+```
+
+The inner side is looked up by the inner document's id (`= _id`) or by an
+**indexed** inner field (`= code`). The join is an **inner** join (only the
+matched pairs), the `WHERE` filters the **outer** rows, and the
+`LIMIT`/`OFFSET` cut the **joined** rows.
+
+**The refusals are loud:** a point-read side, a dotted key (the engine reads
+the outer row's key with a top-level fetch) and an unindexed inner field
+(the engine refuses it - the join would be a cross product).
+
+---
+
+## 12. The errors
 
 ```rust
 match db.hql("SELECT FROM users", &HqlParams::new()) {
@@ -276,7 +302,7 @@ puts it on the exception.
 
 ---
 
-## 12. The limits (the honest list)
+## 13. The limits (the honest list)
 
 HQL v1 cannot express:
 
@@ -286,8 +312,8 @@ HQL v1 cannot express:
 * a user-defined function, a UDF, a stored procedure;
 * a `COUNT(field)` - the engine's count is the **row** count;
 * a subquery (`WHERE x IN (SELECT ...)`);
-* a join in the language (a join command is a separate command, not a
-  `FROM` clause);
+* a **left** join (the engine's join is an inner join) and the hash /
+  reference joins;
 * a dotted assignment in an `UPDATE`;
 * a mutation on the point-read path;
 * `now()` and any other non-deterministic function.

@@ -441,6 +441,7 @@ and the language that does not expose them is the poorer one.
 | `SELECT ... FROM c/p/s` | `Hako::query(Query)` over the collection named `c/p/s` - the **nested collection path** (the full path, the name the nested API builds) |
 | `SELECT COUNT(*), SUM(x) FROM c [WHERE ...]` | `Hako::execute_aggregation(Query)` |
 | `SELECT dept, COUNT(*) FROM c GROUP BY dept` | `Hako::execute_grouped_aggregation(Query)` |
+| `JOIN a b ON a.f = b.g` | `Hako::join(Query, Join)` - the engine's **keyed** join |
 | `INSERT INTO c ID 'u1' VALUES {...}` | `Hako::put(c, "u1", doc)` - the engine's insert **always** takes the document id (there is no id generation in the engine), so the language takes it explicitly; the id may be a parameter (`ID $id`) |
 | `UPDATE c SET a = 1 WHERE ...` | `Hako::patch_where(Query, updates)` |
 | `DELETE FROM c WHERE ...` | `Hako::delete_where(Query)` |
@@ -554,6 +555,28 @@ aggregate commands themselves:
   and a cursor (the cursor's window would run over the **unfiltered**
   groups, and SQL's runs after the filter).
 
+**The `JOIN` command (Phase 8).** A join's result is a **joined row**, not
+a document, so the join is a **separate** command - not a `FROM` clause
+(§17). The engine's keyed join (`Hako::join`) is the call:
+
+* the grammar: `JOIN <outer> <inner> ON <outer field> = <inner field>` -
+  the inner field may be `_id`, the inner document's id (the reserved
+  namespace). The `WHERE` filters the **outer** rows, the `ORDER BY` is the
+  outer query's order, and the `LIMIT`/`OFFSET` cut the **joined** rows
+  (the engine's rule);
+* the **row**: the id is the **outer** document's id and the fields are the
+  outer document's fields + the inner document's fields, which ride in the
+  **reserved namespace** (`_inner_id`, `_inner_<field>`) - the two sides
+  never collide (the engine's `JoinRow` keeps them apart too);
+* the **refusals**: a point-read side (a join side is a collection), a
+  dotted key (the engine reads the outer row's key - and re-checks the
+  inner row's key - with a **top-level** fetch, so a dotted path would
+  never match) and an unindexed inner field (the engine refuses it: the
+  join would be a cross product);
+* **not yet**: a projection (the join takes the whole outer document), the
+  hash join and the reference join (the command reaches the **keyed** join
+  only).
+
 ---
 
 ## 9. The transactions
@@ -641,7 +664,11 @@ pub struct HqlRow {
 * a **grouped** row (`GROUP BY` - **Phase 8**): the id is empty, the
   fields are the group key columns + the aggregate columns (the engine's
   `GroupRow`). A `HAVING` filters those rows - it does not change their
-  shape.
+  shape;
+* a **joined** row (`JOIN` - **Phase 8**): the id is the **outer**
+  document's id and the fields are the outer document's fields + the inner
+  document's fields in the reserved namespace (`_inner_id`,
+  `_inner_<field>`) - the two sides never collide.
 
 **The mutation rows (Phase 6).** The mutation commands answer **one row**
 each - the write's own result, not the documents it touched:
@@ -889,7 +916,7 @@ that adds no FFI symbol keeps the header byte-identical.
 | **5** | the graph/traverse + the vector commands: `TRAVERSE` (the traverse scan), `MATCH` (the node walk), `NEAR` (the scored KNN), `HYBRID` (the RRF fusion) - the reserved columns `_depth`/`_path`/`_score` | - (done) |
 | **6** | the mutation commands + the transactions | Phase 2's differential tests **and #584** (the `patch_where`/`delete_where` bug - a wrong-result fix ships alone) |
 | **7** | the FFI + hakojs exposure, the docs | Phase 2-6 |
-| **8** | the SQL surface: the aggregate + grouped commands, `HAVING`, the `JOIN` command, `UPSERT`, `DISTINCT` - each item its own issue, its own PR, its own measurement (**the aggregate + grouped commands shipped - #679; the `HAVING` shipped - #683**) | the language-only items need nothing; `DISTINCT`, the subquery and the window functions need their **generic engine issues** first (#675, #676, #677) |
+| **8** | the SQL surface: the aggregate + grouped commands, `HAVING`, the `JOIN` command, `UPSERT`, `DISTINCT` - each item its own issue, its own PR, its own measurement (**the aggregate + grouped commands shipped - #679; the `HAVING` shipped - #683; the `JOIN` command shipped - #685**) | the language-only items need nothing; `DISTINCT`, the subquery and the window functions need their **generic engine issues** first (#675, #676, #677) |
 | **9** | the performance tuning round: the §8.2 queue, worked as one phase (each item its own issue, its own PR, its own measurement) - **the last phase** | the §8.1 capability studies (done) |
 
 **The release cadence:** every phase ships with a **patch bump** after it
@@ -924,10 +951,10 @@ its own PR, its own measurement - and each **generic**, not HQL-shaped):
 * a user-defined function, a UDF, a stored procedure;
 * a subquery (`WHERE x IN (SELECT ...)`) - the engine has no subquery
   plan;
-* a join in the language - the engine has the join *APIs*
-  (`join_references`, the keyed/hash joins), but a join's result is a
-  joined row, not a document; HQL's `SELECT` returns documents. A join
-  command is a **separate** command (its own phase), not a `FROM` clause;
+* a **left** join (the outer rows with no match) - the engine's join is an
+  inner join;
+* the hash join and the reference join - the `JOIN` command reaches the
+  engine's **keyed** join only;
 * a write to a subcollection under the parent's name - the model's
   naming (§5);
 * `now()` and any other non-deterministic function (§13).
