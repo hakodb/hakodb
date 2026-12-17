@@ -67,7 +67,7 @@ statement     = select | insert | upsert | update | delete
               | begin | commit | rollback
               | traverse | match | near | hybrid ;
 
-select        = "SELECT" projection_list "FROM" path
+select        = "SELECT" [ "DISTINCT" ] projection_list "FROM" path
                 where_clause? group_clause? order_clause?
                 limit_clause? offset_clause? cursor_clause? ;
 
@@ -439,6 +439,7 @@ and the language that does not expose them is the poorer one.
 |---|---|
 | `SELECT * FROM c [WHERE ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...] [CURSOR ...]` | `Hako::query(Query)` |
 | `SELECT a, b FROM c ...` | `Hako::query_projected(Query, &["a","b"])` + HQL's evaluator |
+| `SELECT DISTINCT a FROM c ...` | `Hako::query_projected(Query, &["a"])` - the query carries the **distinct keys** (`Query::distinct`, #675): the engine's de-dup, so the HQL row and the engine's own query answer the same rows |
 | `SELECT * FROM c/id` | `Hako::get(c, id)` (the point read) |
 | `SELECT a, b FROM c/id` | the projected point read: `Hako::get_projected(c, id, &["a","b"])` + HQL's evaluator - the engine decodes only the wanted fields (the pushdown, Phase 4) |
 | `SELECT ... FROM c/p/s` | `Hako::query(Query)` over the collection named `c/p/s` - the **nested collection path** (the full path, the name the nested API builds) |
@@ -472,6 +473,19 @@ the filtered path is the query path (`FROM users`), and the engine has no
 id-filtered query to lower to. The `WHERE`'s boolean shape over a single
 document is the follow-up engine issue below (the boolean expression
 tree), not a phase special. The `LIMIT`/`OFFSET` apply to the one row.
+
+**The `DISTINCT`'s rules (Phase 8).** `SELECT DISTINCT <fields>` keeps **one
+row per distinct value of the selected fields** (the SQL rule: `DISTINCT`
+applies to the projected row). The de-dup is the **engine's** capability
+(`Query::distinct`, #675): the first occurrence's values survive, in the
+engine's own row order, and the `LIMIT`/`OFFSET` count the **distinct** rows
+(the engine cuts the page after the de-dup). The language adds nothing: it
+names the keys (the selected fields) and inherits the engine's rules. So
+`SELECT DISTINCT *`, a `DISTINCT` over an expression and a `DISTINCT` with
+an aggregate are **refused** with a plan error - the engine's keys are
+fields, and the aggregate answers a value, not a row set. The keyword is the
+flag only when a projection follows it (`SELECT distinct FROM c` reads the
+field `distinct` - the same rule the aggregate names follow).
 
 **The graph and vector commands' rules (Phase 5).** The four commands
 need **no new engine capability** - each one is an existing call:
@@ -955,7 +969,7 @@ that adds no FFI symbol keeps the header byte-identical.
 | **5** | the graph/traverse + the vector commands: `TRAVERSE` (the traverse scan), `MATCH` (the node walk), `NEAR` (the scored KNN), `HYBRID` (the RRF fusion) - the reserved columns `_depth`/`_path`/`_score` | - (done) |
 | **6** | the mutation commands + the transactions | Phase 2's differential tests **and #584** (the `patch_where`/`delete_where` bug - a wrong-result fix ships alone) |
 | **7** | the FFI + hakojs exposure, the docs | Phase 2-6 |
-| **8** | the SQL surface: the aggregate + grouped commands, `HAVING`, the `JOIN` command, `UPSERT`, `DISTINCT` - each item its own issue, its own PR, its own measurement (**the aggregate + grouped commands shipped - #679; the `HAVING` shipped - #683; the `JOIN` command shipped - #685; the `UPSERT` shipped - #687**) | the language-only items need nothing; `DISTINCT`, the subquery and the window functions need their **generic engine issues** first (#675, #676, #677) |
+| **8** | the SQL surface: the aggregate + grouped commands, `HAVING`, the `JOIN` command, `UPSERT`, `DISTINCT` - each item its own issue, its own PR, its own measurement (**the aggregate + grouped commands shipped - #679; the `HAVING` shipped - #683; the `JOIN` command shipped - #685; the `UPSERT` shipped - #687; the `DISTINCT` shipped - #693, on the engine's #675**) | the language-only items need nothing; `DISTINCT`, the subquery and the window functions need their **generic engine issues** first (#675, #676, #677) |
 | **9** | the HQL write batch: the block (`BATCH ... END`) and the inline SQL-style multi-row shape, over the insert/update/delete/upsert lanes - **its own phase** (#688) | the engine's upsert, the engine's batch upsert and the batch that joins a transaction - the **generic engine issues** first (#689, #690, #691) |
 | **10** | the performance tuning round: the §8.2 queue, worked as one phase (each item its own issue, its own PR, its own measurement) - **the last phase** | the §8.1 capability studies (done) |
 
