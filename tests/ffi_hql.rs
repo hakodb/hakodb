@@ -118,6 +118,33 @@ fn open_with_user(suffix: &str) -> (*mut HK_Engine, PathBuf) {
     (engine, dir)
 }
 
+/// Open an engine with two users in two departments.
+fn open_with_departments(suffix: &str) -> (*mut HK_Engine, PathBuf) {
+    let dir = temp_dir(suffix);
+    let path = cs(dir.to_str().unwrap());
+    let engine = unsafe { hk_engine_open(path.as_ptr()) };
+    assert!(!engine.is_null(), "engine open");
+    wait_for_indexes(engine);
+
+    for (id, name, age, dept) in [
+        ("u1", "alice", 30_i64, "eng"),
+        ("u2", "bob", 25, "ops"),
+    ] {
+        let doc = unsafe { hk_doc_new() };
+        unsafe {
+            hk_doc_insert_str(doc, cs("name").as_ptr(), cs(name).as_ptr());
+            hk_doc_insert_int(doc, cs("age").as_ptr(), age);
+            hk_doc_insert_str(doc, cs("dept").as_ptr(), cs(dept).as_ptr());
+            assert_eq!(
+                hk_engine_insert(engine, cs("users").as_ptr(), cs(id).as_ptr(), doc),
+                0
+            );
+            hk_doc_free(doc);
+        }
+    }
+    (engine, dir)
+}
+
 /// The script answers the rows as a JSON array - the shape the study's §10
 /// fixes for the SDKs: the **key first** (under `_id`), the columns in the
 /// **SELECT's order**.
@@ -154,6 +181,44 @@ fn a_document_id_field_does_not_collide_with_the_key() {
     assert_eq!(
         rows, r#"[{"_id":"u1","id":"external-1"}]"#,
         "the key and the field keep their own names"
+    );
+
+    unsafe { hk_engine_free(engine) };
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The aggregate commands answer through the **same** script path - no new
+/// symbol. A row that is not a document carries no `_id` key: the
+/// aggregate-only row carries the aggregates, the grouped row carries the
+/// group key + the aggregate.
+#[test]
+fn the_aggregate_commands_answer_their_rows_as_json() {
+    let (engine, dir) = open_with_departments("aggregate");
+    let json = unsafe {
+        hk_hql_execute(
+            engine,
+            cs("SELECT COUNT(*), SUM(age) FROM users").as_ptr(),
+            std::ptr::null(),
+        )
+    };
+    let rows = read_cstr(json);
+    assert_eq!(
+        rows, r#"[{"count":2.0,"sum_age":55.0}]"#,
+        "the aggregate row carries the aggregates"
+    );
+
+    let json = unsafe {
+        hk_hql_execute(
+            engine,
+            cs("SELECT dept, COUNT(*) FROM users GROUP BY dept").as_ptr(),
+            std::ptr::null(),
+        )
+    };
+    let rows = read_cstr(json);
+    assert_eq!(
+        rows,
+        r#"[{"dept":"eng","count":1.0},{"dept":"ops","count":1.0}]"#,
+        "the grouped rows carry the group key and the aggregate"
     );
 
     unsafe { hk_engine_free(engine) };

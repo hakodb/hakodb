@@ -36,6 +36,8 @@ pub struct Lowered {
 pub enum Command {
     /// The query path - a `SELECT` or a `TRAVERSE`.
     Query,
+    /// The aggregate commands - an aggregate-only or a grouped `SELECT`.
+    Aggregate(AggregatePlan),
     /// The node walk - a `MATCH`.
     Match(MatchPlan),
     /// The vector KNN - a `NEAR`.
@@ -54,6 +56,30 @@ pub enum Command {
     Commit,
     /// A `ROLLBACK` - the transaction's mutations are dropped.
     Rollback,
+}
+
+/// The plan of an aggregate command - the aggregate-only or the grouped one.
+///
+/// The two commands are the engine's two calls: `execute_aggregation` (the
+/// group fields are empty) and `execute_grouped_aggregation`.
+#[derive(Debug, Clone)]
+pub struct AggregatePlan {
+    /// The `GROUP BY` fields - empty for the aggregate-only command.
+    pub group_fields: Vec<String>,
+    /// The output columns of the aggregates, in the `SELECT`'s order.
+    pub columns: Vec<AggregateColumn>,
+}
+
+/// One output column of an aggregate command.
+///
+/// The name is the output name (the alias, or the engine's key); the key
+/// is the engine's own - the name the value carries in the result map.
+#[derive(Debug, Clone)]
+pub struct AggregateColumn {
+    /// The output name - the alias, or the engine's key.
+    pub name: String,
+    /// The engine's key for the value (`count`, `sum_x`, ...).
+    pub key: String,
 }
 
 /// The plan of an `INSERT` - the document to write.
@@ -319,6 +345,18 @@ fn lower_select(select: &Select, params: &HqlParams) -> Result<Lowered, HqlError
             CursorBound::To(values) => query.end_at = Some(lower_values(values, params)?),
         }
     }
+    // The aggregate commands: the engine's two calls, not the query path.
+    if !select.aggregates.is_empty() {
+        return lower_aggregate(select, query, point_read);
+    }
+    // A `GROUP BY` without an aggregate is not the query path: the grouping
+    // would be dropped, and the rows would be the documents - not the
+    // groups. Refuse it rather than answer the wrong rows.
+    if !select.group_by.is_empty() {
+        return Err(plan_error(
+            "a `GROUP BY` needs an aggregate - the grouped command answers the groups",
+        ));
+    }
     let (all, columns) = match &select.projection {
         Projection::All => (true, Vec::new()),
         Projection::Items(items) => {
@@ -354,6 +392,112 @@ fn lower_select(select: &Select, params: &HqlParams) -> Result<Lowered, HqlError
         point_read,
         projection: ProjectionPlan { all, columns },
         command: Command::Query,
+    })
+}
+
+/// Lower an aggregate command - the aggregate-only or the grouped one.
+///
+/// The two commands are the engine's two calls: `execute_aggregation` (the
+/// group fields are empty) and `execute_grouped_aggregation`. The query
+/// carries the ops and the group fields; the plan carries the output
+/// columns.
+fn lower_aggregate(
+    select: &Select,
+    mut query: Query,
+    point_read: Option<PointRead>,
+) -> Result<Lowered, HqlError> {
+    if point_read.is_some() {
+        return Err(plan_error(
+            "a point read cannot carry an aggregate - it reads one document",
+        ));
+    }
+    let grouped = !select.group_by.is_empty();
+    // The plain columns: with a grouping they are the group keys; without
+    // one, the aggregate-only command answers one row and cannot carry a
+    // plain column.
+    let plain = match &select.projection {
+        Projection::All => {
+            return Err(plan_error("`SELECT *` cannot carry an aggregate"));
+        }
+        Projection::Items(items) => {
+            let mut paths = Vec::with_capacity(items.len());
+            for item in items {
+                match &item.expr {
+                    Expr::Path(path) => paths.push(path.clone()),
+                    _ => {
+                        return Err(plan_error(
+                            "an aggregate command's column must be a field - the groups are the fields",
+                        ))
+                    }
+                }
+            }
+            paths
+        }
+    };
+    if grouped {
+        for path in &plain {
+            if !select.group_by.iter().any(|field| field == path) {
+                return Err(plan_error(&format!(
+                    "the column `{path}` is not a GROUP BY field"
+                )));
+            }
+        }
+    } else if !plain.is_empty() {
+        return Err(plan_error(
+            "an aggregate-only SELECT cannot carry a plain column - use `GROUP BY`",
+        ));
+    }
+    // The aggregate-only command answers **one** row: the engine's flat
+    // aggregation ignores the order, the limit and the cursor, so a query
+    // carrying them would answer something else than it says.
+    if !grouped {
+        if !select.order_by.is_empty() {
+            return Err(plan_error(
+                "an aggregate-only SELECT cannot carry an `ORDER BY` - it answers one row",
+            ));
+        }
+        if select.limit.is_some() || select.offset.is_some() {
+            return Err(plan_error(
+                "an aggregate-only SELECT cannot carry a `LIMIT`/`OFFSET` - it answers one row",
+            ));
+        }
+        if !select.cursor.is_empty() {
+            return Err(plan_error(
+                "an aggregate-only SELECT cannot carry a cursor - it answers one row",
+            ));
+        }
+    }
+    let mut columns = Vec::with_capacity(select.aggregates.len());
+    for item in &select.aggregates {
+        // The engine's **flat** aggregation reads a top-level field only: a
+        // nested field would answer 0 - the wrong answer, not an error (the
+        // engine's own bug, #681). The grouped path reads the nested field.
+        if !grouped {
+            if let Some(field) = item.op.field() {
+                if field.contains('.') {
+                    return Err(plan_error(&format!(
+                        "the aggregate's field `{field}` must be a top-level field"
+                    )));
+                }
+            }
+        }
+        query.aggregations.push(item.op.clone());
+        let key = item.op.result_key();
+        let name = item.alias.clone().unwrap_or_else(|| key.clone());
+        columns.push(AggregateColumn { name, key });
+    }
+    query.group_by = select.group_by.clone();
+    Ok(Lowered {
+        query,
+        point_read: None,
+        projection: ProjectionPlan {
+            all: false,
+            columns: Vec::new(),
+        },
+        command: Command::Aggregate(AggregatePlan {
+            group_fields: select.group_by.clone(),
+            columns,
+        }),
     })
 }
 
@@ -922,7 +1066,7 @@ fn error_message(error: &HqlError) -> &str {
 }
 
 /// The last segment of a dotted path - the output name of a plain reference.
-fn last_segment(path: &str) -> &str {
+pub(crate) fn last_segment(path: &str) -> &str {
     path.rsplit('.').next().unwrap_or(path)
 }
 

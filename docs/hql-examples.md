@@ -203,7 +203,36 @@ plan and hands it over.
 
 ---
 
-## 10. The errors
+## 10. The aggregates and the groups
+
+```rust
+// The aggregate-only command: ONE row, the aggregates.
+let rows = db.hql("SELECT COUNT(*), SUM(age) FROM users", &HqlParams::new())?;
+assert_eq!(rows.len(), 1);
+assert_eq!(rows[0].fields[0], ("count".to_string(), Value::Float(3.0)));
+assert_eq!(rows[0].fields[1], ("sum_age".to_string(), Value::Float(90.0)));
+
+// The grouped command: ONE row per group - the group key, then the
+// aggregate.
+let rows = db.hql("SELECT city, COUNT(*) FROM users GROUP BY city", &HqlParams::new())?;
+assert_eq!(rows[0].fields[0], ("city".to_string(), Value::String("Paris".to_string())));
+assert_eq!(rows[0].fields[1], ("count".to_string(), Value::Float(2.0)));
+```
+
+The two commands are the engine's two calls
+(`execute_aggregation`, `execute_grouped_aggregation`) - the language only
+builds the plan. The aggregate values are the engine's `f64`s, so every
+aggregate column is a **Float**.
+
+**The refusals are loud:** `COUNT(age)` (the engine's count is the **row**
+count), a plain column with no `GROUP BY`, a column that is not a
+`GROUP BY` field, a `GROUP BY` with no aggregate, and an `ORDER BY`/a
+`LIMIT` on the aggregate-only command (it answers one row - the engine
+would ignore them).
+
+---
+
+## 11. The errors
 
 ```rust
 match db.hql("SELECT FROM users", &HqlParams::new()) {
@@ -224,7 +253,7 @@ puts it on the exception.
 
 ---
 
-## 11. The limits (the honest list)
+## 12. The limits (the honest list)
 
 HQL v1 cannot express:
 
@@ -232,9 +261,8 @@ HQL v1 cannot express:
 * a date literal or a date arithmetic (there is no date type, only
   `timestamp()`);
 * a user-defined function, a UDF, a stored procedure;
-* an aggregate-only `SELECT` (`COUNT(*)`, `SUM(x)`) and a grouped `SELECT`
-  (`GROUP BY`) - the engine has both calls, the language does not expose
-  them yet (Phase 8);
+* a `HAVING` (a filter over the groups);
+* a `COUNT(field)` - the engine's count is the **row** count;
 * a subquery (`WHERE x IN (SELECT ...)`);
 * a join in the language (a join command is a separate command, not a
   `FROM` clause);

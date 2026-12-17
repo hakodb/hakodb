@@ -439,8 +439,8 @@ and the language that does not expose them is the poorer one.
 | `SELECT * FROM c/id` | `Hako::get(c, id)` (the point read) |
 | `SELECT a, b FROM c/id` | the projected point read: `Hako::get_projected(c, id, &["a","b"])` + HQL's evaluator - the engine decodes only the wanted fields (the pushdown, Phase 4) |
 | `SELECT ... FROM c/p/s` | `Hako::query(Query)` over the collection named `c/p/s` - the **nested collection path** (the full path, the name the nested API builds) |
-| `SELECT COUNT(*), SUM(x) FROM c [WHERE ...]` | `Hako::execute_aggregation(Query)` - **Phase 8** (the engine call exists; the language does not expose it yet) |
-| `SELECT dept, COUNT(*) FROM c GROUP BY dept` | `Hako::execute_grouped_aggregation(Query)` - **Phase 8** (the engine call exists; the language does not expose it yet) |
+| `SELECT COUNT(*), SUM(x) FROM c [WHERE ...]` | `Hako::execute_aggregation(Query)` |
+| `SELECT dept, COUNT(*) FROM c GROUP BY dept` | `Hako::execute_grouped_aggregation(Query)` |
 | `INSERT INTO c ID 'u1' VALUES {...}` | `Hako::put(c, "u1", doc)` - the engine's insert **always** takes the document id (there is no id generation in the engine), so the language takes it explicitly; the id may be a parameter (`ID $id`) |
 | `UPDATE c SET a = 1 WHERE ...` | `Hako::patch_where(Query, updates)` |
 | `DELETE FROM c WHERE ...` | `Hako::delete_where(Query)` |
@@ -502,6 +502,30 @@ from the index's posting lists when the group field is indexed (the
 engine's stage 1), and the groups come back ordered by the group key
 unless the query carries an ORDER BY on the same field; the LIMIT/OFFSET
 apply to the **groups**. HQL inherits that and documents it.
+
+**The aggregate commands' rules (Phase 8).** The two commands are the
+engine's two calls, and the language adds only the **refusals** the
+engine's shapes need:
+
+* the aggregate set is **closed** (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`) -
+  a name outside it is a field, not an aggregate, and `COUNT(*)` is the
+  **row** count (the engine has no non-null count);
+* the **aggregate-only** command answers one row, so it cannot carry an
+  `ORDER BY`, a `LIMIT`/`OFFSET` or a cursor: the engine's flat
+  aggregation ignores them, and a query carrying them would answer
+  something else than it says;
+* the **grouped** command's plain columns are the **group keys** - a
+  column that is not a `GROUP BY` field, a `GROUP BY` with no aggregate
+  and a plain column with no `GROUP BY` are all refused (a dropped
+  grouping would answer the documents, not the groups);
+* the aggregate's field is a **top-level** field in the aggregate-only
+  command: the engine's flat aggregation reads the top-level fields only,
+  so a nested field would answer `0` - the wrong answer, not an error
+  (#681). The grouped path reads the nested field (its `get_path`), so
+  the grouped command accepts it;
+* the aggregate command carries **no projection**: the engine reads the
+  fields itself, and a projection would cut the fields the aggregate
+  needs.
 
 ---
 
@@ -585,7 +609,8 @@ pub struct HqlRow {
 * an **aggregate-only** row (`SELECT COUNT(*) FROM c` - **Phase 8**): the
   id is empty and the fields are the aggregates (`count`, `sum_x`, ...) -
   the engine's `execute_aggregation` returns a `HashMap<String, f64>`, so
-  HQL's aggregate-only row is one row with the map's entries;
+  HQL's aggregate-only row is one row with the map's entries (in the
+  `SELECT`'s order - the map's own order is not the answer's order);
 * a **grouped** row (`GROUP BY` - **Phase 8**): the id is empty, the
   fields are the group key columns + the aggregate columns (the engine's
   `GroupRow`).
@@ -836,7 +861,7 @@ that adds no FFI symbol keeps the header byte-identical.
 | **5** | the graph/traverse + the vector commands: `TRAVERSE` (the traverse scan), `MATCH` (the node walk), `NEAR` (the scored KNN), `HYBRID` (the RRF fusion) - the reserved columns `_depth`/`_path`/`_score` | - (done) |
 | **6** | the mutation commands + the transactions | Phase 2's differential tests **and #584** (the `patch_where`/`delete_where` bug - a wrong-result fix ships alone) |
 | **7** | the FFI + hakojs exposure, the docs | Phase 2-6 |
-| **8** | the SQL surface: the aggregate + grouped commands, `HAVING`, the `JOIN` command, `UPSERT`, `DISTINCT` - each item its own issue, its own PR, its own measurement | the language-only items need nothing; `DISTINCT`, the subquery and the window functions need their **generic engine issues** first (#675, #676, #677) |
+| **8** | the SQL surface: the aggregate + grouped commands, `HAVING`, the `JOIN` command, `UPSERT`, `DISTINCT` - each item its own issue, its own PR, its own measurement (**the aggregate + grouped commands shipped - #679**) | the language-only items need nothing; `DISTINCT`, the subquery and the window functions need their **generic engine issues** first (#675, #676, #677) |
 | **9** | the performance tuning round: the §8.2 queue, worked as one phase (each item its own issue, its own PR, its own measurement) - **the last phase** | the §8.1 capability studies (done) |
 
 **The release cadence:** every phase ships with a **patch bump** after it
