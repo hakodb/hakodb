@@ -2,6 +2,70 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.26.4 - The SQL surface: the aggregates, the groups, the HAVING, the join, the upsert and the distinct
+
+The **patch** release that carries the HQL **Phase 8**: the SQL-shaped
+commands the language had been missing. Every one of them lowers to an
+**existing** engine call - the language adds no new engine machinery, and
+the one engine capability they needed (the **distinct**) shipped as its own
+**generic** round (#675): the Rust API, the C ABI and the JS SDK.
+
+**The commands**
+
+* `SELECT COUNT(*), SUM(x), AVG(x), MIN(x), MAX(x) FROM c` - the
+  aggregate-only command: **one** row (the engine's
+  `execute_aggregation`);
+* `SELECT dept, COUNT(*) FROM c GROUP BY dept` - the grouped command:
+  **one row per group** (the engine's `execute_grouped_aggregation`);
+* `... HAVING count > 1` - the filter over the **groups** - it runs
+  **before** the `LIMIT`/`OFFSET` (SQL's order), and it is the engine's
+  three-valued logic;
+* `JOIN books authors ON author = _id` - the engine's **keyed** join (an
+  inner join; the inner fields ride in the reserved namespace);
+* `UPSERT INTO c ID 'u1' CONFLICT email VALUES {...}` - insert, or update
+  the document that holds the conflict target's value (the fields are
+  merged; a taken id is **refused**, never overwritten);
+* `SELECT DISTINCT dept FROM c` - **one row per distinct value** of the
+  selected fields (the SQL rule: `DISTINCT` applies to the projected row).
+
+**The engine's new capability (the distinct, #675)**
+
+* the **Rust API**: `Query::distinct(field)` - the de-dup keys;
+* the **page is cut after the de-dup** (the SQL rule: `LIMIT` counts
+  distinct rows), so the plan carries no limit/offset and the cached plan's
+  rebind leaves the offset alone;
+* the **first occurrence** wins, in the engine's own row order, and the key
+  covers **every** value shape (the type is part of the key: `Int(1)` and
+  `Float(1.0)` are different keys);
+* the **key set is capped**: past the cap the query **fails loudly**;
+* the **refusals** (loud, never a silently wrong set): a distinct field
+  **outside the projection**, a distinct query with an **aggregate** or a
+  **group by**, and the **raw lane** (the JSON lane falls back to the
+  decoded path, so the answer is the same);
+* the **FFI**: `hk_query_distinct`; the **JS SDK**: `query.distinct(...)`.
+
+**The ABI moves here**: the generated `hakodb.h` gains the one symbol, and
+the header's md5 goes from `de3a635fedc6897c3252020ec844d9e2` to
+`2433356ef8289546a77ffedad41b7061` (the diff is **exactly** the new
+symbol - no other line moves). The document format stays **v5** and the
+sync protocol does not change.
+
+**The evidence**
+
+The new suites: `tests/distinct.rs` (15 cases - the differential against a
+hand-written de-dup, the page over the distinct rows, the nested/`id`/the
+missing-field shapes, the plan parity, the refusals, the projected lane),
+`tests/ffi_distinct.rs` (2), `tests/hql_distinct.rs` (12), and the Phase 8
+suites of the aggregates, the `HAVING`, the join and the upsert. The full
+suite: **1202 passed / 0 failed**, clippy **0 warnings**, rustdoc **0
+warnings**.
+
+The **lane A/B** (the #675 branch vs its merge base, 10 phases per side,
+the orders interleaved, warm and cold separate, plus the NULL control):
+**no lane is slower** - the warm query lanes are 0.94x-1.01x, and the one
+cold flag (`composite_query` 1.20x, cv 87%) **disappeared in the second
+sample** (0.95x). The checksums are **OK on every lane** in every round.
+
 ### v0.26.3 - The HQL surface in the FFI, the docs and the JS SDK
 
 The **patch** release that carries the HQL **Phase 7**: the language was
