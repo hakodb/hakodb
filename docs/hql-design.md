@@ -454,12 +454,12 @@ and the language that does not expose them is the poorer one.
 the residual filters, the cursor windows and the projection pushdown are
 the engine's - HQL only builds the `Query`.
 
-**One lowering is blocked on an open bug.** `UPDATE`/`DELETE` lower to
-`Hako::patch_where` / `Hako::delete_where`, and those currently **silently
-affect 0 documents** for an `Eq`/`In` filter on an **unindexed** field
-(#584). HQL inherits that behaviour until the bug is fixed, so Phase 6
-(the mutations) is blocked on #584 - and the fix ships on its own PR with
-its own measurement (a wrong-result fix never rides a feature PR).
+**One lowering was blocked on an open bug.** `UPDATE`/`DELETE` lower to
+`Hako::patch_where` / `Hako::delete_where`, and those **silently affected 0
+documents** for an `Eq`/`In` filter on an **unindexed** field (#584). The
+bug shipped on its own PR (with its own measurement) before Phase 6, so
+the lowering is unblocked: the mutation commands answer what the engine's
+own `patch_where`/`delete_where` answer.
 
 **The point read's refusals (Phase 4).** A point read answers **one**
 document by id, so it cannot carry a `WHERE`, an `ORDER BY` or a cursor:
@@ -526,6 +526,33 @@ them with the engine's conflict detection; `ROLLBACK` drops them.
 * a `COMMIT` without a `BEGIN`, or a statement outside a transaction that
   needs one, is a **plan error**.
 
+**The session form.** The Rust API has **two** shapes: the **script** form
+(`Hako::hql(script, params)` - one call, the whole script, the transaction
+inside it) and the **session** form (`Hako::hql_session()` ->
+`HqlSession::execute(script, params)` - the session holds the transaction
+across the calls, so a `BEGIN` in one call and a `COMMIT` in the next are
+one transaction). The session is what the FFI's `hk_hql_begin` wraps
+(Phase 7).
+
+**What the read-set covers (and what it does not).** The read-set is the
+engine's - a **per-document** map:
+
+* the **point read** inside a transaction goes through `tx.get`, so it
+  registers the document's version (a concurrent write conflicts at the
+  `COMMIT`);
+* the **mutation targets** register too - `tx.patch` reads the version of
+  each document it patches, and the `COMMIT` validates the whole map (the
+  engine's own conflict detection, the engine's own error class);
+* a **collection scan** (`SELECT ... FROM c`) does **not** register its
+  documents: the engine has no scan read-set, and registering every
+  scanned document would decode the whole collection twice. HQL inherits
+  that (the same as the engine's own transactions);
+* the transaction's reads do **not** see the transaction's **own** buffered
+  writes: the engine's transaction buffers the mutations and the reads go
+  to the committed state (there is no overlay). An `INSERT` followed by a
+  `SELECT` of the same document inside one transaction answers the
+  **committed** state - the document lands at the `COMMIT`.
+
 **Why no automatic retry:** the engine's retry model is **closure-based**
 (`Hako::transaction(policy, closure)` re-runs the closure on a conflict).
 A statement list is replayable in principle (the parsed statements are
@@ -561,6 +588,21 @@ pub struct HqlRow {
   aggregate-only row is one row with the map's entries;
 * a **grouped** row (`GROUP BY`): the id is empty, the fields are the
   group key columns + the aggregate columns (the engine's `GroupRow`).
+
+**The mutation rows (Phase 6).** The mutation commands answer **one row**
+each - the write's own result, not the documents it touched:
+
+| command | the id | the columns |
+|---|---|---|
+| `INSERT` | the document's id | the inserted fields (the `VALUES`' members) |
+| `UPDATE` | empty | `updated` - an `Int`, the number of the patched documents |
+| `DELETE` | empty | `deleted` - an `Int`, the number of the deleted documents |
+| `BEGIN`/`COMMIT`/`ROLLBACK` | - | **no row** (the transaction commands answer nothing) |
+
+The count is the engine's own: `patch_where`/`delete_where` return the
+number of the documents they touched, and HQL carries it in the row (the
+aggregate-only row's shape). A mutation that matched nothing answers
+`updated = 0` / `deleted = 0` - **not** an empty result.
 
 **The reserved columns (Phase 5).** The graph and vector commands carry
 their metadata in the row, next to the document's fields:
@@ -773,6 +815,12 @@ that adds no FFI symbol keeps the header byte-identical.
 | **5** | the graph/traverse + the vector commands: `TRAVERSE` (the traverse scan), `MATCH` (the node walk), `NEAR` (the scored KNN), `HYBRID` (the RRF fusion) - the reserved columns `_depth`/`_path`/`_score` | - (done) |
 | **6** | the mutation commands + the transactions | Phase 2's differential tests **and #584** (the `patch_where`/`delete_where` bug - a wrong-result fix ships alone) |
 | **7** | the FFI + hakojs exposure, the docs | Phase 2-6 |
+| **8** | the performance tuning round: the §8.2 queue, worked as one phase (each item its own issue, its own PR, its own measurement) | the §8.1 capability studies (done) |
+
+**The release cadence:** every phase ships with a **patch bump** after it
+(the version lands on `main` through its own PR, then the tag, then the
+publish). A phase that adds an FFI symbol moves the header - and says so in
+the release notes.
 
 **The follow-up engine issues this study recommends** (each its own issue,
 its own PR, its own measurement - and each **generic**, not HQL-shaped):

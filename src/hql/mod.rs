@@ -22,6 +22,11 @@
 //! NEAR <collection> FIELD <field> VECTOR [<number>, ...] | $<param> LIMIT <k>
 //! HYBRID <collection> TEXT <field> '<text>' VECTOR <field>
 //!   VECTOR [<number>, ...] | $<param> LIMIT <k>
+//!
+//! INSERT INTO <collection> ID <id> VALUES {<field>: <value>, ...}
+//! UPDATE <collection> SET <field> = <value>, ... [WHERE <boolean>]
+//! DELETE FROM <collection> [WHERE <boolean>]
+//! BEGIN [TRANSACTION] | COMMIT | ROLLBACK
 //! ```
 //!
 //! # The rules
@@ -58,7 +63,23 @@
 //!   The vector query is a **constant** (a list of numbers or a parameter)
 //!   - a field reference there is a plan error;
 //! * the **`NEAR`/`HYBRID` need a `LIMIT`** - the engine's `k` rides it and
-//!   the language does not guess a `k`.
+//!   the language does not guess a `k`;
+//! * the **mutations are the engine's own writes**: the `INSERT` is
+//!   `Hako::put` (the engine's insert always takes the document's id, so
+//!   the language takes it explicitly - a literal or a parameter), the
+//!   `UPDATE` is `Hako::patch_where` and the `DELETE` is
+//!   `Hako::delete_where` (the soft delete). Each one answers **one row**:
+//!   the `INSERT` carries the document's id and its fields, the `UPDATE`
+//!   carries `updated` (the number of the patched documents), the `DELETE`
+//!   carries `deleted` (the number of the deleted documents);
+//! * the **transactions are the engine's own**: a `BEGIN` opens the
+//!   engine's `SerializableTransaction`, the writes inside it are buffered
+//!   as mutations, the reads inside it feed the read-set, and the `COMMIT`
+//!   applies the mutations with the engine's own conflict detection (a
+//!   conflict is a runtime error, never a silent overwrite). There is no
+//!   automatic retry - the caller retries the whole script. The
+//!   transaction state lives between the statements of **one** script (or
+//!   of one **session**, `Hako::hql_session`, across the calls).
 //!
 //! # The example
 //!
@@ -89,15 +110,19 @@ mod lower;
 mod parser;
 
 use crate::document::value::Value;
-use crate::engine::Hako;
+use crate::engine::{Hako, SerializableTransaction};
 use crate::error::HakoError;
 
+use lower::plan_error;
+
 pub use ast::{
-    ArithOp, BoolExpr, CollectionPath, CompareOp, CursorBound, Direction, Expr, Hybrid, Match,
-    Near, OrderItem, Predicate, Projection, Select, SelectItem, Stmt, Traverse, VectorQuery,
+    ArithOp, Assignment, BoolExpr, CollectionPath, CompareOp, CursorBound, Delete, Direction, Expr,
+    Hybrid, Insert, Match, Near, ObjectMember, OrderItem, Predicate, Projection, Select,
+    SelectItem, Stmt, Traverse, Update, VectorQuery,
 };
 pub use lower::{
-    lower, Column, Command, HybridPlan, Lowered, MatchPlan, NearPlan, PointRead, ProjectionPlan,
+    lower, Column, Command, DeletePlan, HybridPlan, InsertPlan, Lowered, MatchPlan, NearPlan,
+    PointRead, ProjectionPlan, UpdatePlan,
 };
 pub use parser::parse;
 
@@ -213,33 +238,142 @@ impl Hako {
     /// Run an HQL script against the engine.
     ///
     /// The script is one or more statements separated by `;`. Every statement
-    /// is a `SELECT`, a `TRAVERSE`, a `MATCH`, a `NEAR` or a `HYBRID`, and
-    /// the rows of the script are the rows of its statements, in order.
+    /// is a `SELECT`, a `TRAVERSE`, a `MATCH`, a `NEAR`, a `HYBRID`, an
+    /// `INSERT`, an `UPDATE`, a `DELETE`, a `BEGIN`, a `COMMIT` or a
+    /// `ROLLBACK`, and the rows of the script are the rows of its
+    /// statements, in order.
+    ///
+    /// **The transaction.** A `BEGIN` opens the session's transaction: the
+    /// writes inside it are buffered as mutations, the reads inside it feed
+    /// the read-set, and the `COMMIT` applies them with the engine's own
+    /// conflict detection. A `ROLLBACK` drops them. The transaction state
+    /// lives between the statements of **one** script (the study §9).
     ///
     /// # The errors
     ///
     /// * [`HqlError::Parse`] - the script does not parse;
     /// * [`HqlError::Plan`] - the statement does not lower to an engine call
     ///   (a `WHERE` shape the engine cannot answer, an unbound parameter, a
-    ///   collection path the model does not have);
+    ///   collection path the model does not have, a `COMMIT` without a
+    ///   `BEGIN`);
     /// * [`HqlError::Runtime`] - the engine failed.
     pub fn hql(&self, script: &str, params: &HqlParams) -> Result<Vec<HqlRow>, HqlError> {
-        let statements = parse(script)?;
-        let mut rows = Vec::new();
-        for statement in &statements {
-            let lowered = lower(statement, params)?;
-            rows.extend(self.hql_rows(&lowered, params)?);
+        let mut session = HqlSession {
+            db: self,
+            tx: None,
+        };
+        session.execute(script, params)
+    }
+
+    /// An HQL session - the transaction state between the statements.
+    ///
+    /// The session holds the open transaction: the reads inside it feed the
+    /// read-set, the writes are buffered as mutations, and the `COMMIT`
+    /// applies them with the engine's own conflict detection (the study
+    /// §9). The session is what the FFI's `hk_hql_begin` wraps (Phase 7).
+    pub fn hql_session(&self) -> HqlSession<'_> {
+        HqlSession {
+            db: self,
+            tx: None,
         }
-        Ok(rows)
+    }
+
+    /// The rows of an `INSERT` - the document's id and its fields.
+    fn insert_rows(
+        &self,
+        plan: &InsertPlan,
+        tx: Option<&mut SerializableTransaction>,
+    ) -> Result<Vec<HqlRow>, HqlError> {
+        let mut doc = crate::document::hako_doc::HakoDoc::default();
+        for (name, value) in &plan.fields {
+            doc.insert(name, value.clone());
+        }
+        match tx {
+            // Inside a transaction the write is buffered as a mutation -
+            // the `COMMIT` applies it.
+            Some(tx) => tx.put(&plan.collection, &plan.doc_id, doc),
+            None => {
+                self.put(&plan.collection, &plan.doc_id, &doc)?;
+            }
+        }
+        Ok(vec![HqlRow {
+            id: plan.doc_id.clone(),
+            fields: plan.fields.clone(),
+        }])
+    }
+
+    /// The rows of an `UPDATE` - the number of the patched documents.
+    fn update_rows(
+        &self,
+        lowered: &Lowered,
+        plan: &UpdatePlan,
+        tx: Option<&mut SerializableTransaction>,
+    ) -> Result<Vec<HqlRow>, HqlError> {
+        let count = match tx {
+            // Inside a transaction the patches are buffered - one per
+            // matching document, and each one registers the document's
+            // version in the read-set (the conflict detection).
+            Some(tx) => {
+                let ids = self.matching_ids(&lowered.query)?;
+                for id in &ids {
+                    tx.patch(self, &plan.collection, id, plan.updates.clone())?;
+                }
+                ids.len()
+            }
+            None => self.patch_where(lowered.query.clone(), plan.updates.clone())?,
+        };
+        Ok(vec![HqlRow {
+            id: String::new(),
+            fields: vec![("updated".to_string(), Value::Int(count as i64))],
+        }])
+    }
+
+    /// The rows of a `DELETE` - the number of the deleted documents.
+    fn delete_rows(
+        &self,
+        lowered: &Lowered,
+        plan: &DeletePlan,
+        tx: Option<&mut SerializableTransaction>,
+    ) -> Result<Vec<HqlRow>, HqlError> {
+        let count = match tx {
+            // The soft delete, exactly like `Hako::delete_where`.
+            Some(tx) => {
+                let ids = self.matching_ids(&lowered.query)?;
+                for id in &ids {
+                    tx.delete(&plan.collection, id);
+                }
+                ids.len()
+            }
+            None => self.delete_where(lowered.query.clone())?,
+        };
+        Ok(vec![HqlRow {
+            id: String::new(),
+            fields: vec![("deleted".to_string(), Value::Int(count as i64))],
+        }])
+    }
+
+    /// The ids of the documents a mutation's query matches.
+    fn matching_ids(&self, query: &crate::query::query::Query) -> Result<Vec<String>, HqlError> {
+        Ok(self
+            .query(query.clone())?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect())
     }
 
     /// The rows of one lowered statement.
-    fn hql_rows(&self, lowered: &Lowered, params: &HqlParams) -> Result<Vec<HqlRow>, HqlError> {
+    fn hql_rows(
+        &self,
+        lowered: &Lowered,
+        params: &HqlParams,
+        tx: Option<&mut SerializableTransaction>,
+    ) -> Result<Vec<HqlRow>, HqlError> {
         match &lowered.command {
-            Command::Query => self.hql_query_rows(lowered, params),
+            Command::Query => self.hql_query_rows(lowered, params, tx),
             Command::Match(plan) => self.match_rows(plan),
             Command::Near(plan) => self.near_rows(plan),
             Command::Hybrid(plan) => self.hybrid_rows(plan),
+            _ => Ok(Vec::new()),
         }
     }
 
@@ -248,9 +382,10 @@ impl Hako {
         &self,
         lowered: &Lowered,
         params: &HqlParams,
+        tx: Option<&mut SerializableTransaction>,
     ) -> Result<Vec<HqlRow>, HqlError> {
         if let Some(point) = &lowered.point_read {
-            return self.point_read_rows(point, lowered, params);
+            return self.point_read_rows(point, lowered, params, tx);
         }
         if lowered.projection.all {
             let rows = self.query(lowered.query.clone())?;
@@ -288,25 +423,56 @@ impl Hako {
     /// The point read answers **one** document (or none): the engine's
     /// projected point read decodes only the referenced fields, and the
     /// expressions run over that row.
+    ///
+    /// **Inside a transaction** the read goes through the transaction's own
+    /// read API - the read feeds the **read-set**, so a concurrent write
+    /// conflicts at the `COMMIT`. The price is the projection: the
+    /// transaction's read returns the whole document, and the expressions
+    /// run over it (the pushdown is a read-path optimization; the read-set
+    /// is the correctness rule).
     fn point_read_rows(
         &self,
         point: &PointRead,
         lowered: &Lowered,
         params: &HqlParams,
+        tx: Option<&mut SerializableTransaction>,
     ) -> Result<Vec<HqlRow>, HqlError> {
         // The LIMIT/OFFSET apply to the one row the point read answers.
         if lowered.query.limit == Some(0) || lowered.query.offset.unwrap_or(0) > 0 {
             return Ok(Vec::new());
         }
         let fields = lowered.query.projection.clone();
+        if let Some(tx) = tx {
+            let Some(doc) = tx.get(self, &point.collection, &point.doc_id)? else {
+                return Ok(Vec::new());
+            };
+            let row: Vec<(String, Value)> = doc
+                .fields
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.clone()))
+                .collect();
+            return Ok(vec![self.point_row(point, lowered, params, row)?]);
+        }
         let Some(row) = self.get_projected(&point.collection, &point.doc_id, &fields)? else {
             return Ok(Vec::new());
         };
+        Ok(vec![self.point_row(point, lowered, params, row)?])
+    }
+
+    /// The row of a point read - the document's fields, or the projection's
+    /// columns.
+    fn point_row(
+        &self,
+        point: &PointRead,
+        lowered: &Lowered,
+        params: &HqlParams,
+        row: Vec<(String, Value)>,
+    ) -> Result<HqlRow, HqlError> {
         if lowered.projection.all {
-            return Ok(vec![HqlRow {
+            return Ok(HqlRow {
                 id: point.doc_id.clone(),
                 fields: row,
-            }]);
+            });
         }
         let mut columns = Vec::with_capacity(lowered.projection.columns.len());
         for column in &lowered.projection.columns {
@@ -314,10 +480,10 @@ impl Hako {
                 columns.push((column.name.clone(), value));
             }
         }
-        Ok(vec![HqlRow {
+        Ok(HqlRow {
             id: point.doc_id.clone(),
             fields: columns,
-        }])
+        })
     }
 
     /// The rows of a node walk - a `MATCH`.
@@ -387,6 +553,77 @@ impl Hako {
                 HqlRow { id, fields }
             })
             .collect())
+    }
+}
+
+/// An HQL session - the transaction state between the statements.
+///
+/// The session holds the open transaction: the reads inside it feed the
+/// read-set, the writes are buffered as mutations, and the `COMMIT`
+/// applies them with the engine's own conflict detection (the study §9).
+///
+/// The session is what the FFI's `hk_hql_begin` wraps (Phase 7).
+pub struct HqlSession<'a> {
+    db: &'a Hako,
+    tx: Option<SerializableTransaction>,
+}
+
+impl<'a> HqlSession<'a> {
+    /// The session's engine.
+    pub fn db(&self) -> &Hako {
+        self.db
+    }
+
+    /// Is a transaction open in this session?
+    pub fn in_transaction(&self) -> bool {
+        self.tx.is_some()
+    }
+
+    /// Run an HQL script in this session.
+    ///
+    /// The statements run in order, and the session's open transaction (if
+    /// any) holds the writes and the read-set **across the calls** - so a
+    /// `BEGIN` in one call and a `COMMIT` in the next are one transaction.
+    pub fn execute(&mut self, script: &str, params: &HqlParams) -> Result<Vec<HqlRow>, HqlError> {
+        let statements = parse(script)?;
+        let mut rows = Vec::new();
+        for statement in &statements {
+            let lowered = lower(statement, params)?;
+            match &lowered.command {
+                Command::Begin => {
+                    if self.tx.is_some() {
+                        return Err(plan_error("a transaction is already open"));
+                    }
+                    self.tx = Some(self.db.begin_serializable_transaction());
+                }
+                Command::Commit => {
+                    let Some(tx) = self.tx.take() else {
+                        return Err(plan_error("`COMMIT` without a `BEGIN`"));
+                    };
+                    // The engine's own conflict detection - the same
+                    // validation, the same error classes.
+                    let _ = tx.commit(self.db)?;
+                }
+                Command::Rollback => {
+                    let Some(tx) = self.tx.take() else {
+                        return Err(plan_error("`ROLLBACK` without a `BEGIN`"));
+                    };
+                    // The mutations never reach the engine.
+                    drop(tx);
+                }
+                Command::Insert(plan) => {
+                    rows.extend(self.db.insert_rows(plan, self.tx.as_mut())?);
+                }
+                Command::Update(plan) => {
+                    rows.extend(self.db.update_rows(&lowered, plan, self.tx.as_mut())?);
+                }
+                Command::Delete(plan) => {
+                    rows.extend(self.db.delete_rows(&lowered, plan, self.tx.as_mut())?);
+                }
+                _ => rows.extend(self.db.hql_rows(&lowered, params, self.tx.as_mut())?),
+            }
+        }
+        Ok(rows)
     }
 }
 

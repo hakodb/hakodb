@@ -42,6 +42,45 @@ pub enum Command {
     Near(NearPlan),
     /// The text + vector fusion - a `HYBRID`.
     Hybrid(HybridPlan),
+    /// An `INSERT` - one document into a collection.
+    Insert(InsertPlan),
+    /// An `UPDATE` - the fields to set over the matching documents.
+    Update(UpdatePlan),
+    /// A `DELETE` - the matching documents.
+    Delete(DeletePlan),
+    /// A `BEGIN` - the transaction starts.
+    Begin,
+    /// A `COMMIT` - the transaction's mutations are applied.
+    Commit,
+    /// A `ROLLBACK` - the transaction's mutations are dropped.
+    Rollback,
+}
+
+/// The plan of an `INSERT` - the document to write.
+#[derive(Debug, Clone)]
+pub struct InsertPlan {
+    /// The collection to write into.
+    pub collection: String,
+    /// The document's id.
+    pub doc_id: String,
+    /// The document's fields - the object's members.
+    pub fields: Vec<(String, Value)>,
+}
+
+/// The plan of an `UPDATE` - the fields to set.
+#[derive(Debug, Clone)]
+pub struct UpdatePlan {
+    /// The collection to patch.
+    pub collection: String,
+    /// The fields to set - the engine's patch updates.
+    pub updates: Vec<(String, Value)>,
+}
+
+/// The plan of a `DELETE`.
+#[derive(Debug, Clone)]
+pub struct DeletePlan {
+    /// The collection to delete from.
+    pub collection: String,
 }
 
 /// The plan of a `MATCH` - the node walk.
@@ -121,6 +160,120 @@ pub fn lower(stmt: &Stmt, params: &HqlParams) -> Result<Lowered, HqlError> {
         Stmt::Match(command) => lower_match(command),
         Stmt::Near(near) => lower_near(near, params),
         Stmt::Hybrid(hybrid) => lower_hybrid(hybrid, params),
+        Stmt::Insert(insert) => lower_insert(insert, params),
+        Stmt::Update(update) => lower_update(update, params),
+        Stmt::Delete(delete) => lower_delete(delete, params),
+        Stmt::Begin => Ok(transaction_command(Command::Begin)),
+        Stmt::Commit => Ok(transaction_command(Command::Commit)),
+        Stmt::Rollback => Ok(transaction_command(Command::Rollback)),
+    }
+}
+
+/// The lowered form of a transaction command - no query, no output.
+fn transaction_command(command: Command) -> Lowered {
+    Lowered {
+        query: Query::new(""),
+        point_read: None,
+        projection: ProjectionPlan {
+            all: true,
+            columns: Vec::new(),
+        },
+        command,
+    }
+}
+
+/// Lower an `INSERT` - the document to write.
+fn lower_insert(insert: &Insert, params: &HqlParams) -> Result<Lowered, HqlError> {
+    let collection = lower_mutation_target(&insert.collection)?;
+    let doc_id = match lower_value(&insert.doc_id, params)? {
+        Value::String(text) => text,
+        _ => return Err(plan_error("the document's id is a string")),
+    };
+    let mut fields = Vec::with_capacity(insert.values.len());
+    for member in &insert.values {
+        fields.push((member.name.clone(), lower_value(&member.value, params)?));
+    }
+    Ok(Lowered {
+        query: Query::new(&collection),
+        point_read: None,
+        projection: ProjectionPlan {
+            all: true,
+            columns: Vec::new(),
+        },
+        command: Command::Insert(InsertPlan {
+            collection,
+            doc_id,
+            fields,
+        }),
+    })
+}
+
+/// Lower an `UPDATE` - the fields to set, over the matching documents.
+fn lower_update(update: &Update, params: &HqlParams) -> Result<Lowered, HqlError> {
+    let collection = lower_mutation_target(&update.collection)?;
+    let mut query = Query::new(&collection);
+    if let Some(filter) = &update.filter {
+        lower_bool(filter, params, &mut query)?;
+    }
+    let mut updates = Vec::with_capacity(update.assignments.len());
+    for assignment in &update.assignments {
+        // The engine's patch sets a **top-level** field: a dotted path
+        // would need a read-modify-write, which the patch API cannot do.
+        if assignment.path.contains('.') {
+            return Err(plan_error(
+                "the engine's patch sets a top-level field - a dotted path needs a read-modify-write",
+            ));
+        }
+        updates.push((
+            assignment.path.clone(),
+            lower_value(&assignment.value, params)?,
+        ));
+    }
+    Ok(Lowered {
+        query,
+        point_read: None,
+        projection: ProjectionPlan {
+            all: true,
+            columns: Vec::new(),
+        },
+        command: Command::Update(UpdatePlan { collection, updates }),
+    })
+}
+
+/// Lower a `DELETE` - the matching documents.
+fn lower_delete(delete: &Delete, params: &HqlParams) -> Result<Lowered, HqlError> {
+    let collection = lower_mutation_target(&delete.collection)?;
+    let mut query = Query::new(&collection);
+    if let Some(filter) = &delete.filter {
+        lower_bool(filter, params, &mut query)?;
+    }
+    Ok(Lowered {
+        query,
+        point_read: None,
+        projection: ProjectionPlan {
+            all: true,
+            columns: Vec::new(),
+        },
+        command: Command::Delete(DeletePlan { collection }),
+    })
+}
+
+/// The collection of a mutation - a collection or the nested collection path.
+///
+/// A two-segment path is the **point read** (`SELECT * FROM c/id`) - a
+/// mutation needs a collection, not one document.
+fn lower_mutation_target(path: &CollectionPath) -> Result<String, HqlError> {
+    if path.quoted {
+        // A quoted identifier names a collection literally.
+        return Ok(path.segments.join("/"));
+    }
+    match path.segments.len() {
+        1 => Ok(path.segments[0].clone()),
+        2 => Err(plan_error(
+            "a mutation needs a collection - `c/id` is the point read (`SELECT * FROM c/id`)",
+        )),
+        // The nested collection path - the full path (the study §5).
+        _ => Ok(path.segments.join("/")),
     }
 }
 
@@ -774,7 +927,7 @@ fn last_segment(path: &str) -> &str {
 }
 
 /// A plan error - the statement parses but does not lower to an engine call.
-fn plan_error(message: &str) -> HqlError {
+pub(crate) fn plan_error(message: &str) -> HqlError {
     HqlError::Plan {
         message: message.to_string(),
     }
