@@ -2,17 +2,96 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.26.1 - The graph and the vector commands, the nested collections, the FFI mirrors, five wrong-result fixes
+
+The **patch** release that carries the HQL **Phase 5** (the graph and the
+vector commands), the **nested collection** family, the FFI mirrors of
+that family, and **five wrong-result fixes** - each on its own PR with
+its own measurement.
+
+**The new capability**
+
+* **The graph and the vector commands** (#633/#643) - `TRAVERSE`, `MATCH`,
+  `NEAR` and `HYBRID`: the traverse scan, the node walk, the scored KNN
+  and the RRF fusion. Every one of them is an existing engine call - the
+  language only builds the plan. The walk's metadata rides in the row
+  (`_depth`, `_path`, `_score`).
+* **The full-path nested document family** (#637/#648) - the canonical
+  nested collection name is the **full path** (`{parent}/{doc_id}/{sub}`),
+  with the name builder and the nested put/get/delete/query helpers. The
+  **legacy** derivation (`put_subdocument` ignores the parent collection)
+  is **pinned and documented** (#636/#649) - it keeps its behavior, and
+  the docs say exactly what it does.
+* **The nested family in the FFI** (#647/#667) - the name builder and the
+  put/get/delete/query mirrors, so a C/C++ consumer is not left out (the
+  query mirror reuses the query executor's JSON egress - the same rows,
+  the same projection, the same shape as `hk_query_execute`).
+* **The unquoted multi-segment `FROM`** (#638/#652) - `FROM users/u1/orders`
+  is the nested collection path (the full path), and a quoted literal
+  stays literal.
+
+**The wrong-answer rounds** (each its own PR, each its own measurement)
+
+* #584/#660 - `patch_where`/`delete_where` on an **unindexed** field must
+  not answer **0** documents: the index claim failed open, so the
+  mutation silently touched nothing.
+* #567/#664 - a secondary index over a **blob-backed** field must not
+  claim the filter: the index stores the BlobLink, so the claimed rows
+  disagreed with the sweep.
+* #641/#646 - the traverse scan applied **neither** the negated groups
+  nor the elemMatch clauses - it answered the rows the filters should
+  have removed.
+* #650/#665 - the traverse scan's residual filters decide a blob-backed
+  value by the **filter's** type, not by the inflated type: the decoded
+  lane could not tell a blob-backed `String` from an inline one, so the
+  `Binary`/`In`/`NotIn` filters answered different rows than the sweep.
+* #651/#666 - an elemMatch clause with an **empty** sub-filter list is
+  **refused** (the widening matcher), not answered: it matched every
+  document with a non-empty array.
+
+**The other rounds**
+
+* #635/#645 - the collection listing reports the **leaf** collection names
+  (the nested path's last segment), not the top-level directory names;
+* #655/#656 - the listing also reports a collection whose documents are
+  still **pending** (in the open shard's RAM index, not yet on disk);
+* #653/#654 - `TRAVERSE` accepts the NOT groups and the elemMatch
+  clauses (the OR group stays refused);
+* #644/#657 - the sync enumeration walks the collection tree, so a nested
+  collection syncs;
+* #658/#659 - the composite-grouping tests are serialized (the firing
+  counter is process-global; a test fix, no behavior change).
+
+**The ABI moves here**: the generated `hakodb.h` gains the **five** nested
+family declarations (the name builder and the put/get/delete/query
+mirrors) and #636's rustdoc for the legacy nested write - the header's
+md5 goes from `1d576127a01812d04b7b3dc4ce7ae912` (the v0.26.0 tree) to
+`cd7c5b0b4674bc96c23f70c466a4f280` (this tree). The document format stays
+**v5** and the sync protocol does not change.
+
+**A correction to the v0.26.0 entry**: that entry says the ABI "does not
+move" and the header is "byte-identical" (md5 `1d576127…`). The header
+**did** move: #612 added **two** symbols (`hk_query_where_array_all` and
+`hk_query_where_array_contains_all`), so the v0.25.8 tree's header (md5
+`3d1d69fb8c0fd18f30904a4d412486a0`) is **not** the v0.26.0 tree's. The
+md5 was right; the byte-identity claim was not. The HQL rounds added no
+symbol - the ABI moved in #612 and, here, in the nested family.
+
 ### v0.26.0 - The HQL surface: the core SELECT, the expression layer, the point read
 
 The **minor** release of the HQL era. The HQL surface lands in three
 rounds, and the consumers can **experiment** with it through the Rust
 API (`hakodb::hql`).
 
-The delta is additive and the **ABI does not move**: the generated
-`hakodb.h` is **byte-identical** (md5
-`1d576127a01812d04b7b3dc4ce7ae912`), the document format stays **v5**
-and the sync protocol does not change. The **results** do change: two
-rounds fix wrong answers.
+The delta is additive and the **ABI moves by two symbols** - #612's
+`hk_query_where_array_all` and `hk_query_where_array_contains_all`. The
+generated `hakodb.h` is therefore **not** byte-identical to the v0.25.8
+tree's (md5 `1d576127a01812d04b7b3dc4ce7ae912`, against
+`3d1d69fb8c0fd18f30904a4d412486a0`); the HQL rounds themselves added no
+symbol. *(Corrected in v0.26.1 - this entry first said the ABI "does not
+move" and the header was "byte-identical", which was wrong.)* The document
+format stays **v5** and the sync protocol does not change. The
+**results** do change: two rounds fix wrong answers.
 
 **The HQL surface (the new capability)**
 
@@ -84,8 +163,9 @@ grammar, the AST, the lowering and the models behind the phases).
 
 The HQL surface is **experimental until v1**: the grammar, the AST and
 the Rust API may change in a minor release until the HQL completion. The
-engine's existing API, the document format, the sync protocol and the
-generated header are unchanged.
+engine's existing API, the document format and the sync protocol are
+unchanged; the generated header moves only by the two symbols named
+above.
 
 **The evidence**
 
