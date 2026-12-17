@@ -176,7 +176,7 @@ fn the_join_answers_the_engines_rows() {
     assert_eq!(hql.len(), 2);
     assert_eq!(sorted_ids(&hql), vec!["b1", "b2"]);
     // The differential: the engine's join, on the same data.
-    let mut query = Query::new("books");
+    let query = Query::new("books");
     let rust = db
         .join(query.clone(), Join::by_id("authors", "author"))
         .expect("join");
@@ -219,7 +219,7 @@ fn the_join_by_the_inner_field_shape() {
     assert_eq!(column(book, "_inner_name"), &Value::String("Acme".into()));
     assert_eq!(column(book, "_inner_code"), &Value::String("AC".into()));
     // The differential: the engine's join, on the same data.
-    let mut query = Query::new("books");
+    let query = Query::new("books");
     let rust = db
         .join(
             query.clone(),

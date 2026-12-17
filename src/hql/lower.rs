@@ -52,6 +52,8 @@ pub enum Command {
     Update(UpdatePlan),
     /// A `DELETE` - the matching documents.
     Delete(DeletePlan),
+    /// An `UPSERT` - the document to write and the conflict target.
+    Upsert(UpsertPlan),
     /// A `BEGIN` - the transaction starts.
     Begin,
     /// A `COMMIT` - the transaction's mutations are applied.
@@ -127,6 +129,25 @@ pub struct UpdatePlan {
 pub struct DeletePlan {
     /// The collection to delete from.
     pub collection: String,
+}
+
+/// The plan of an `UPSERT` - the document to write and the conflict target.
+///
+/// The conflict target's value is the field's value in the written
+/// document, so the lookup is the engine's own query on that field.
+#[derive(Debug, Clone)]
+pub struct UpsertPlan {
+    /// The collection to write into.
+    pub collection: String,
+    /// The document's id - used when the document is **inserted**.
+    pub doc_id: String,
+    /// The conflict target - the **top-level** field that decides whether
+    /// the document is inserted or updated.
+    pub conflict_field: String,
+    /// The conflict target's value - the field's value in the document.
+    pub conflict_value: Value,
+    /// The document's fields - the object's members.
+    pub fields: Vec<(String, Value)>,
 }
 
 /// The plan of a `MATCH` - the node walk.
@@ -210,6 +231,7 @@ pub fn lower(stmt: &Stmt, params: &HqlParams) -> Result<Lowered, HqlError> {
         Stmt::Insert(insert) => lower_insert(insert, params),
         Stmt::Update(update) => lower_update(update, params),
         Stmt::Delete(delete) => lower_delete(delete, params),
+        Stmt::Upsert(upsert) => lower_upsert(upsert, params),
         Stmt::Begin => Ok(transaction_command(Command::Begin)),
         Stmt::Commit => Ok(transaction_command(Command::Commit)),
         Stmt::Rollback => Ok(transaction_command(Command::Rollback)),
@@ -302,6 +324,48 @@ fn lower_delete(delete: &Delete, params: &HqlParams) -> Result<Lowered, HqlError
             columns: Vec::new(),
         },
         command: Command::Delete(DeletePlan { collection }),
+    })
+}
+
+/// Lower an `UPSERT` - the document to write and the conflict target.
+fn lower_upsert(upsert: &Upsert, params: &HqlParams) -> Result<Lowered, HqlError> {
+    let collection = lower_mutation_target(&upsert.collection)?;
+    let doc_id = match lower_value(&upsert.doc_id, params)? {
+        Value::String(text) => text,
+        _ => return Err(plan_error("the document's id is a string")),
+    };
+    // The conflict target is a **top-level** field: the engine's filter
+    // reads the top-level fields, and the unique index's fields are
+    // top-level too.
+    if upsert.conflict_field.contains('.') {
+        return Err(plan_error("the conflict target must be a top-level field"));
+    }
+    let mut fields = Vec::with_capacity(upsert.values.len());
+    for member in &upsert.values {
+        fields.push((member.name.clone(), lower_value(&member.value, params)?));
+    }
+    // The conflict target's value is the field's value in the document.
+    let conflict_value = fields
+        .iter()
+        .find(|(name, _)| *name == upsert.conflict_field)
+        .map(|(_, value)| value.clone())
+        .ok_or_else(|| {
+            plan_error("the conflict target's field must be in `VALUES`")
+        })?;
+    Ok(Lowered {
+        query: Query::new(&collection),
+        point_read: None,
+        projection: ProjectionPlan {
+            all: true,
+            columns: Vec::new(),
+        },
+        command: Command::Upsert(UpsertPlan {
+            collection,
+            doc_id,
+            conflict_field: upsert.conflict_field.clone(),
+            conflict_value,
+            fields,
+        }),
     })
 }
 

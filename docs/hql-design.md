@@ -63,7 +63,7 @@ The EBNF. `?` = optional, `*` = zero or more, `|` = alternatives.
 ```ebnf
 script        = statement ( ";" statement )* ";"? ;
 
-statement     = select | insert | update | delete
+statement     = select | insert | upsert | update | delete
               | begin | commit | rollback
               | traverse | match | near | hybrid ;
 
@@ -110,6 +110,7 @@ filter_list   = filter ( "," filter )* ;
 filter        = path op literal ;
 
 insert        = "INSERT" "INTO" path "ID" literal "VALUES" object ;
+upsert        = "UPSERT" "INTO" path "ID" literal "CONFLICT" path "VALUES" object ;
 update        = "UPDATE" path "SET" assignment ( "," assignment )* where_clause? ;
 assignment    = path "=" expression ;
 delete        = "DELETE" "FROM" path where_clause? ;
@@ -177,7 +178,9 @@ only place that knows the engine).
 ```rust
 pub enum Stmt {
     Select(Select),
+    Join(Join),
     Insert(Insert),
+    Upsert(Upsert),
     Update(Update),
     Delete(Delete),
     Begin,
@@ -443,6 +446,7 @@ and the language that does not expose them is the poorer one.
 | `SELECT dept, COUNT(*) FROM c GROUP BY dept` | `Hako::execute_grouped_aggregation(Query)` |
 | `JOIN a b ON a.f = b.g` | `Hako::join(Query, Join)` - the engine's **keyed** join |
 | `INSERT INTO c ID 'u1' VALUES {...}` | `Hako::put(c, "u1", doc)` - the engine's insert **always** takes the document id (there is no id generation in the engine), so the language takes it explicitly; the id may be a parameter (`ID $id`) |
+| `UPSERT INTO c ID 'u1' CONFLICT email VALUES {...}` | `Hako::query(Query)` (the conflict lookup) + `Hako::patch(c, id, updates)` (the update) / `Hako::put(c, "u1", doc)` (the insert) |
 | `UPDATE c SET a = 1 WHERE ...` | `Hako::patch_where(Query, updates)` |
 | `DELETE FROM c WHERE ...` | `Hako::delete_where(Query)` |
 | `BEGIN` / `COMMIT` / `ROLLBACK` | `Hako::begin_serializable_transaction()` + `tx.commit(&db)` (§9) |
@@ -577,6 +581,40 @@ a document, so the join is a **separate** command - not a `FROM` clause
   hash join and the reference join (the command reaches the **keyed** join
   only).
 
+**The `UPSERT` command (Phase 8).** The engine has **no**
+upsert-by-conflict-target call - `Hako::put` is insert-or-replace by id
+and `Hako::patch` creates the document when the id is missing - so the
+command is a **language** surface over the engine's own calls (the lookup
+is a query, the update is a patch, the insert is a put):
+
+* the **conflict target** is one **top-level** field, and its value is the
+  field's value in the written document (SQL's `ON CONFLICT (col)` names a
+  column of the inserted row too), so the field must be in `VALUES`;
+* the **lookup** is the engine's query on that field - the engine picks the
+  index when the field has one;
+* **one match** -> the written fields are **merged** into the matched
+  document (the engine's patch - the fields the statement does not name
+  survive) and the **matched** document's id is kept (the id in the
+  statement names the **inserted** document);
+* **no match** -> the document is **inserted** under the given id, and an
+  id that is already taken while the conflict target does not match is
+  **refused** - the insert would otherwise **replace** that document (a
+  silent overwrite);
+* **more than one match** -> **refused**: the collection has no unique
+  index on the field, so the conflict target does not identify a document.
+  The engine's uniqueness guarantee is its **one-field composite unique
+  index** (#640/#642): the write path's admission gate refuses a write that
+  claims a tuple another document owns, and a same-document re-claim (the
+  update branch) is a no-op;
+* the **row**: the affected document's id, the written fields and
+  `upserted` (`inserted` or `updated`);
+* the **refusals**: a dotted conflict target (the engine's filter reads
+  the top-level fields), a conflict target that is not in `VALUES`, a
+  non-string id, more than one match and a taken id;
+* inside a transaction the **conflict lookup is a read**: it sees the
+  committed state, not the transaction's own buffered writes (the engine's
+  transaction has no overlay - §9).
+
 ---
 
 ## 9. The transactions
@@ -676,6 +714,7 @@ each - the write's own result, not the documents it touched:
 | command | the id | the columns |
 |---|---|---|
 | `INSERT` | the document's id | the inserted fields (the `VALUES`' members) |
+| `UPSERT` | the affected document's id | the written fields + `upserted` (`inserted` or `updated`) |
 | `UPDATE` | empty | `updated` - an `Int`, the number of the patched documents |
 | `DELETE` | empty | `deleted` - an `Int`, the number of the deleted documents |
 | `BEGIN`/`COMMIT`/`ROLLBACK` | - | **no row** (the transaction commands answer nothing) |
@@ -916,8 +955,9 @@ that adds no FFI symbol keeps the header byte-identical.
 | **5** | the graph/traverse + the vector commands: `TRAVERSE` (the traverse scan), `MATCH` (the node walk), `NEAR` (the scored KNN), `HYBRID` (the RRF fusion) - the reserved columns `_depth`/`_path`/`_score` | - (done) |
 | **6** | the mutation commands + the transactions | Phase 2's differential tests **and #584** (the `patch_where`/`delete_where` bug - a wrong-result fix ships alone) |
 | **7** | the FFI + hakojs exposure, the docs | Phase 2-6 |
-| **8** | the SQL surface: the aggregate + grouped commands, `HAVING`, the `JOIN` command, `UPSERT`, `DISTINCT` - each item its own issue, its own PR, its own measurement (**the aggregate + grouped commands shipped - #679; the `HAVING` shipped - #683; the `JOIN` command shipped - #685**) | the language-only items need nothing; `DISTINCT`, the subquery and the window functions need their **generic engine issues** first (#675, #676, #677) |
-| **9** | the performance tuning round: the §8.2 queue, worked as one phase (each item its own issue, its own PR, its own measurement) - **the last phase** | the §8.1 capability studies (done) |
+| **8** | the SQL surface: the aggregate + grouped commands, `HAVING`, the `JOIN` command, `UPSERT`, `DISTINCT` - each item its own issue, its own PR, its own measurement (**the aggregate + grouped commands shipped - #679; the `HAVING` shipped - #683; the `JOIN` command shipped - #685; the `UPSERT` shipped - #687**) | the language-only items need nothing; `DISTINCT`, the subquery and the window functions need their **generic engine issues** first (#675, #676, #677) |
+| **9** | the HQL write batch: the block (`BATCH ... END`) and the inline SQL-style multi-row shape, over the insert/update/delete/upsert lanes - **its own phase** (#688) | the engine's upsert, the engine's batch upsert and the batch that joins a transaction - the **generic engine issues** first (#689, #690, #691) |
+| **10** | the performance tuning round: the §8.2 queue, worked as one phase (each item its own issue, its own PR, its own measurement) - **the last phase** | the §8.1 capability studies (done) |
 
 **The release cadence:** every phase ships with a **patch bump** after it
 (the version lands on `main` through its own PR, then the tag, then the

@@ -33,6 +33,7 @@
 //!   VECTOR [<number>, ...] | $<param> LIMIT <k>
 //!
 //! INSERT INTO <collection> ID <id> VALUES {<field>: <value>, ...}
+//! UPSERT INTO <collection> ID <id> CONFLICT <field> VALUES {<field>: <value>, ...}
 //! UPDATE <collection> SET <field> = <value>, ... [WHERE <boolean>]
 //! DELETE FROM <collection> [WHERE <boolean>]
 //! BEGIN [TRANSACTION] | COMMIT | ROLLBACK
@@ -98,6 +99,16 @@
 //!   the `INSERT` carries the document's id and its fields, the `UPDATE`
 //!   carries `updated` (the number of the patched documents), the `DELETE`
 //!   carries `deleted` (the number of the deleted documents);
+//! * the **`UPSERT` inserts the document, or updates the one that holds
+//!   the conflict target's value**: the conflict target is one **top-level**
+//!   field, and its value is the field's value in the written document (so
+//!   the field must be in `VALUES`). One match -> the fields are **merged**
+//!   into the matched document (the engine's patch) and the matched
+//!   document's id is kept; no match -> the document is **inserted** under
+//!   the given id, and an id that is already taken is **refused** (never
+//!   overwritten); more than one match -> **refused** (the collection needs
+//!   a unique index on the field). The row carries the document's id, the
+//!   written fields and `upserted` (`inserted` or `updated`);
 //! * the **transactions are the engine's own**: a `BEGIN` opens the
 //!   engine's `SerializableTransaction`, the writes inside it are buffered
 //!   as mutations, the reads inside it feed the read-set, and the `COMMIT`
@@ -144,12 +155,12 @@ use lower::{last_segment, plan_error};
 pub use ast::{
     AggregateItem, ArithOp, Assignment, BoolExpr, CollectionPath, CompareOp, CursorBound, Delete,
     Direction, Expr, Hybrid, Insert, Match, Near, ObjectMember, OrderItem, Predicate, Projection,
-    Select, SelectItem, Stmt, Traverse, Update, VectorQuery,
+    Select, SelectItem, Stmt, Traverse, Update, Upsert, VectorQuery,
 };
 pub use eval::HavingPlan;
 pub use lower::{
     lower, AggregateColumn, AggregatePlan, Column, Command, DeletePlan, HybridPlan, InsertPlan,
-    JoinPlan, Lowered, MatchPlan, NearPlan, PointRead, ProjectionPlan, UpdatePlan,
+    JoinPlan, Lowered, MatchPlan, NearPlan, PointRead, ProjectionPlan, UpdatePlan, UpsertPlan,
 };
 pub use parser::parse;
 
@@ -311,10 +322,7 @@ impl Hako {
         plan: &InsertPlan,
         tx: Option<&mut SerializableTransaction>,
     ) -> Result<Vec<HqlRow>, HqlError> {
-        let mut doc = crate::document::hako_doc::HakoDoc::default();
-        for (name, value) in &plan.fields {
-            doc.insert(name, value.clone());
-        }
+        let doc = document_of(&plan.fields);
         match tx {
             // Inside a transaction the write is buffered as a mutation -
             // the `COMMIT` applies it.
@@ -377,6 +385,72 @@ impl Hako {
             id: String::new(),
             fields: vec![("deleted".to_string(), Value::Int(count as i64))],
         }])
+    }
+
+    /// The rows of an `UPSERT` - the affected document's id and its fields.
+    ///
+    /// The conflict target's value decides the branch: the document that
+    /// holds it is **updated** (the engine's patch - a merge), otherwise
+    /// the document is **inserted** under its id (the engine's put).
+    fn upsert_rows(
+        &self,
+        plan: &UpsertPlan,
+        tx: Option<&mut SerializableTransaction>,
+    ) -> Result<Vec<HqlRow>, HqlError> {
+        // The lookup: the documents whose conflict field holds the value.
+        let mut query = crate::query::query::Query::new(&plan.collection);
+        query = query.where_eq(&plan.conflict_field, plan.conflict_value.clone());
+        let ids = self.matching_ids(&query)?;
+        let (doc_id, inserted) = match ids.as_slice() {
+            // The conflict: the matched document is updated, and its id is
+            // kept - the id in the statement names the **inserted**
+            // document.
+            [id] => (id.to_string(), false),
+            // No conflict: the document is inserted under its id.
+            [] => {
+                // The id must be free: the insert would otherwise
+                // **replace** the document that holds the id - a silent
+                // overwrite of a document the conflict target never named.
+                if self.get(&plan.collection, &plan.doc_id)?.is_some() {
+                    return Err(eval::runtime_error(
+                        "the document's id already exists and the conflict target does not match",
+                    ));
+                }
+                (plan.doc_id.clone(), true)
+            }
+            // The conflict target does not identify a document: the
+            // collection needs a unique index on the field.
+            _ => {
+                return Err(eval::runtime_error(
+                    "the conflict target matches more than one document - the collection needs a unique index on the field",
+                ))
+            }
+        };
+        match tx {
+            // Inside a transaction the write is buffered as a mutation -
+            // the `COMMIT` applies it.
+            Some(tx) => {
+                if inserted {
+                    tx.put(&plan.collection, &doc_id, document_of(&plan.fields));
+                } else {
+                    tx.patch(self, &plan.collection, &doc_id, plan.fields.clone())?;
+                }
+            }
+            None => {
+                if inserted {
+                    self.put(&plan.collection, &doc_id, &document_of(&plan.fields))?;
+                } else {
+                    self.patch(&plan.collection, &doc_id, plan.fields.clone())?;
+                }
+            }
+        }
+        // The row: the document's id, the written fields and the branch.
+        let mut fields = plan.fields.clone();
+        fields.push((
+            "upserted".to_string(),
+            Value::String(if inserted { "inserted" } else { "updated" }.to_string()),
+        ));
+        Ok(vec![HqlRow { id: doc_id, fields }])
     }
 
     /// The ids of the documents a mutation's query matches.
@@ -762,6 +836,9 @@ pub(crate) fn execute_script(
             Command::Delete(plan) => {
                 rows.extend(db.delete_rows(&lowered, plan, tx.as_mut())?);
             }
+            Command::Upsert(plan) => {
+                rows.extend(db.upsert_rows(plan, tx.as_mut())?);
+            }
             _ => rows.extend(db.hql_rows(&lowered, params, tx.as_mut())?),
         }
     }
@@ -777,4 +854,13 @@ fn document_fields(doc: &crate::document::hako_doc::HakoDoc) -> Vec<(String, Val
         .iter()
         .map(|(name, value)| (name.to_string(), value.clone()))
         .collect()
+}
+
+/// The document of a mutation's fields - the engine's document.
+fn document_of(fields: &[(String, Value)]) -> crate::document::hako_doc::HakoDoc {
+    let mut doc = crate::document::hako_doc::HakoDoc::default();
+    for (name, value) in fields {
+        doc.insert(name, value.clone());
+    }
+    doc
 }

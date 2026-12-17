@@ -18,6 +18,9 @@ pub enum Stmt {
     Update(Update),
     /// A `DELETE` command.
     Delete(Delete),
+    /// An `UPSERT` command - insert the document, or update the one that
+    /// holds the conflict target's value.
+    Upsert(Upsert),
     /// A `BEGIN` command - the transaction starts.
     Begin,
     /// A `COMMIT` command - the transaction's mutations are applied.
@@ -113,6 +116,27 @@ pub struct Delete {
     pub collection: CollectionPath,
     /// The `WHERE` filter - the matching documents.
     pub filter: Option<BoolExpr>,
+}
+
+/// An `UPSERT` command - insert the document, or update the one that
+/// holds the **conflict target**'s value.
+///
+/// The engine has no upsert-by-conflict-target call, so the command is a
+/// **language** surface over the engine's own calls (the lookup is a
+/// query, the update is a patch, the insert is a put).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Upsert {
+    /// The collection to write into.
+    pub collection: CollectionPath,
+    /// The document's id - a constant (a literal or a parameter). It is
+    /// used when the document is **inserted**; the conflict branch keeps
+    /// the matched document's id.
+    pub doc_id: Expr,
+    /// The conflict target - a **top-level** field.
+    pub conflict_field: String,
+    /// The document's fields - the object's members. The conflict target's
+    /// field must be among them: its value is the conflict target's value.
+    pub values: Vec<ObjectMember>,
 }
 
 /// A `TRAVERSE` command - the reachable set over the query path.

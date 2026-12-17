@@ -62,7 +62,7 @@ fn cs(s: &str) -> CString {
 }
 
 fn read_cstr(ptr: *mut c_char) -> String {
-    assert!(!ptr.is_null(), "null C string from FFI");
+    assert!(!ptr.is_null(), "null C string from FFI: {}", last_error());
     let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
     unsafe { hk_string_free(ptr) };
     s
@@ -296,6 +296,52 @@ fn the_join_answers_its_rows_as_json() {
         rows,
         r#"[{"_id":"b1","author":"a1","title":"Rust","_inner_id":"a1","_inner_name":"alice"}]"#,
         "the joined row carries both sides"
+    );
+
+    unsafe { hk_engine_free(engine) };
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The `UPSERT` command rides the **same** script path - no new symbol. The
+/// row carries the affected document's key under `_id`, the written fields
+/// and the branch.
+#[test]
+fn the_upsert_answers_its_row_as_json() {
+    let (engine, dir) = open_with_departments("upsert");
+    // The conflict: the document that holds the conflict target's value is
+    // updated, and its key is the row's `_id`.
+    let json = unsafe {
+        hk_hql_execute(
+            engine,
+            cs(
+                "UPSERT INTO users ID 'u3' CONFLICT dept VALUES {dept: 'eng', name: 'alice2'}",
+            )
+            .as_ptr(),
+            std::ptr::null(),
+        )
+    };
+    let rows = read_cstr(json);
+    assert_eq!(
+        rows,
+        r#"[{"_id":"u1","dept":"eng","name":"alice2","upserted":"updated"}]"#,
+        "the row carries the matched document and the branch"
+    );
+    // No conflict: the document is inserted under its id.
+    let json = unsafe {
+        hk_hql_execute(
+            engine,
+            cs(
+                "UPSERT INTO users ID 'u3' CONFLICT dept VALUES {dept: 'sales', name: 'carol'}",
+            )
+            .as_ptr(),
+            std::ptr::null(),
+        )
+    };
+    let rows = read_cstr(json);
+    assert_eq!(
+        rows,
+        r#"[{"_id":"u3","dept":"sales","name":"carol","upserted":"inserted"}]"#,
+        "the row carries the inserted document"
     );
 
     unsafe { hk_engine_free(engine) };

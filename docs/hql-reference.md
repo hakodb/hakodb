@@ -77,6 +77,7 @@ JOIN <outer collection> <inner collection> ON <outer field> = <inner field>
   [LIMIT <n>] [OFFSET <n>]
 
 INSERT INTO <collection> ID <id> VALUES {<field>: <value>, ...}
+UPSERT INTO <collection> ID <id> CONFLICT <field> VALUES {<field>: <value>, ...}
 UPDATE <collection> SET <field> = <value>, ... [WHERE <boolean>]
 DELETE FROM <collection> [WHERE <boolean>]
 BEGIN [TRANSACTION] | COMMIT | ROLLBACK
@@ -102,6 +103,7 @@ rows of its statements, in order.
 | `SELECT dept, COUNT(*) FROM c GROUP BY dept` | `Hako::execute_grouped_aggregation(Query)` |
 | `JOIN a b ON a.f = b.g` | `Hako::join(Query, Join)` (the keyed join) |
 | `INSERT INTO c ID 'u1' VALUES {...}` | `Hako::put(c, "u1", doc)` |
+| `UPSERT INTO c ID 'u1' CONFLICT email VALUES {...}` | `Hako::query` (the conflict lookup) + `Hako::patch` (the update) / `Hako::put` (the insert) |
 | `UPDATE c SET a = 1 WHERE ...` | `Hako::patch_where(Query, updates)` |
 | `DELETE FROM c WHERE ...` | `Hako::delete_where(Query)` (the soft delete) |
 | `BEGIN` / `COMMIT` / `ROLLBACK` | `Hako::begin_serializable_transaction()` + `tx.commit(&db)` |
@@ -318,6 +320,56 @@ document), the hash join (an unindexed inner field) and the reference join
 
 ---
 
+## The upsert
+
+The `UPSERT` inserts the document, or updates the document that already
+holds the **conflict target**'s value:
+
+```
+UPSERT INTO <collection> ID <id> CONFLICT <field> VALUES {<field>: <value>, ...}
+```
+
+```sql
+UPSERT INTO users ID 'u1' CONFLICT email VALUES {email: 'a@b', name: 'alice'}
+```
+
+* the **conflict target** is one **top-level** field, and its value is the
+  field's value in the written document - so the field must be in `VALUES`;
+* the **lookup** is the engine's own query on that field (the engine picks
+  the index when the field has one);
+* **one match** -> the written fields are **merged** into the matched
+  document (the engine's patch - the fields the statement does not name
+  survive), and the **matched** document's id is kept;
+* **no match** -> the document is **inserted** under the given id (the
+  engine's put). The id must be free: an id that is already taken while the
+  conflict target does not match is **refused**, never overwritten;
+* **more than one match** -> **refused**: the collection has no unique
+  index on the field, so the conflict target does not identify a document.
+
+The engine's uniqueness guarantee is its **one-field composite unique
+index**: the write path's admission gate refuses a write that claims a
+tuple another document owns, and a same-document re-claim (the update
+branch) is a no-op.
+
+**The row:** the id is the affected document's id, the fields are the
+written fields + `upserted` (`inserted` or `updated`).
+
+**The refusals (loud, never a silent wrong answer):**
+
+| the shape | why |
+|---|---|
+| a dotted conflict target (`CONFLICT profile.email`) | the engine's filter reads the top-level fields - a dotted path would never match |
+| a conflict target that is not in `VALUES` | the conflict target's value is the field's value in the written document - without it there is nothing to conflict on |
+| a non-string id | the document's id is a string (the `INSERT` rule) |
+| more than one match | the conflict target is not unique |
+| an id that is taken while the conflict target does not match | the insert would replace the document that holds the id |
+
+**Not in the command yet:** a multi-field conflict target, an
+`ON CONFLICT DO NOTHING` variant, an id generation (the engine has none -
+the id is explicit, like the `INSERT`'s).
+
+---
+
 ## The expressions and the functions
 
 The arithmetic is `+`, `-`, `*`, `/` over the **numeric** values. A
@@ -373,6 +425,7 @@ pub struct HqlRow {
 | a grouped `SELECT` (`GROUP BY`) | empty | the group key columns + the aggregate columns |
 | a `JOIN` | the **outer** document's id | the outer document's fields + the inner document's fields (`_inner_id`, `_inner_<field>`) |
 | `INSERT` | the document's id | the inserted fields |
+| `UPSERT` | the affected document's id | the written fields + `upserted` (`inserted` or `updated`) |
 | `UPDATE` | empty | `updated` - the number of the patched documents |
 | `DELETE` | empty | `deleted` - the number of the deleted documents |
 | `BEGIN`/`COMMIT`/`ROLLBACK` | - | **no row** |
@@ -421,6 +474,11 @@ transaction's reads do **not** see the transaction's **own** buffered
 writes (the engine's transaction has no overlay): an `INSERT` followed by a
 `SELECT` of the same document inside one transaction answers the
 **committed** state; the document lands at the `COMMIT`.
+
+The `UPSERT`'s **conflict lookup** is a read, so it sees the committed
+state too: inside a transaction, an `UPSERT` does not see the document an
+earlier `UPSERT` in the same transaction inserted (the write lands at the
+`COMMIT`).
 
 ---
 
@@ -511,6 +569,9 @@ The honest list:
   lowering collects the referenced paths for exactly this reason).
 * **The mutation commands are the engine's writes**: `put`,
   `patch_where` and `delete_where` - the same cost as the Rust API calls.
+* **The `UPSERT`'s conflict lookup is a query**: an **indexed** conflict
+  field is a point lookup, an unindexed one is a scan (the engine's own
+  cost).
 * **The transactions are the engine's**: the same read-set, the same
   buffered mutations, the same conflict detection, the same validation.
 * **The graph and the vector commands are the engine's calls** - the
