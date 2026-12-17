@@ -4967,14 +4967,26 @@ impl Hako {
         }
         Ok(())
     }
-    /// Issue #503: an empty NOT group is refused loudly - it would be
-    /// vacuously true and its negation would match every row. Every query
-    /// entry point checks it (the projected and the aggregation paths are
-    /// separate funnels).
-    fn refuse_empty_not_groups(query: &Query) -> Result<()> {
+    /// The matcher shapes that would **widen** the result set are refused
+    /// loudly, never answered:
+    ///
+    /// * Issue #503: an empty NOT group is vacuously true and its negation
+    ///   would match every row;
+    /// * Issue #651: an elemMatch clause with an empty sub-filter list is
+    ///   vacuously true for every element of a non-empty array - the
+    ///   clause would match every document that carries the array.
+    ///
+    /// Every query entry point checks it (the projected and the aggregation
+    /// paths are separate funnels).
+    fn refuse_widening_matchers(query: &Query) -> Result<()> {
         if query.not_groups.iter().any(|g| g.filters.is_empty()) {
             return Err(HakoError::QueryError(
                 "a not group must not be empty".into(),
+            ));
+        }
+        if query.elem_match.iter().any(|c| c.filters.is_empty()) {
+            return Err(HakoError::QueryError(
+                "an elemMatch clause must have at least one filter".into(),
             ));
         }
         Ok(())
@@ -4988,9 +5000,10 @@ impl Hako {
         if let Some(token) = cancel {
             token.check()?;
         }
-        // Issue #503: an empty NOT group is refused loudly - it would be
-        // vacuously true and its negation would match every row.
-        Self::refuse_empty_not_groups(&query)?;
+        // Issue #503/#651: the matcher shapes that would widen the result
+        // set are refused loudly - an empty NOT group and an elemMatch
+        // clause with an empty sub-filter list.
+        Self::refuse_widening_matchers(&query)?;
         if !self.allowed(&query.collection, AccessOp::Query) {
             return Err(self.deny(AccessOp::Query, &query.collection, None));
         }
@@ -5337,9 +5350,10 @@ impl Hako {
     /// shape.
     pub fn query_raw(&self, mut query: Query) -> Result<Vec<(String, std::sync::Arc<Vec<u8>>)>> {
         query.raw = true;
-        // Issue #503: an empty NOT group is refused loudly (the decoded
-        // funnel refuses it the same way).
-        Self::refuse_empty_not_groups(&query)?;
+        // Issue #503/#651: the matcher shapes that would widen the result
+        // set are refused loudly (the decoded funnel refuses them the same
+        // way).
+        Self::refuse_widening_matchers(&query)?;
         if !self.allowed(&query.collection, AccessOp::Query) {
             return Err(self.deny(AccessOp::Query, &query.collection, None));
         }
@@ -5580,9 +5594,10 @@ impl Hako {
         cancel: Option<&CancelToken>,
     ) -> Result<Vec<(String, Vec<(String, Value)>)>> {
         if let Some(token) = cancel { token.check()?; }
-        // Issue #503: an empty NOT group is refused loudly (the decoded
-        // funnel refuses it the same way).
-        Self::refuse_empty_not_groups(&query)?;
+        // Issue #503/#651: the matcher shapes that would widen the result
+        // set are refused loudly (the decoded funnel refuses them the same
+        // way).
+        Self::refuse_widening_matchers(&query)?;
         // 1. Security Check
         if !self.allowed(&query.collection, AccessOp::Query) {
             return Err(self.deny(AccessOp::Query, &query.collection, None));
@@ -6806,9 +6821,10 @@ impl Hako {
     }
 
     pub fn execute_aggregation(&self, query: Query) -> Result<HashMap<String, f64>> {
-        // Issue #503: an empty NOT group is refused loudly (the decoded
-        // funnel refuses it the same way).
-        Self::refuse_empty_not_groups(&query)?;
+        // Issue #503/#651: the matcher shapes that would widen the result
+        // set are refused loudly (the decoded funnel refuses them the same
+        // way).
+        Self::refuse_widening_matchers(&query)?;
         if !self.allowed(&query.collection, AccessOp::Query) {
             return Err(self.deny(AccessOp::Query, &query.collection, None));
         }
@@ -6860,9 +6876,10 @@ impl Hako {
         query: Query,
         max_groups: usize,
     ) -> Result<Vec<crate::query::query::GroupRow>> {
-        // Issue #503: an empty NOT group is refused loudly (the decoded
-        // funnel refuses it the same way).
-        Self::refuse_empty_not_groups(&query)?;
+        // Issue #503/#651: the matcher shapes that would widen the result
+        // set are refused loudly (the decoded funnel refuses them the same
+        // way).
+        Self::refuse_widening_matchers(&query)?;
         if !self.allowed(&query.collection, AccessOp::Query) {
             return Err(self.deny(AccessOp::Query, &query.collection, None));
         }
