@@ -3,6 +3,7 @@
 //! A plain data tree: the lowering is the only place that knows the engine.
 
 use crate::document::value::Value;
+use crate::query::query::AggregateOp;
 
 /// One statement of an HQL script.
 #[derive(Debug, Clone, PartialEq)]
@@ -174,6 +175,11 @@ pub enum Direction {
 pub struct Select {
     /// The projection: every field of the document, or the named columns.
     pub projection: Projection,
+    /// The aggregate columns - `COUNT(*)`, `SUM(x)`, ...
+    pub aggregates: Vec<AggregateItem>,
+    /// The `GROUP BY` fields - the grouping. Empty for the aggregate-only
+    /// command.
+    pub group_by: Vec<String>,
     /// The collection to read.
     pub collection: CollectionPath,
     /// The `WHERE` filter - the engine's boolean shape.
@@ -186,6 +192,19 @@ pub struct Select {
     pub offset: Option<usize>,
     /// The cursor bounds.
     pub cursor: Vec<CursorBound>,
+}
+
+/// One aggregate column - `COUNT(*)`, `SUM(x)`.
+///
+/// The op is the **engine's** (`crate::query::query::AggregateOp`) - the
+/// language does not invent an aggregate of its own, and the engine's
+/// result keys (`count`, `sum_x`, ...) name the output columns.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AggregateItem {
+    /// The aggregate's op.
+    pub op: AggregateOp,
+    /// The `AS` name - the output name when present.
+    pub alias: Option<String>,
 }
 
 /// The collection a `SELECT` reads.

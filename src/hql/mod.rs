@@ -113,16 +113,16 @@ use crate::document::value::Value;
 use crate::engine::{Hako, SerializableTransaction};
 use crate::error::HakoError;
 
-use lower::plan_error;
+use lower::{last_segment, plan_error};
 
 pub use ast::{
-    ArithOp, Assignment, BoolExpr, CollectionPath, CompareOp, CursorBound, Delete, Direction, Expr,
-    Hybrid, Insert, Match, Near, ObjectMember, OrderItem, Predicate, Projection, Select,
-    SelectItem, Stmt, Traverse, Update, VectorQuery,
+    AggregateItem, ArithOp, Assignment, BoolExpr, CollectionPath, CompareOp, CursorBound, Delete,
+    Direction, Expr, Hybrid, Insert, Match, Near, ObjectMember, OrderItem, Predicate, Projection,
+    Select, SelectItem, Stmt, Traverse, Update, VectorQuery,
 };
 pub use lower::{
-    lower, Column, Command, DeletePlan, HybridPlan, InsertPlan, Lowered, MatchPlan, NearPlan,
-    PointRead, ProjectionPlan, UpdatePlan,
+    lower, AggregateColumn, AggregatePlan, Column, Command, DeletePlan, HybridPlan, InsertPlan,
+    Lowered, MatchPlan, NearPlan, PointRead, ProjectionPlan, UpdatePlan,
 };
 pub use parser::parse;
 
@@ -370,11 +370,66 @@ impl Hako {
     ) -> Result<Vec<HqlRow>, HqlError> {
         match &lowered.command {
             Command::Query => self.hql_query_rows(lowered, params, tx),
+            Command::Aggregate(plan) => self.aggregate_rows(lowered, plan),
             Command::Match(plan) => self.match_rows(plan),
             Command::Near(plan) => self.near_rows(plan),
             Command::Hybrid(plan) => self.hybrid_rows(plan),
             _ => Ok(Vec::new()),
         }
+    }
+
+    /// The rows of an aggregate command - the aggregate-only or the grouped
+    /// one.
+    ///
+    /// The **aggregate-only** command answers one row: the id is empty and
+    /// the fields are the aggregates, in the `SELECT`'s order. The
+    /// **grouped** command answers one row per group: the id is empty and
+    /// the fields are the group key columns + the aggregate columns (the
+    /// design §10).
+    ///
+    /// The values are the engine's `f64`s, so every aggregate column is a
+    /// `Float`. An aggregate the engine did not answer (a `MIN` over no
+    /// row: the engine leaves the key absent) is **absent** from the row,
+    /// the same rule the projected columns follow.
+    fn aggregate_rows(
+        &self,
+        lowered: &Lowered,
+        plan: &AggregatePlan,
+    ) -> Result<Vec<HqlRow>, HqlError> {
+        if plan.group_fields.is_empty() {
+            let values = self.execute_aggregation(lowered.query.clone())?;
+            let mut fields = Vec::with_capacity(plan.columns.len());
+            for column in &plan.columns {
+                if let Some(value) = values.get(&column.key) {
+                    fields.push((column.name.clone(), Value::Float(*value)));
+                }
+            }
+            return Ok(vec![HqlRow {
+                id: String::new(),
+                fields,
+            }]);
+        }
+        let groups = self.execute_grouped_aggregation(lowered.query.clone())?;
+        Ok(groups
+            .into_iter()
+            .map(|group| {
+                let mut fields = Vec::with_capacity(plan.group_fields.len() + plan.columns.len());
+                // The group key columns: the engine's group fields, named by
+                // their last segment (the projection's naming rule).
+                for (field, (_, value)) in plan.group_fields.iter().zip(group.key.iter()) {
+                    fields.push((last_segment(field).to_string(), value.clone()));
+                }
+                for column in &plan.columns {
+                    if let Some(value) = group.values.get(&column.key) {
+                        fields.push((column.name.clone(), Value::Float(*value)));
+                    }
+                }
+                HqlRow {
+                    id: String::new(),
+                    fields,
+                }
+            })
+            .collect())
     }
 
     /// The rows of the query path - a `SELECT` or a `TRAVERSE`.

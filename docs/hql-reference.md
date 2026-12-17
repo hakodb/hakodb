@@ -14,6 +14,7 @@ reference**.
 - [The path model](#the-path-model)
 - [The projection](#the-projection)
 - [The WHERE](#the-where)
+- [The aggregates and the groups](#the-aggregates-and-the-groups)
 - [The expressions and the functions](#the-expressions-and-the-functions)
 - [The parameters](#the-parameters)
 - [The rows](#the-rows)
@@ -65,6 +66,11 @@ SELECT [ * | <expr> [AS <name>], ... ] FROM <collection>[/<id>[/<sub>...]]
   [LIMIT <n>] [OFFSET <n>]
   [CURSOR AT(...)|AFTER(...)|BEFORE(...)|TO(...)]
 
+SELECT <aggregate> [AS <name>], ... FROM <collection> [WHERE <boolean>]
+SELECT <group key>, <aggregate> [AS <name>], ... FROM <collection>
+  [WHERE <boolean>] [GROUP BY <field> [, ...]]
+  [ORDER BY <group field> [ASC|DESC]] [LIMIT <n>] [OFFSET <n>]
+
 INSERT INTO <collection> ID <id> VALUES {<field>: <value>, ...}
 UPDATE <collection> SET <field> = <value>, ... [WHERE <boolean>]
 DELETE FROM <collection> [WHERE <boolean>]
@@ -87,6 +93,8 @@ rows of its statements, in order.
 | `SELECT a, b FROM c` | `Hako::query_projected(Query, &["a","b"])` + HQL's evaluator |
 | `SELECT ... FROM c/id` | the point read (`Hako::get_projected` with the projection) |
 | `SELECT ... FROM c/p/s` | `Hako::query(Query)` over the collection named `c/p/s` |
+| `SELECT COUNT(*), SUM(x) FROM c` | `Hako::execute_aggregation(Query)` |
+| `SELECT dept, COUNT(*) FROM c GROUP BY dept` | `Hako::execute_grouped_aggregation(Query)` |
 | `INSERT INTO c ID 'u1' VALUES {...}` | `Hako::put(c, "u1", doc)` |
 | `UPDATE c SET a = 1 WHERE ...` | `Hako::patch_where(Query, updates)` |
 | `DELETE FROM c WHERE ...` | `Hako::delete_where(Query)` (the soft delete) |
@@ -166,6 +174,56 @@ plan error.
 
 ---
 
+## The aggregates and the groups
+
+Two commands, two engine calls:
+
+```
+SELECT COUNT(*), SUM(x), AVG(x), MIN(x), MAX(x) FROM <collection> [WHERE ...]
+SELECT <group key>, <aggregate>, ... FROM <collection> [WHERE ...] GROUP BY <field> [, ...]
+```
+
+The aggregate set is **closed**: `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` - a
+name outside it is a field, not an aggregate (`SELECT count FROM c` reads
+the field `count`).
+
+| the aggregate | the engine's op | the output column |
+|---|---|---|
+| `COUNT(*)` | the row count | `count` |
+| `SUM(x)` | the sum of the numeric `x` | `sum_x` |
+| `AVG(x)` | the average of the numeric `x` | `avg_x` |
+| `MIN(x)` | the smallest numeric `x` | `min_x` |
+| `MAX(x)` | the largest numeric `x` | `max_x` |
+
+`AS` renames the column (`SELECT COUNT(*) AS n` -> the column `n`). The
+values are the engine's `f64`s, so every aggregate column is a **Float**
+(`count` is `4.0`, not `4`).
+
+**The aggregate-only command answers one row** - the id is empty and the
+fields are the aggregates, in the `SELECT`'s order. It cannot carry an
+`ORDER BY`, a `LIMIT`/`OFFSET` or a cursor: the engine's flat aggregation
+answers one row and ignores them, so a query carrying them would answer
+something else than it says. They are **plan errors**.
+
+**The grouped command answers one row per group** - the id is empty and the
+fields are the **group key columns** + the **aggregate columns**. The group
+keys come first (in the `GROUP BY`'s order), the aggregates after them (in
+the `SELECT`'s order). The groups come back ordered by the group key
+(ascending); an `ORDER BY` names one of the group fields (the engine's
+rule), and the `LIMIT`/`OFFSET` apply to the **groups**.
+
+**The refusals (loud, never a silent wrong answer):**
+
+| the shape | why |
+|---|---|
+| `COUNT(x)` | the engine's count is the **row** count - the non-null count is not a shape it has |
+| a plain column with no `GROUP BY` | the aggregate-only command answers one row - use `GROUP BY` |
+| a plain column that is not a `GROUP BY` field | the groups are the fields |
+| a `GROUP BY` with no aggregate | the grouping would be dropped, and the rows would be the documents |
+| a nested aggregate field (`SUM(profile.score)`) in the aggregate-only command | the engine's flat aggregation reads a **top-level** field only - a nested field would answer `0`, the wrong answer (#681) (the grouped command reads it) |
+
+---
+
 ## The expressions and the functions
 
 The arithmetic is `+`, `-`, `*`, `/` over the **numeric** values. A
@@ -217,6 +275,8 @@ pub struct HqlRow {
 | the command | the id | the columns |
 |---|---|---|
 | `SELECT` | the document's id | the projected columns |
+| an aggregate-only `SELECT` (`COUNT(*)`, `SUM(x)`) | empty | the aggregates |
+| a grouped `SELECT` (`GROUP BY`) | empty | the group key columns + the aggregate columns |
 | `INSERT` | the document's id | the inserted fields |
 | `UPDATE` | empty | `updated` - the number of the patched documents |
 | `DELETE` | empty | `deleted` - the number of the deleted documents |
@@ -325,10 +385,9 @@ The honest list:
 * a date literal or a date arithmetic - there is no date type, only
   `timestamp()`;
 * a user-defined function, a UDF, a stored procedure;
-* an **aggregate-only** `SELECT` (`COUNT(*)`, `SUM(x)`) and a **grouped**
-  `SELECT` (`GROUP BY`) - the engine has both calls
-  (`execute_aggregation`, `execute_grouped_aggregation`), the language
-  does not expose them yet (Phase 8);
+* a `HAVING` (a filter over the groups) - the grouped command answers the
+  groups, the filter over them does not exist yet;
+* a `COUNT(field)` - the engine's count is the **row** count;
 * a subquery (`WHERE x IN (SELECT ...)`) - the engine has no subquery
   plan;
 * a join in the language - the engine has the join *APIs*, but a join's

@@ -7,6 +7,7 @@
 use super::ast::*;
 use super::lexer::{lex, Tok, Token};
 use super::HqlError;
+use crate::query::query::AggregateOp;
 
 /// The closed function set (the study §13) - a name outside it is a parse
 /// error, never a runtime error.
@@ -180,14 +181,25 @@ impl<'a> Parser<'a> {
 
     /// A `SELECT` command.
     fn select(&mut self) -> Result<Select, HqlError> {
-        let projection = self.projection()?;
+        let (projection, aggregates) = self.projection()?;
         self.expect_keyword("FROM")?;
         let collection = self.collection_path()?;
-        let filter = if self.eat_keyword("WHERE") {
-            Some(self.boolean()?)
-        } else {
-            None
-        };
+        // The `WHERE` and the `GROUP BY` - either order (SQL puts the
+        // `WHERE` first; the issue's grammar puts the `GROUP BY` first).
+        let mut filter = None;
+        let mut group_by = Vec::new();
+        loop {
+            if filter.is_none() && self.eat_keyword("WHERE") {
+                filter = Some(self.boolean()?);
+                continue;
+            }
+            if group_by.is_empty() && self.eat_keyword("GROUP") {
+                self.expect_keyword("BY")?;
+                group_by = self.group_fields()?;
+                continue;
+            }
+            break;
+        }
         let order_by = if self.eat_keyword("ORDER") {
             self.expect_keyword("BY")?;
             self.order_items()?
@@ -211,6 +223,8 @@ impl<'a> Parser<'a> {
         };
         Ok(Select {
             projection,
+            aggregates,
+            group_by,
             collection,
             filter,
             order_by,
@@ -511,30 +525,100 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// The projection: `*` or the named columns.
-    fn projection(&mut self) -> Result<Projection, HqlError> {
+    /// The projection: `*` or the named columns - and the aggregate columns.
+    ///
+    /// The aggregates are pulled out of the select list: they are the
+    /// engine's ops, not expressions over a row, so they never ride the
+    /// evaluator.
+    fn projection(&mut self) -> Result<(Projection, Vec<AggregateItem>), HqlError> {
         if self.eat_sym("*") {
-            return Ok(Projection::All);
+            return Ok((Projection::All, Vec::new()));
         }
         let mut items = Vec::new();
+        let mut aggregates = Vec::new();
         loop {
-            let expr = self.expression()?;
-            let alias = if self.eat_keyword("AS") {
-                Some(self.identifier()?)
+            if let Some(aggregate) = self.aggregate()? {
+                aggregates.push(aggregate);
             } else {
-                None
-            };
-            // An expression's output name is its alias (the study §6) - a
-            // plain field reference is named by its last segment.
-            if alias.is_none() && !matches!(expr, Expr::Path(_)) {
-                return Err(self.error("an expression needs an alias: `AS name`"));
+                let expr = self.expression()?;
+                let alias = if self.eat_keyword("AS") {
+                    Some(self.identifier()?)
+                } else {
+                    None
+                };
+                // An expression's output name is its alias (the study §6) - a
+                // plain field reference is named by its last segment.
+                if alias.is_none() && !matches!(expr, Expr::Path(_)) {
+                    return Err(self.error("an expression needs an alias: `AS name`"));
+                }
+                items.push(SelectItem { expr, alias });
             }
-            items.push(SelectItem { expr, alias });
             if !self.eat_sym(",") {
                 break;
             }
         }
-        Ok(Projection::Items(items))
+        Ok((Projection::Items(items), aggregates))
+    }
+
+    /// An aggregate column - `COUNT(*)`, `SUM(x)` - or `None` when the
+    /// current token does not start one.
+    ///
+    /// The set is **closed** (the study §13's rule for the functions): a
+    /// name outside it is a field, not an aggregate - and a name inside it
+    /// without a `(` is a field too (`SELECT count FROM c` reads the
+    /// field `count`).
+    fn aggregate(&mut self) -> Result<Option<AggregateItem>, HqlError> {
+        let Tok::Ident(name) = self.peek().clone() else {
+            return Ok(None);
+        };
+        let name = name.to_lowercase();
+        if !matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max") {
+            return Ok(None);
+        }
+        if !matches!(
+            self.tokens.get(self.pos + 1).map(|token| &token.tok),
+            Some(Tok::Sym("("))
+        ) {
+            return Ok(None);
+        }
+        self.pos += 1;
+        self.expect_sym("(")?;
+        let op = if name == "count" {
+            // The engine's count is the **row** count - `COUNT(field)` (the
+            // non-null count) is not a shape the engine has.
+            if !self.eat_sym("*") {
+                return Err(self.error("the engine's `COUNT` counts the rows - `COUNT(*)`"));
+            }
+            AggregateOp::Count
+        } else {
+            let field = self.path()?;
+            match name.as_str() {
+                "sum" => AggregateOp::Sum(field),
+                "avg" => AggregateOp::Avg(field),
+                "min" => AggregateOp::Min(field),
+                "max" => AggregateOp::Max(field),
+                _ => unreachable!("the aggregate set is closed"),
+            }
+        };
+        self.expect_sym(")")?;
+        let alias = if self.eat_keyword("AS") {
+            Some(self.identifier()?)
+        } else {
+            None
+        };
+        Ok(Some(AggregateItem { op, alias }))
+    }
+
+    /// The `GROUP BY` fields.
+    fn group_fields(&mut self) -> Result<Vec<String>, HqlError> {
+        let mut fields = Vec::new();
+        loop {
+            fields.push(self.path()?);
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        Ok(fields)
     }
 
     /// The collection path.

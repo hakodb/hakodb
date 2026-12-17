@@ -74,7 +74,7 @@ pub struct Query {
 }
 
 /// Aggregate function applied to the query result.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum AggregateOp {
     /// Number of matching rows.
     Count,
@@ -86,6 +86,35 @@ pub enum AggregateOp {
     Min(String),
     /// Largest numeric value of `field`; absent key when no doc has one.
     Max(String),
+}
+
+impl AggregateOp {
+    /// The key the aggregate's value carries in the result map - `count`,
+    /// `sum_<field>`, `avg_<field>`, `min_<field>`, `max_<field>`.
+    ///
+    /// The key is the engine's **result contract** (the FFI's JSON carries
+    /// it), so every caller that reads the map - the HQL layer, the SDKs -
+    /// names it the same way instead of repeating the format.
+    pub fn result_key(&self) -> String {
+        match self {
+            AggregateOp::Count => "count".to_string(),
+            AggregateOp::Sum(field) => format!("sum_{field}"),
+            AggregateOp::Avg(field) => format!("avg_{field}"),
+            AggregateOp::Min(field) => format!("min_{field}"),
+            AggregateOp::Max(field) => format!("max_{field}"),
+        }
+    }
+
+    /// The field the aggregate reads - `None` for the row count.
+    pub fn field(&self) -> Option<&str> {
+        match self {
+            AggregateOp::Count => None,
+            AggregateOp::Sum(field)
+            | AggregateOp::Avg(field)
+            | AggregateOp::Min(field)
+            | AggregateOp::Max(field) => Some(field.as_str()),
+        }
+    }
 }
 
 /// One group of a grouped aggregation: the group key (the field and its
