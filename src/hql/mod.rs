@@ -585,46 +585,60 @@ impl<'a> HqlSession<'a> {
     /// any) holds the writes and the read-set **across the calls** - so a
     /// `BEGIN` in one call and a `COMMIT` in the next are one transaction.
     pub fn execute(&mut self, script: &str, params: &HqlParams) -> Result<Vec<HqlRow>, HqlError> {
-        let statements = parse(script)?;
-        let mut rows = Vec::new();
-        for statement in &statements {
-            let lowered = lower(statement, params)?;
-            match &lowered.command {
-                Command::Begin => {
-                    if self.tx.is_some() {
-                        return Err(plan_error("a transaction is already open"));
-                    }
-                    self.tx = Some(self.db.begin_serializable_transaction());
-                }
-                Command::Commit => {
-                    let Some(tx) = self.tx.take() else {
-                        return Err(plan_error("`COMMIT` without a `BEGIN`"));
-                    };
-                    // The engine's own conflict detection - the same
-                    // validation, the same error classes.
-                    let _ = tx.commit(self.db)?;
-                }
-                Command::Rollback => {
-                    let Some(tx) = self.tx.take() else {
-                        return Err(plan_error("`ROLLBACK` without a `BEGIN`"));
-                    };
-                    // The mutations never reach the engine.
-                    drop(tx);
-                }
-                Command::Insert(plan) => {
-                    rows.extend(self.db.insert_rows(plan, self.tx.as_mut())?);
-                }
-                Command::Update(plan) => {
-                    rows.extend(self.db.update_rows(&lowered, plan, self.tx.as_mut())?);
-                }
-                Command::Delete(plan) => {
-                    rows.extend(self.db.delete_rows(&lowered, plan, self.tx.as_mut())?);
-                }
-                _ => rows.extend(self.db.hql_rows(&lowered, params, self.tx.as_mut())?),
-            }
-        }
-        Ok(rows)
+        execute_script(self.db, &mut self.tx, script, params)
     }
+}
+
+/// Run an HQL script against the engine, with the session's transaction.
+///
+/// The free function behind [`HqlSession::execute`] - the FFI's session
+/// holds the engine and the transaction, not a borrowed session, so it
+/// runs the **same** loop (one implementation, one behavior).
+pub(crate) fn execute_script(
+    db: &Hako,
+    tx: &mut Option<SerializableTransaction>,
+    script: &str,
+    params: &HqlParams,
+) -> Result<Vec<HqlRow>, HqlError> {
+    let statements = parse(script)?;
+    let mut rows = Vec::new();
+    for statement in &statements {
+        let lowered = lower(statement, params)?;
+        match &lowered.command {
+            Command::Begin => {
+                if tx.is_some() {
+                    return Err(plan_error("a transaction is already open"));
+                }
+                *tx = Some(db.begin_serializable_transaction());
+            }
+            Command::Commit => {
+                let Some(open) = tx.take() else {
+                    return Err(plan_error("`COMMIT` without a `BEGIN`"));
+                };
+                // The engine's own conflict detection - the same
+                // validation, the same error classes.
+                let _ = open.commit(db)?;
+            }
+            Command::Rollback => {
+                let Some(open) = tx.take() else {
+                    return Err(plan_error("`ROLLBACK` without a `BEGIN`"));
+                };
+                // The mutations never reach the engine.
+                drop(open);
+            }
+            Command::Insert(plan) => {
+                rows.extend(db.insert_rows(plan, tx.as_mut())?);
+            }
+            Command::Update(plan) => {
+                rows.extend(db.update_rows(&lowered, plan, tx.as_mut())?);
+            }
+            Command::Delete(plan) => {
+                rows.extend(db.delete_rows(&lowered, plan, tx.as_mut())?);
+            }
+            _ => rows.extend(db.hql_rows(&lowered, params, tx.as_mut())?),
+        }
+    }
+    Ok(rows)
 }
 
 /// The RRF constant of the hybrid fusion - the engine's default.

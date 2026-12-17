@@ -1,0 +1,242 @@
+# The HQL examples
+
+A runnable tour of HQL. The language reference is in
+[`hql-reference.md`](hql-reference.md); the study behind it is in
+[`hql-design.md`](hql-design.md).
+
+The examples below use one collection, `users`:
+
+| id | name | age | city |
+|---|---|---|---|
+| `u1` | alice | 30 | Paris |
+| `u2` | bob | 25 | Berlin |
+| `u3` | carol | 35 | Paris |
+
+---
+
+## 1. The first query
+
+```rust
+use hakodb::document::value::Value;
+use hakodb::hql::HqlParams;
+
+let rows = db.hql("SELECT name, age FROM users WHERE age >= $min", 
+    &HqlParams::new().with("min", Value::Int(30)))?;
+
+assert_eq!(rows.len(), 2);
+assert_eq!(rows[0].fields[0], ("name".to_string(), Value::String("alice".to_string())));
+```
+
+The same query from JavaScript (the hakojs SDK):
+
+```ts
+const rows = db.hql("SELECT name, age FROM users WHERE age >= $min", { min: 30 });
+```
+
+and from C:
+
+```c
+const char *rows = hk_hql_execute(engine, "SELECT name, age FROM users WHERE age >= 30", NULL);
+```
+
+**The parameters are values, not text.** `$min` binds the number `30`; the
+same script with `{ "min": "30" }` binds the **string** `"30"` and the
+comparison answers nothing (the engine's total order puts the types apart).
+
+---
+
+## 2. The projection pushdown
+
+```rust
+// The engine decodes ONLY `name` - the projection is pushed down.
+let rows = db.hql("SELECT name FROM users", &HqlParams::new())?;
+```
+
+The projection is the engine's: the same `select_fields` the Rust query
+builder uses, so an indexed query keeps its index lane.
+
+---
+
+## 3. The expressions
+
+```rust
+let rows = db.hql("SELECT score * 2 AS doubled FROM users", &HqlParams::new())?;
+```
+
+An expression needs an **alias** - a bare expression is a parse error. The
+expression runs **after** the projection, over the projected rows: the
+engine cannot push an expression into the scan.
+
+The functions are small, pure and closed: `lower`, `upper`, `length`,
+`concat`, `abs`, `round`, `floor`, `ceil` and `timestamp(iso)`. There is
+**no `now()`** - a non-deterministic function would break the plan cache
+and the replay model.
+
+---
+
+## 4. The ordering, the limit and the cursor
+
+```rust
+// The newest two, skipping the first.
+let rows = db.hql("SELECT * FROM users ORDER BY age DESC, name ASC LIMIT 2 OFFSET 1", &HqlParams::new())?;
+
+// The cursor window: the rows around a key.
+let rows = db.hql("SELECT * FROM users ORDER BY age CURSOR AT (25), BEFORE (35)", &HqlParams::new())?;
+```
+
+The ordering, the limit, the offset and the cursor are **the engine's** -
+HQL only fills in the `Query`.
+
+---
+
+## 5. The point read
+
+```rust
+// One document - the engine's point read, with the projection pushed down.
+let rows = db.hql("SELECT name, city FROM users/u1", &HqlParams::new())?;
+assert_eq!(rows.len(), 1);
+```
+
+A point read carries **no** `WHERE`, **no** `ORDER BY` and **no** cursor -
+the document is already one row.
+
+---
+
+## 6. The nested collection path
+
+```rust
+// The full path: {parent}/{doc_id}/{subcollection}.
+let rows = db.hql("SELECT code, rev FROM posts/abc/revisions ORDER BY rev", &HqlParams::new())?;
+
+// A quoted name stays a literal collection name.
+let rows = db.hql("SELECT code FROM \"u1/orders\"", &HqlParams::new())?;
+```
+
+The unquoted three-segment path is the **nested collection**; the quoted
+one is the collection literally named `u1/orders` (the legacy derived
+name). The two are different collections, on purpose.
+
+---
+
+## 7. The mutations
+
+```rust
+// INSERT - the row carries the id and the inserted fields.
+let rows = db.hql("INSERT INTO users ID $id VALUES {name: 'eve', age: $age}",
+    &HqlParams::new().with("id", Value::String("u4".into())).with("age", Value::Int(22)))?;
+
+// UPDATE - the row carries `updated` (the count).
+let rows = db.hql("UPDATE users SET age = 31 WHERE name = 'alice'", &HqlParams::new())?;
+assert_eq!(rows[0].fields[0], ("updated".to_string(), Value::Int(1)));
+
+// DELETE - the row carries `deleted` (the count).
+let rows = db.hql("DELETE FROM users WHERE age < 30", &HqlParams::new())?;
+```
+
+A mutation that matches **nothing** answers `updated = 0` (or
+`deleted = 0`) - never an empty result. The difference matters: "no
+document matched" and "the command did not run" are different answers.
+
+**The refusals are loud:** a mutation on the point-read path
+(`INSERT INTO users/u1 ...`) and a dotted assignment
+(`SET profile.city = 'paris'`) are **plan errors**, never a silent
+misinterpretation.
+
+---
+
+## 8. The transaction
+
+```rust
+let mut session = db.hql_session();
+session.execute("BEGIN;", &HqlParams::new())?;
+session.execute("INSERT INTO users ID 'u5' VALUES {name: 'frank'}", &HqlParams::new())?;
+session.execute("COMMIT;", &HqlParams::new())?;
+```
+
+The session holds the transaction **across the calls**. The transaction is
+the engine's serializable transaction: the writes are buffered, the
+`COMMIT` applies them with the engine's own conflict detection, and a
+conflict is a **runtime error** (never a silent overwrite).
+
+The script form is the same thing in one call:
+
+```rust
+db.hql("BEGIN; INSERT INTO users ID 'u5' VALUES {name: 'frank'}; COMMIT;", &HqlParams::new())?;
+```
+
+**The read-set is narrow, on purpose:** the **point read** and the
+**mutation targets** feed it. A **collection scan** does not (the engine
+has no scan read-set), and the transaction's reads do **not** see its own
+buffered writes (the engine's transaction has no overlay) - the document
+lands at the `COMMIT`.
+
+From C, the session is the same shape:
+
+```c
+HK_HqlSession *session = hk_hql_begin(engine);
+hk_hql_execute_in(session, "BEGIN; INSERT INTO users ID 'u5' VALUES {name: 'frank'}", NULL);
+hk_hql_commit(session);   /* 0 = committed, -1 = the conflict */
+hk_hql_free(session);
+```
+
+---
+
+## 9. The graph and the vector commands
+
+```rust
+// The walk: the metadata rides in the row (_depth, _path, _score).
+let rows = db.hql("TRAVERSE FROM users/u1 EDGE follows DEPTH 3", &HqlParams::new())?;
+
+// The node walk.
+let rows = db.hql("MATCH users/u1 DEPTH 3 LIMIT 10", &HqlParams::new())?;
+
+// The scored KNN.
+let rows = db.hql("NEAR items FIELD emb VECTOR $v LIMIT 1",
+    &HqlParams::new().with("v", Value::Array(vec![Value::Float(1.0), Value::Float(0.0)])))?;
+
+// The hybrid search: the text and the vector lanes, fused.
+let rows = db.hql("HYBRID items TEXT name 'alpha' VECTOR emb VECTOR [1.0, 0.0] LIMIT 3", &HqlParams::new())?;
+```
+
+Every one of them is an existing engine call - the language builds the
+plan and hands it over.
+
+---
+
+## 10. The errors
+
+```rust
+match db.hql("SELECT FROM users", &HqlParams::new()) {
+    Err(e) => assert!(e.to_string().starts_with("parse:")),
+    Ok(_) => unreachable!(),
+}
+```
+
+| the class | raised by | an example |
+|---|---|---|
+| **parse** | the lexer/parser | "unexpected token `WHERE`" |
+| **plan** | the lowering | "an OR group cannot contain a conjunction" |
+| **runtime** | the engine (or the evaluator) | "cannot add `String` and `Int`" |
+
+The SDKs never string-match the message - the FFI carries the class in
+`hk_hql_error_kind()` (0 none, 1 parse, 2 plan, 3 runtime) and the JS SDK
+puts it on the exception.
+
+---
+
+## 11. The limits (the honest list)
+
+HQL v1 cannot express:
+
+* a `WHERE` with two disjunctions, or an OR group holding a conjunction;
+* a date literal or a date arithmetic (there is no date type, only
+  `timestamp()`);
+* a user-defined function, a UDF, a stored procedure;
+* a subquery (`WHERE x IN (SELECT ...)`);
+* a join in the language (a join command is a separate command, not a
+  `FROM` clause);
+* a dotted assignment in an `UPDATE`;
+* a mutation on the point-read path;
+* `now()` and any other non-deterministic function.
+
+A refused shape is a **loud error**, never a silently different answer.

@@ -1,0 +1,366 @@
+# The HQL reference
+
+HQL is the **command language** over HakoDB's generic NoSQL API. It is not
+a second query engine and not a schema layer: every statement lowers to the
+engine's existing calls, so the planner, the index selection, the residual
+filters, the cursor window and the ordering are the engine's.
+
+The study behind the language (the grammar, the AST, the lowering and the
+models) is in [`hql-design.md`](hql-design.md). This file is the **user's
+reference**.
+
+- [The quick start](#the-quick-start)
+- [The commands](#the-commands)
+- [The path model](#the-path-model)
+- [The projection](#the-projection)
+- [The WHERE](#the-where)
+- [The expressions and the functions](#the-expressions-and-the-functions)
+- [The parameters](#the-parameters)
+- [The rows](#the-rows)
+- [The transactions](#the-transactions)
+- [The errors](#the-errors)
+- [The FFI and the SDKs](#the-ffi-and-the-sdks)
+- [What HQL cannot express](#what-hql-cannot-express)
+- [The performance notes](#the-performance-notes)
+
+---
+
+## The quick start
+
+```rust
+use hakodb::document::value::Value;
+use hakodb::hql::HqlParams;
+
+let rows = db.hql(
+    "SELECT name, age FROM users WHERE age >= $min ORDER BY age DESC LIMIT 10",
+    &HqlParams::new().with("min", Value::Int(18)),
+)?;
+assert_eq!(rows[0].id, "u1");
+```
+
+The same script from JavaScript (the hakojs SDK):
+
+```ts
+const rows = db.hql("SELECT name, age FROM users WHERE age >= $min", { min: 18 });
+```
+
+The same script from C:
+
+```c
+const char *rows = hk_hql_execute(engine, "SELECT name FROM users", NULL);
+/* the rows as a JSON array; free with hk_string_free */
+hk_string_free((char *)rows);
+```
+
+A runnable tour is in [`hql-examples.md`](hql-examples.md).
+
+---
+
+## The commands
+
+```
+SELECT [ * | <expr> [AS <name>], ... ] FROM <collection>[/<id>[/<sub>...]]
+  [WHERE <boolean>]
+  [ORDER BY <field> [ASC|DESC], ...]
+  [LIMIT <n>] [OFFSET <n>]
+  [CURSOR AT(...)|AFTER(...)|BEFORE(...)|TO(...)]
+
+INSERT INTO <collection> ID <id> VALUES {<field>: <value>, ...}
+UPDATE <collection> SET <field> = <value>, ... [WHERE <boolean>]
+DELETE FROM <collection> [WHERE <boolean>]
+BEGIN [TRANSACTION] | COMMIT | ROLLBACK
+
+TRAVERSE FROM <collection>/<id> [EDGE <field>] [VIA <edges>] [DEPTH <n>]
+  [DIR OUTGOING|INCOMING|BOTH] [WHERE <boolean>] [ORDER BY <field> ...] [LIMIT <n>]
+MATCH <collection>/<id> [VIA <edges>] [DEPTH <n>] [LIMIT <k>]
+NEAR <collection> FIELD <field> VECTOR [<number>, ...] | $<param> LIMIT <k>
+HYBRID <collection> TEXT <field> '<text>' VECTOR <field>
+  VECTOR [<number>, ...] | $<param> LIMIT <k>
+```
+
+Several statements are separated by `;`. The rows of the script are the
+rows of its statements, in order.
+
+| the command | the engine's call |
+|---|---|
+| `SELECT ... FROM c` | `Hako::query(Query)` |
+| `SELECT a, b FROM c` | `Hako::query_projected(Query, &["a","b"])` + HQL's evaluator |
+| `SELECT ... FROM c/id` | the point read (`Hako::get_projected` with the projection) |
+| `SELECT ... FROM c/p/s` | `Hako::query(Query)` over the collection named `c/p/s` |
+| `INSERT INTO c ID 'u1' VALUES {...}` | `Hako::put(c, "u1", doc)` |
+| `UPDATE c SET a = 1 WHERE ...` | `Hako::patch_where(Query, updates)` |
+| `DELETE FROM c WHERE ...` | `Hako::delete_where(Query)` (the soft delete) |
+| `BEGIN` / `COMMIT` / `ROLLBACK` | `Hako::begin_serializable_transaction()` + `tx.commit(&db)` |
+| `TRAVERSE` | the traverse scan (the query path) |
+| `MATCH` | `Hako::find_paths(...)` (the node walk) |
+| `NEAR` | `Hako::find_near_scored(...)` (the exact rescore) |
+| `HYBRID` | `Hako::hybrid_search_filtered(...)` (the RRF fusion) |
+
+---
+
+## The path model
+
+| the path | what it is |
+|---|---|
+| `users` | the collection `users` |
+| `users/u1` | the **point read** of the document `u1` |
+| `users/u1/orders` | the **nested collection** path - the full path `{parent}/{doc_id}/{subcollection}` |
+| `"u1/orders"` (quoted) | the collection named **literally** `u1/orders` (the legacy derived name) |
+
+The path model is **option (A)**: the storage model stays as it is, and
+the language composes the name. The legacy derivation
+(`put_subdocument` ignores the parent collection, so `users/u1/orders` and
+`carts/u1/orders` are the same collection) is **pinned and documented** -
+the Rust helper `Hako::nested_collection` builds the canonical full path.
+
+A **field path** is the engine's dotted path (`profile.city`).
+
+---
+
+## The projection
+
+* `SELECT *` - every field of the document, in the document's order.
+* `SELECT name, age` - the named fields (the engine decodes **only** those
+  fields - the projection pushdown).
+* `SELECT score * 2 AS doubleScore` - an expression over the projected
+  rows. **An expression needs an alias** - a bare expression is a parse
+  error.
+
+The output names: a plain field reference is named by its **last segment**
+(`profile.city` -> the column `city`); an expression is named by its
+alias. The columns are in the `SELECT`'s order.
+
+**A field the document does not carry is absent from the row** - not
+`NULL`. The difference between "the document has no such field" and "the
+field is null" stays visible.
+
+---
+
+## The WHERE
+
+The `WHERE` is **exactly the engine's boolean shape**:
+
+```
+AND( every plain filter holds )
+AND( at least one OR-group holds - the groups are OR'ed with each other )
+AND( no negated group holds )
+AND( every elemMatch clause holds )
+```
+
+The operators: `=`, `==`, `!=`, `<>`, `>`, `>=`, `<`, `<=`, `IN (...)`,
+`NOT IN (...)`, `BETWEEN a AND b`, `LIKE '...'`, `EXISTS`, `IS NULL`,
+`IS NOT NULL`, `CONTAINS`, `STARTS WITH`, `ENDS WITH`, `p ANY (...)`
+(the elemMatch), `p ANY OF (...)`, `p ALL OF (...)` and
+`p ALL WHERE <op> <value>`.
+
+**The refusals (loud, never a silent wrong answer):**
+
+| the shape | why |
+|---|---|
+| `(a OR b) AND (c OR d)` | two disjunctions: the engine ORs the groups with each other, so it would answer `a OR b OR c OR d` |
+| `a OR (b AND c)` | an OR group holds single filters, never a conjunction |
+
+A filter's value is a **constant** - a literal, a parameter, or an
+expression over the constants. A field reference in a value position is a
+plan error.
+
+---
+
+## The expressions and the functions
+
+The arithmetic is `+`, `-`, `*`, `/` over the **numeric** values. A
+non-numeric operand is a **runtime error** (never a coercion, never a
+silent `NULL`). `Int op Int` stays an `Int` (except `/`, which is a
+`Float`).
+
+The function set is **small, pure and closed**:
+
+| the function | what it does |
+|---|---|
+| `lower(s)`, `upper(s)` | the case mapping |
+| `length(s)` / `length(a)` | the string's length in characters / the array's length |
+| `concat(a, b, ...)` | the string concatenation (`String` values only) |
+| `abs(n)`, `round(n)`, `floor(n)`, `ceil(n)` | the numeric helpers |
+| `timestamp(iso)` | the ISO-8601 -> `Timestamp` conversion (the **zone is required**) |
+
+There is **no `now()`** - a non-deterministic function would break the
+plan-cache key and the replay model. Bind "now" as a parameter.
+
+An unknown function name is a **parse error**, not a runtime error.
+
+---
+
+## The parameters
+
+`$name` (named) and `$1` (positional) work in any expression or literal
+position. The values are **values, not text**: a JSON number becomes an
+`Int` (if integral) or a `Float`, a JSON string a `String`, `null` a
+`Null`, an object a `Map`, an array an `Array`.
+
+**A missing parameter is an error** (not `NULL`): "parameter `$min` was
+not bound". A null *value* is bound as `Value::Null` - the two are
+different.
+
+---
+
+## The rows
+
+One row per answer:
+
+```rust
+pub struct HqlRow {
+    pub id: String,                    // the document's id ("" for a row that is not a document)
+    pub fields: Vec<(String, Value)>,  // the output columns, in the SELECT's order
+}
+```
+
+| the command | the id | the columns |
+|---|---|---|
+| `SELECT` | the document's id | the projected columns |
+| an aggregate-only `SELECT` (`COUNT(*)`, `SUM(x)`) | empty | the aggregates |
+| a grouped `SELECT` (`GROUP BY`) | empty | the group key columns + the aggregates |
+| `INSERT` | the document's id | the inserted fields |
+| `UPDATE` | empty | `updated` - the number of the patched documents |
+| `DELETE` | empty | `deleted` - the number of the deleted documents |
+| `BEGIN`/`COMMIT`/`ROLLBACK` | - | **no row** |
+
+**The JSON shape (the FFI and the SDKs):** one object per row -
+`{"_id":"u1","name":"alice","doubleScore":60}` - and **no `_id` key** for a
+row that is not a document (the aggregate-only, the grouped and the
+mutation count rows).
+
+The document's key rides under **`_id`**, not under `id`: the flat JSON
+has one `id` slot, and a document's own `id` field is common - under
+`_id` (HQL's reserved, underscore-prefixed namespace, next to
+`_depth`/`_path`/`_score`) the two never collide. The **Rust** shape has
+no such collision: the key is `HqlRow.id`, apart from the columns.
+
+---
+
+## The transactions
+
+```sql
+BEGIN;
+INSERT INTO users ID 'u1' VALUES {name: 'alice'};
+UPDATE users SET age = 31 WHERE name = 'alice';
+COMMIT;
+```
+
+The transaction is the **engine's** serializable transaction: the reads
+inside it feed the read-set, the writes are buffered as mutations, and the
+`COMMIT` applies them with the engine's own conflict detection. A conflict
+is a **runtime error**, never a silent overwrite. There is **no automatic
+retry** - the caller retries the whole script.
+
+**Two shapes, one behavior:**
+
+* the **script** form - one call, the whole script, the transaction inside
+  it (`Hako::hql`, `hk_hql_execute`);
+* the **session** form - the session holds the transaction **across the
+  calls**, so a `BEGIN` in one call and a `COMMIT` in the next are one
+  transaction (`Hako::hql_session`, `hk_hql_begin`).
+
+**What the read-set covers:** the **point read** (it goes through the
+transaction's read API) and the **mutation targets** (the patch reads the
+version of every document it patches). A **collection scan** does not
+register its documents - the engine has no scan read-set - and the
+transaction's reads do **not** see the transaction's **own** buffered
+writes (the engine's transaction has no overlay): an `INSERT` followed by a
+`SELECT` of the same document inside one transaction answers the
+**committed** state; the document lands at the `COMMIT`.
+
+---
+
+## The errors
+
+Three classes:
+
+| the class | raised by | an example |
+|---|---|---|
+| **parse** | the lexer/parser | "unexpected token `WHERE`", "an expression needs an alias" |
+| **plan** | the lowering | "an OR group cannot contain a conjunction", "a mutation needs a collection" |
+| **runtime** | the engine (or HQL's evaluator) | the engine's error (a conflict, a validation failure), "cannot add `String` and `Int`" |
+
+The Rust shape: `HqlError::Parse { message, position }`,
+`HqlError::Plan { message }`, `HqlError::Runtime { message, engine }` -
+the position is a byte offset (the message carries the line and the
+column).
+
+**A runtime error aborts the statement.** Inside a transaction, the abort
+leaves the transaction open (the caller may `ROLLBACK`); outside one, it
+aborts the script's remaining statements. HQL v1 does **not** continue
+after an error.
+
+---
+
+## The FFI and the SDKs
+
+```
+hk_hql_execute(engine, hql, params_json) -> char*   // the JSON rows
+hk_hql_begin(engine) -> HK_HqlSession*
+hk_hql_execute_in(session, hql, params_json) -> char*
+hk_hql_commit(session) -> int
+hk_hql_rollback(session) -> int
+hk_hql_free(session)
+hk_hql_error_kind() -> int                          // 0 none, 1 parse, 2 plan, 3 runtime
+```
+
+The rows are a JSON array (the shape above); free with `hk_string_free`.
+The parameters are a JSON **object** (the named parameters) or a JSON
+**array** (the positional ones); NULL means "no parameters".
+
+A failure is a NULL return (or -1 for the commit/rollback) with the
+message in `hk_last_error()` and the **class** in `hk_hql_error_kind()` -
+the SDKs never string-match the message.
+
+The **JS SDK** (hakojs): `hql(query, params?)` -> the rows, and a session
+for the transaction form.
+
+---
+
+## What HQL cannot express
+
+The honest list:
+
+* a `WHERE` with two disjunctions, or an OR group holding a conjunction -
+  until the boolean tree lands;
+* a date literal or a date arithmetic - there is no date type, only
+  `timestamp()`;
+* a user-defined function, a UDF, a stored procedure;
+* a subquery (`WHERE x IN (SELECT ...)`) - the engine has no subquery
+  plan;
+* a join in the language - the engine has the join *APIs*, but a join's
+  result is a joined row, not a document; a join command is a separate
+  command, not a `FROM` clause;
+* a dotted assignment in an `UPDATE` (`SET profile.city = ...`) - the
+  engine's patch sets a **top-level** field;
+* a mutation on the point-read path (`c/id`) - a mutation needs a
+  collection;
+* `now()` and any other non-deterministic function.
+
+---
+
+## The performance notes
+
+* **HQL costs the engine nothing on the query path.** A `SELECT` lowers
+  to the engine's own `Query`, so the planner, the index selection and
+  the residual filters are the engine's. The HQL layer is the parser, the
+  lowering and the row shaping.
+* **The projection pushdown survives.** The lowering collects the
+  referenced field paths and hands them to the engine as the projection,
+  so the engine decodes only those fields. The point read
+  (`SELECT ... FROM c/id`) pushes the projection down too.
+* **The expressions are evaluated after the projection**, over the
+  projected rows - the engine cannot push an expression into the scan. An
+  expression over a field that is not projected is impossible (the
+  lowering collects the referenced paths for exactly this reason).
+* **The mutation commands are the engine's writes**: `put`,
+  `patch_where` and `delete_where` - the same cost as the Rust API calls.
+* **The transactions are the engine's**: the same read-set, the same
+  buffered mutations, the same conflict detection, the same validation.
+* **The graph and the vector commands are the engine's calls** - the
+  traverse scan, the node walk, the scored KNN and the RRF fusion. The
+  walk's metadata rides in the row (`_depth`, `_path`, `_score`).
+* **The plan cache** keys on the bound values (the filters' values), so
+  the same script with the same parameters hits the cache and a different
+  parameter gets its own plan.

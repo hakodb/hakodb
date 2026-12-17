@@ -629,10 +629,20 @@ row, not `NULL` and not an error. A stored `NULL` is a value: the
 arithmetic over it is a runtime error, never a silent `NULL` (§12.4).
 
 **The FFI/JS shape:** one JSON object per row -
-`{"id":"u1","name":"alice","doubleScore":60}` - and for an aggregate-only
-or grouped result, one object per group/row without an `id` key. The FFI
+`{"_id":"u1","name":"alice","doubleScore":60}` - and for an aggregate-only
+or grouped result, one object per group/row without an `_id` key. The FFI
 returns the same JSON string shape as `hk_query_execute` (a `char*` the
 caller frees), so the SDKs have one row decoder.
+
+**The key rides under `_id`, not under `id`.** The Rust shape keeps the
+document's key (`HqlRow.id`) **apart** from the columns, so a document's
+own `id` field is just another column there. The flat JSON has **one**
+`id` slot - and a document's own `id` field is common. Under `id` one of
+the two would be lost (a duplicate key is not a JSON contract); under
+`_id` - HQL's **reserved, underscore-prefixed** namespace, next to
+`_depth`/`_path`/`_score` - they never collide. The rule is the same one
+the reserved columns follow: an underscore-prefixed name is the
+language's, not the document's.
 
 ---
 
@@ -790,10 +800,20 @@ hk_hql_execute_in(session, hql, params_json) -> char*
 hk_hql_commit(session) -> int
 hk_hql_rollback(session) -> int
 hk_hql_free(session)
+hk_hql_error_kind() -> int                          // 0 none, 1 parse, 2 plan, 3 runtime
 ```
 
 The JSON row shape is the one in §10, so the SDKs have one decoder. The
 parameters are a JSON object (or array).
+
+**The error class is a code, not a string.** §14 puts the class in the
+message's prefix (`parse:`, `plan:`, `runtime:`) for the humans; the SDKs
+need it **typed**, and an SDK that parses the prefix is string-matching an
+error message. So the HQL surface carries its own classification
+(`hk_hql_error_kind`: 1 = parse, 2 = plan, 3 = runtime) next to the
+message - separate from the engine's `hk_error_last_kind`, which carries
+the **engine** classification (e.g. the retryable conflict of a failed
+commit).
 
 **The JS SDK** (hakojs): `hql(query, params?)` -> the rows; and a session
 for the transaction form. The SDK maps in the SDK language, as with every
