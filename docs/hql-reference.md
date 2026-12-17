@@ -328,7 +328,7 @@ The honest list:
 * an **aggregate-only** `SELECT` (`COUNT(*)`, `SUM(x)`) and a **grouped**
   `SELECT` (`GROUP BY`) - the engine has both calls
   (`execute_aggregation`, `execute_grouped_aggregation`), the language
-  does not expose them yet (Phase 9);
+  does not expose them yet (Phase 8);
 * a subquery (`WHERE x IN (SELECT ...)`) - the engine has no subquery
   plan;
 * a join in the language - the engine has the join *APIs*, but a join's

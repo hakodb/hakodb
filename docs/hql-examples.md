@@ -234,7 +234,7 @@ HQL v1 cannot express:
 * a user-defined function, a UDF, a stored procedure;
 * an aggregate-only `SELECT` (`COUNT(*)`, `SUM(x)`) and a grouped `SELECT`
   (`GROUP BY`) - the engine has both calls, the language does not expose
-  them yet (Phase 9);
+  them yet (Phase 8);
 * a subquery (`WHERE x IN (SELECT ...)`);
 * a join in the language (a join command is a separate command, not a
   `FROM` clause);
