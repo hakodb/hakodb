@@ -217,8 +217,6 @@ pub struct HqlRow {
 | the command | the id | the columns |
 |---|---|---|
 | `SELECT` | the document's id | the projected columns |
-| an aggregate-only `SELECT` (`COUNT(*)`, `SUM(x)`) | empty | the aggregates |
-| a grouped `SELECT` (`GROUP BY`) | empty | the group key columns + the aggregates |
 | `INSERT` | the document's id | the inserted fields |
 | `UPDATE` | empty | `updated` - the number of the patched documents |
 | `DELETE` | empty | `deleted` - the number of the deleted documents |
@@ -327,6 +325,10 @@ The honest list:
 * a date literal or a date arithmetic - there is no date type, only
   `timestamp()`;
 * a user-defined function, a UDF, a stored procedure;
+* an **aggregate-only** `SELECT` (`COUNT(*)`, `SUM(x)`) and a **grouped**
+  `SELECT` (`GROUP BY`) - the engine has both calls
+  (`execute_aggregation`, `execute_grouped_aggregation`), the language
+  does not expose them yet (Phase 9);
 * a subquery (`WHERE x IN (SELECT ...)`) - the engine has no subquery
   plan;
 * a join in the language - the engine has the join *APIs*, but a join's
