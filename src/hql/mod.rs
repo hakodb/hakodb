@@ -16,6 +16,11 @@
 //!   [LIMIT <n>] [OFFSET <n>]
 //!   [CURSOR AT(...)|AFTER(...)|BEFORE(...)|TO(...)]
 //!
+//! SELECT <aggregate> [AS <name>], ... FROM <collection> [WHERE <boolean>]
+//! SELECT <group key>, <aggregate> [AS <name>], ... FROM <collection>
+//!   [WHERE <boolean>] [GROUP BY <field> [, ...]] [HAVING <boolean>]
+//!   [ORDER BY <group field> [ASC|DESC]] [LIMIT <n>] [OFFSET <n>]
+//!
 //! TRAVERSE FROM <collection>/<id> [EDGE <field>] [VIA <edges>] [DEPTH <n>]
 //!   [DIR OUTGOING|INCOMING|BOTH] [WHERE <boolean>] [ORDER BY <field> ...] [LIMIT <n>]
 //! MATCH <collection>/<id> [VIA <edges>] [DEPTH <n>] [LIMIT <k>]
@@ -55,6 +60,15 @@
 //! * a **filter's value is a constant** - a literal, a parameter or an
 //!   expression over the constants. A field reference there is a plan error,
 //!   because the engine's filter values are constants;
+//! * the **aggregate commands are the engine's two calls**: the aggregate-only
+//!   `SELECT` (`COUNT(*)`, `SUM(x)`, ...) answers **one** row and the grouped
+//!   `SELECT` (`GROUP BY`) answers **one row per group** - the id is empty and
+//!   the fields are the group key columns + the aggregate columns (the
+//!   engine's `f64`s, so every aggregate column is a `Float`). The `HAVING`
+//!   filters the **groups**, not the documents: it names the output columns,
+//!   it runs **before** the `LIMIT`/`OFFSET` (SQL's order), and a shape it
+//!   cannot answer (an element shape, a column no row carries, a cursor) is
+//!   refused with a plan error;
 //! * the **graph and vector commands** are the engine's own calls: the
 //!   `TRAVERSE` is the traverse scan (the query path), the `MATCH` is the
 //!   node walk, the `NEAR` is the scored KNN and the `HYBRID` is the RRF
@@ -120,6 +134,7 @@ pub use ast::{
     Direction, Expr, Hybrid, Insert, Match, Near, ObjectMember, OrderItem, Predicate, Projection,
     Select, SelectItem, Stmt, Traverse, Update, VectorQuery,
 };
+pub use eval::HavingPlan;
 pub use lower::{
     lower, AggregateColumn, AggregatePlan, Column, Command, DeletePlan, HybridPlan, InsertPlan,
     Lowered, MatchPlan, NearPlan, PointRead, ProjectionPlan, UpdatePlan,
@@ -410,26 +425,41 @@ impl Hako {
             }]);
         }
         let groups = self.execute_grouped_aggregation(lowered.query.clone())?;
-        Ok(groups
-            .into_iter()
-            .map(|group| {
-                let mut fields = Vec::with_capacity(plan.group_fields.len() + plan.columns.len());
-                // The group key columns: the engine's group fields, named by
-                // their last segment (the projection's naming rule).
-                for (field, (_, value)) in plan.group_fields.iter().zip(group.key.iter()) {
-                    fields.push((last_segment(field).to_string(), value.clone()));
+        let mut rows = Vec::with_capacity(groups.len());
+        for group in groups {
+            let mut fields = Vec::with_capacity(plan.group_fields.len() + plan.columns.len());
+            // The group key columns: the engine's group fields, named by
+            // their last segment (the projection's naming rule).
+            for (field, (_, value)) in plan.group_fields.iter().zip(group.key.iter()) {
+                fields.push((last_segment(field).to_string(), value.clone()));
+            }
+            for column in &plan.columns {
+                if let Some(value) = group.values.get(&column.key) {
+                    fields.push((column.name.clone(), Value::Float(*value)));
                 }
-                for column in &plan.columns {
-                    if let Some(value) = group.values.get(&column.key) {
-                        fields.push((column.name.clone(), Value::Float(*value)));
-                    }
+            }
+            // The `HAVING` filters the **groups** - before the limit/offset
+            // (SQL's order).
+            if let Some(having) = &plan.having {
+                if !eval::having_matches(having, &fields) {
+                    continue;
                 }
-                HqlRow {
-                    id: String::new(),
-                    fields,
-                }
-            })
-            .collect())
+            }
+            rows.push(HqlRow {
+                id: String::new(),
+                fields,
+            });
+        }
+        // The `LIMIT`/`OFFSET` - applied after the `HAVING` filter (the
+        // engine's own call carries them when there is no filter).
+        let offset = plan.offset.unwrap_or(0);
+        if offset > 0 {
+            rows = rows.split_off(offset.min(rows.len()));
+        }
+        if let Some(limit) = plan.limit {
+            rows.truncate(limit);
+        }
+        Ok(rows)
     }
 
     /// The rows of the query path - a `SELECT` or a `TRAVERSE`.

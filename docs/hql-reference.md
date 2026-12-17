@@ -68,7 +68,7 @@ SELECT [ * | <expr> [AS <name>], ... ] FROM <collection>[/<id>[/<sub>...]]
 
 SELECT <aggregate> [AS <name>], ... FROM <collection> [WHERE <boolean>]
 SELECT <group key>, <aggregate> [AS <name>], ... FROM <collection>
-  [WHERE <boolean>] [GROUP BY <field> [, ...]]
+  [WHERE <boolean>] [GROUP BY <field> [, ...]] [HAVING <boolean>]
   [ORDER BY <group field> [ASC|DESC]] [LIMIT <n>] [OFFSET <n>]
 
 INSERT INTO <collection> ID <id> VALUES {<field>: <value>, ...}
@@ -181,6 +181,7 @@ Two commands, two engine calls:
 ```
 SELECT COUNT(*), SUM(x), AVG(x), MIN(x), MAX(x) FROM <collection> [WHERE ...]
 SELECT <group key>, <aggregate>, ... FROM <collection> [WHERE ...] GROUP BY <field> [, ...]
+  [HAVING <boolean>]
 ```
 
 The aggregate set is **closed**: `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` - a
@@ -212,6 +213,38 @@ the `SELECT`'s order). The groups come back ordered by the group key
 (ascending); an `ORDER BY` names one of the group fields (the engine's
 rule), and the `LIMIT`/`OFFSET` apply to the **groups**.
 
+### The `HAVING` - the filter over the groups
+
+The `HAVING` filters the **groups**, not the documents - it runs **after**
+the grouping (SQL's order):
+
+```
+SELECT dept, COUNT(*) FROM users GROUP BY dept HAVING count > 1
+```
+
+It names the **output columns** - the group key columns (named by their
+last segment) and the aggregate columns (the engine's key or the `AS`
+alias):
+
+```
+HAVING count > 1          -- the aggregate column
+HAVING dept = 'eng'       -- the group key column
+HAVING n > 1              -- the aliased aggregate column
+```
+
+The comparisons are the **engine's** (`compare_values`), so a `HAVING` and
+the same filter written in Rust answer the same groups. The values on the
+right are constants (a literal, a parameter, an expression over the
+constants) - a field reference there is a plan error.
+
+The clause runs **before** the `ORDER BY`/`LIMIT`/`OFFSET` (SQL's order):
+the groups are filtered first, then the limit/offset cut what is left.
+
+The truth is **three-valued** (SQL's): a predicate over a column the row
+does not carry is **UNKNOWN**, and a group satisfies the `HAVING` only when
+the predicate is **true** - `NOT UNKNOWN` is UNKNOWN, so such a group is
+dropped, not kept.
+
 **The refusals (loud, never a silent wrong answer):**
 
 | the shape | why |
@@ -221,6 +254,13 @@ rule), and the `LIMIT`/`OFFSET` apply to the **groups**.
 | a plain column that is not a `GROUP BY` field | the groups are the fields |
 | a `GROUP BY` with no aggregate | the grouping would be dropped, and the rows would be the documents |
 | a nested aggregate field (`SUM(profile.score)`) in the aggregate-only command | the engine's flat aggregation reads a **top-level** field only - a nested field would answer `0`, the wrong answer (#681) (the grouped command reads it) |
+| a `HAVING` without a `GROUP BY` | the aggregate-only command answers one row, and there are no groups to filter |
+| a `HAVING` over an element shape (`p ANY (...)`, `p ALL OF (...)`) | those are the document matcher's shapes - a group's row carries no arrays |
+| a `HAVING` over a column no row carries | the filter would read nothing - the clause names the output columns |
+| a cursor with a `HAVING` | the cursor's window would run over the **unfiltered** groups |
+
+**The clause names the output columns, not the aggregate calls:** `HAVING
+count > 1` is the HQL spelling; `HAVING COUNT(*) > 1` is a parse error.
 
 ---
 
@@ -385,8 +425,6 @@ The honest list:
 * a date literal or a date arithmetic - there is no date type, only
   `timestamp()`;
 * a user-defined function, a UDF, a stored procedure;
-* a `HAVING` (a filter over the groups) - the grouped command answers the
-  groups, the filter over them does not exist yet;
 * a `COUNT(field)` - the engine's count is the **row** count;
 * a subquery (`WHERE x IN (SELECT ...)`) - the engine has no subquery
   plan;

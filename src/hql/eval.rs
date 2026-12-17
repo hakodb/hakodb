@@ -12,6 +12,7 @@
 //! a runtime error, never a silent `NULL`.
 
 use crate::document::value::Value;
+use crate::query::filter::{compare_values, is_presence_op, Filter};
 
 use super::ast::{ArithOp, Expr};
 use super::{HqlError, HqlParams};
@@ -79,6 +80,134 @@ pub(crate) fn eval_path(path: &str, row: &[(String, Value)]) -> Option<Value> {
         }
     }
     Some(current.clone())
+}
+
+/// The `HAVING` filter over the **groups** - the lowered form of the
+/// clause's boolean expression.
+///
+/// The engine has no filter over the groups, so the language lowers the
+/// clause itself: the predicates are the engine's `Filter`s (the engine's
+/// comparison semantics) and the boolean shape is the language's own.
+#[derive(Debug, Clone)]
+pub enum HavingPlan {
+    /// Every term must hold.
+    All(Vec<HavingPlan>),
+    /// At least one term must hold.
+    Any(Vec<HavingPlan>),
+    /// The term must not hold.
+    Not(Box<HavingPlan>),
+    /// The engine's filters - every one must hold.
+    Filters(Vec<Filter>),
+}
+
+/// The truth value of a `HAVING` predicate over a group's row.
+///
+/// The three-valued logic is SQL's: a predicate over a column the row does
+/// not carry is **UNKNOWN**, and a group satisfies the `HAVING` only when
+/// the predicate is **true**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Truth {
+    /// The predicate holds.
+    True,
+    /// The predicate does not hold.
+    False,
+    /// The predicate read a column the row does not carry.
+    Unknown,
+}
+
+/// Does the group's row satisfy the `HAVING`?
+///
+/// Only a **true** predicate satisfies the clause: an unknown one (a column
+/// the row does not carry) does not.
+pub(crate) fn having_matches(expr: &HavingPlan, row: &[(String, Value)]) -> bool {
+    having_truth(expr, row) == Truth::True
+}
+
+/// The truth value of the `HAVING` over the group's row.
+fn having_truth(expr: &HavingPlan, row: &[(String, Value)]) -> Truth {
+    match expr {
+        HavingPlan::All(terms) => all_of(terms.iter().map(|term| having_truth(term, row))),
+        HavingPlan::Any(terms) => any_of(terms.iter().map(|term| having_truth(term, row))),
+        HavingPlan::Not(inner) => match having_truth(inner, row) {
+            Truth::True => Truth::False,
+            Truth::False => Truth::True,
+            Truth::Unknown => Truth::Unknown,
+        },
+        HavingPlan::Filters(filters) => {
+            all_of(filters.iter().map(|filter| filter_truth(filter, row)))
+        }
+    }
+}
+
+/// The truth value of the terms that must **all** hold.
+fn all_of(truths: impl Iterator<Item = Truth>) -> Truth {
+    let mut unknown = false;
+    for truth in truths {
+        match truth {
+            Truth::False => return Truth::False,
+            Truth::Unknown => unknown = true,
+            Truth::True => {}
+        }
+    }
+    if unknown {
+        Truth::Unknown
+    } else {
+        Truth::True
+    }
+}
+
+/// The truth value of the terms of which **at least one** must hold.
+fn any_of(truths: impl Iterator<Item = Truth>) -> Truth {
+    let mut unknown = false;
+    for truth in truths {
+        match truth {
+            Truth::True => return Truth::True,
+            Truth::Unknown => unknown = true,
+            Truth::False => {}
+        }
+    }
+    if unknown {
+        Truth::Unknown
+    } else {
+        Truth::False
+    }
+}
+
+/// The truth value of one engine filter over a group's row.
+///
+/// The row's columns are **flat** (the group key's last segment, the
+/// aggregate's output name), so the filter's field is the column's name.
+/// A column the row does not carry is **UNKNOWN** - except the presence
+/// predicates, which decide on the absence itself (the engine's rule).
+fn filter_truth(filter: &Filter, row: &[(String, Value)]) -> Truth {
+    match row.iter().find(|(name, _)| name == &filter.field) {
+        Some((_, value)) => {
+            if compare_values(value, &filter.op, &filter.value) {
+                Truth::True
+            } else {
+                Truth::False
+            }
+        }
+        None if is_presence_op(&filter.op) => Truth::False,
+        None => Truth::Unknown,
+    }
+}
+
+/// The columns the `HAVING` names.
+pub(crate) fn having_fields(expr: &HavingPlan, out: &mut Vec<String>) {
+    match expr {
+        HavingPlan::All(terms) | HavingPlan::Any(terms) => {
+            for term in terms {
+                having_fields(term, out);
+            }
+        }
+        HavingPlan::Not(inner) => having_fields(inner, out),
+        HavingPlan::Filters(filters) => {
+            for filter in filters {
+                out.push(filter.field.clone());
+            }
+        }
+    }
 }
 
 /// The arithmetic over the numeric values.

@@ -180,6 +180,8 @@ pub struct Select {
     /// The `GROUP BY` fields - the grouping. Empty for the aggregate-only
     /// command.
     pub group_by: Vec<String>,
+    /// The `HAVING` filter - over the **groups**, not the documents.
+    pub having: Option<BoolExpr>,
     /// The collection to read.
     pub collection: CollectionPath,
     /// The `WHERE` filter - the engine's boolean shape.
