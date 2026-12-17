@@ -4,7 +4,9 @@
 
 ## Query builder surface
 
-55 `hk_query_*` functions: 3 lifecycle (`new`/`reset`/`free`), 13 equality/ordering filters, 8 set/array/OR, 6 text/vector/graph, 5 order/page/projection, 5 cursor bounds, 7 execution, 5 aggregation helpers, 3 query-scoped mutation. The builder count is normal for a fluent C API; the execution count is the part that needs guidance.
+66 `hk_query_*` functions: 3 lifecycle (`new`/`reset`/`free`), 15 equality/ordering filters, 9 set/array/OR, 9 text/vector/graph, 7 order/page/projection, 5 cursor bounds, 7 execution, 7 aggregation helpers, 4 query-scoped mutation. The builder count is normal for a fluent C API; the execution count is the part that needs guidance.
+
+`hk_query_distinct` keeps **one row per distinct value** (the engine's de-dup, issue #675): the first occurrence wins, in the engine's own row order, and the page (`LIMIT`/`OFFSET`) counts the **distinct** rows. The distinct field must be among the projected fields - or the query must project nothing: the engine reads the value it de-duplicates on from the row, and a projected query decodes only the projected fields. The **raw** lane cannot de-duplicate (the storage bytes carry no de-dup) and refuses the query; the JSON lane falls back to the decoded path, so the answer is the same.
 
 ## Execution entry points
 

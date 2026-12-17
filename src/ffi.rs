@@ -2771,6 +2771,23 @@ pub extern "C" fn hk_query_select_field(query: *mut HK_Query, field: *const c_ch
     0
 }
 
+/// Adds a DISTINCT field to the query (issue #675): the query keeps **one**
+/// row per distinct value - the first occurrence's values, in the engine's
+/// own row order. The `LIMIT`/`OFFSET` count distinct rows.
+///
+/// The field must be among the projected fields (or the query must project
+/// nothing): the engine reads the value it de-duplicates on from the row,
+/// and a projected query decodes only the projected fields.
+#[no_mangle]
+pub extern "C" fn hk_query_distinct(query: *mut HK_Query, field: *const c_char) -> i32 {
+    if query.is_null() { return set_last_error_err("null query handle"); }
+    let field = match cstr_to_string(field) { Ok(v) => v, Err(e) => return set_last_error_err(e), };
+    let query = unsafe { &mut *query };
+    query.query.distinct.push(field);
+    clear_last_error();
+    0
+}
+
 fn hk_query_execute_inner(
     engine: *mut HK_Engine,
     query: *const HK_Query,

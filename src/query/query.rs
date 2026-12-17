@@ -50,6 +50,11 @@ pub struct Query {
     pub limit: Option<usize>,
     pub offset: Option<usize>,
     pub projection: Vec<String>,
+    /// The **distinct** fields (issue #675): the de-dup keys. The query
+    /// keeps one row per distinct key - the **first** occurrence's values,
+    /// in the engine's own row order. Empty = no de-dup (the default; the
+    /// existing path is untouched).
+    pub distinct: Vec<String>,
     pub aggregations: Vec<AggregateOp>, // Added this field
     /// The GROUP BY fields (issue #426). Stage 1: one field with a
     /// secondary index, counted from the posting lists.
@@ -151,6 +156,7 @@ impl Query {
             limit: None,
             offset: None, 
             projection: Vec::new(),
+            distinct: Vec::new(),
             aggregations: Vec::new(), // Initialize
             group_by: Vec::new(),
             
@@ -302,6 +308,28 @@ impl Query {
     /// Append one field to the projection.
     pub fn select(mut self, field: &str) -> Self {
         self.projection.push(field.to_string());
+        self
+    }
+
+    /// De-duplicate the rows by `field` (issue #675).
+    ///
+    /// The query keeps the **first** row of every distinct value, in the
+    /// engine's own row order (the de-dup never reorders what survives).
+    /// The `LIMIT`/`OFFSET` count **distinct** rows.
+    ///
+    /// The field must be among the projected fields - or the query must
+    /// project nothing: a projected query decodes only the projected
+    /// fields, so the engine could not read the value it de-duplicates on
+    /// (the query is refused instead).
+    ///
+    /// ```
+    /// use hakodb::query::query::Query;
+    ///
+    /// let query = Query::new("users").select("dept").distinct("dept");
+    /// assert_eq!(query.distinct, vec!["dept".to_string()]);
+    /// ```
+    pub fn distinct(mut self, field: &str) -> Self {
+        self.distinct.push(field.to_string());
         self
     }
 

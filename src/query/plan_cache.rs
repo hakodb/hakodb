@@ -265,7 +265,7 @@ fn hash_query(q: &Query, secondary_range_shape: bool) -> u64 {
     q.collection.hash(&mut h);
     let order_field = q.order_by.first().map(|o| o.field.as_str());
 
-    // #513: the section-presence bitmap. It says which of the seven
+    // #513: the section-presence bitmap. It says which of the eight
     // sections carry content, and it is written BEFORE them - so two
     // queries with a different section set differ at a FIXED offset
     // (the collection's bytes are the same), whatever their content
@@ -292,6 +292,11 @@ fn hash_query(q: &Query, secondary_range_shape: bool) -> u64 {
     }
     if !q.group_by.is_empty() {
         sections |= 64;
+    }
+    // #675: the distinct fields - a distinct query answers different rows
+    // than a plain one, so the two must never share a plan (#522).
+    if !q.distinct.is_empty() {
+        sections |= 128;
     }
     sections.hash(&mut h);
 
@@ -422,6 +427,15 @@ fn hash_query(q: &Query, secondary_range_shape: bool) -> u64 {
         10u8.hash(&mut h); // the GROUP BY fields
         for g in &q.group_by {
             g.hash(&mut h);
+        }
+    }
+    // The DISTINCT fields (#675): the de-dup keys. Two queries that differ
+    // only in the distinct answer different rows - the plan carries the
+    // keys, so the key must carry them too.
+    if !q.distinct.is_empty() {
+        11u8.hash(&mut h); // the distinct fields
+        for d in &q.distinct {
+            d.hash(&mut h);
         }
     }
 

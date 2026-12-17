@@ -134,6 +134,11 @@ pub struct QueryPlan {
     pub limit: Option<usize>,
     pub offset: Option<usize>,
     pub projection: Vec<String>,
+    /// The **distinct** fields (issue #675): the de-dup keys. Empty = no
+    /// de-dup. The plan carries them so the plan-cache key can tell a
+    /// distinct query from a plain one (the #522 lesson) - and so the
+    /// engine's query funnel knows which keys to de-dup on.
+    pub distinct: Vec<String>,
     pub scan_limit: Option<usize>,
     pub order_by_satisfied: bool,
     pub filters_satisfied_by_index: bool,
@@ -224,6 +229,10 @@ impl QueryPlan {
             || self.projection.is_empty()
             || !self.elem_match.is_empty()
             || !self.not_groups.is_empty()
+            // #675: a distinct plan answers from the index bytes that carry
+            // only the projected pairs - the de-dup keys on the row's own
+            // values, so the covering path declines the plan (fail-closed).
+            || !self.distinct.is_empty()
         {
             return None;
         }

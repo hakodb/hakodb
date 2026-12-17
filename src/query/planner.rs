@@ -957,6 +957,16 @@ impl QueryPlanner {
             None
         };
 
+        // #675: the distinct de-dup runs over the WHOLE matching set - the
+        // page is cut after the de-dup (the SQL rule: LIMIT counts
+        // distinct rows), so the plan must not cut the scan early.
+        let distinct = query.distinct.clone();
+        let (limit, offset, scan_limit) = if distinct.is_empty() {
+            (query.limit, query.offset, scan_limit)
+        } else {
+            (None, None, None)
+        };
+
         QueryPlan {
             collection: query.collection.clone(),
             scan,
@@ -965,10 +975,11 @@ impl QueryPlanner {
             not_groups: query.not_groups.clone(),
             elem_match: query.elem_match.clone(),
             order_by: query.order_by.clone(),
-            limit: query.limit,
+            limit,
             scan_limit,
-            offset: query.offset,
+            offset,
             projection: query.projection.clone(),
+            distinct,
             order_by_satisfied: actual_order_satisfied,
             filters_satisfied_by_index: filters_satisfied,
             defer_blobs: query.defer_blobs,

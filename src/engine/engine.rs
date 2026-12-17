@@ -1273,6 +1273,9 @@ pub struct ExplainReport {
     pub limit: Option<usize>,
     pub offset: Option<usize>,
     pub projection: Vec<String>,
+    /// #675: the de-dup keys (empty = no de-dup). The page is cut **after**
+    /// the de-dup, so a distinct plan carries no limit/offset.
+    pub distinct: Vec<String>,
     /// F6 / #22: true when the projected fields are served straight from
     /// the index (no document read) - the query is covering.
     pub covering: bool,
@@ -1305,6 +1308,9 @@ impl std::fmt::Display for ExplainReport {
         if !self.projection.is_empty() {
             writeln!(f, "projection: {}{}", self.projection.join(","),
                 if self.covering { " (covering: index-only)" } else { "" })?;
+        }
+        if !self.distinct.is_empty() {
+            writeln!(f, "distinct: {}", self.distinct.join(","))?;
         }
         if !self.available_indexes.is_empty() {
             writeln!(f, "available indexes: {}", self.available_indexes.join(", "))?;
@@ -4718,7 +4724,13 @@ impl Hako {
         // already correct for this query. Rewriting it here over-fetched for
         // SortedKeys/FTS plans whose limit is intentionally bare (PR #344
         // regression: offset=5000 reused an offset=0 plan and scanned 5k rows).
-        plan.offset = query.offset;
+        //
+        // #675: a distinct plan carries NO offset: the de-dup runs over the
+        // whole matching set and the page is cut after it, so the executor
+        // must not skip rows before the de-dup.
+        if plan.distinct.is_empty() {
+            plan.offset = query.offset;
+        }
         let has_cursor_bounds = query.start_at.is_some()
             || query.start_after.is_some()
             || query.end_at.is_some()
@@ -4992,6 +5004,38 @@ impl Hako {
         Ok(())
     }
 
+    /// The distinct shapes the engine cannot answer (issue #675) are
+    /// refused loudly, never answered with a silently wrong set:
+    ///
+    /// * a distinct field **outside the projection**: a projected query
+    ///   decodes only the projected fields, so the engine could not read
+    ///   the value it de-duplicates on;
+    /// * a distinct query with an **aggregate** or a **group by**: those
+    ///   paths answer a different shape (the aggregate's value, the
+    ///   groups), not a row set.
+    fn refuse_unsupported_distinct(query: &Query) -> Result<()> {
+        if query.distinct.is_empty() {
+            return Ok(());
+        }
+        if !query.aggregations.is_empty() || !query.group_by.is_empty() {
+            return Err(HakoError::QueryError(
+                "a distinct query cannot carry an aggregate or a group by".into(),
+            ));
+        }
+        if !query.projection.is_empty() {
+            for field in &query.distinct {
+                if !query.projection.iter().any(|p| p == field) {
+                    return Err(HakoError::QueryError(format!(
+                        "distinct query: the field `{field}` is not among the projected fields \
+                         ({}); the engine reads the value it de-duplicates on from the row",
+                        query.projection.join(", ")
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn query_rows(
         &self,
         query: Query,
@@ -5004,6 +5048,9 @@ impl Hako {
         // set are refused loudly - an empty NOT group and an elemMatch
         // clause with an empty sub-filter list.
         Self::refuse_widening_matchers(&query)?;
+        // #675: the distinct shapes the engine cannot answer are refused
+        // loudly too (a distinct field outside the projection).
+        Self::refuse_unsupported_distinct(&query)?;
         if !self.allowed(&query.collection, AccessOp::Query) {
             return Err(self.deny(AccessOp::Query, &query.collection, None));
         }
@@ -5063,6 +5110,7 @@ impl Hako {
         // Graph traversal (issue #53): cross-collection BFS can't ride
         // the single-shard executor â€” dedicated path below. Normal scans
         // are untouched (perf: zero hot-path change).
+        let distinct = plan.distinct.clone();
         if matches!(plan.scan, crate::query::plan::ScanType::Traverse { .. }) {
             let results = self.execute_traverse_query(&plan, cancel)?;
             self.record_audit(AuditEntry {
@@ -5071,10 +5119,15 @@ impl Hako {
                 doc_id: None,
                 ok: true,
             });
-            return Ok(results
+            let rows: Vec<(String, crate::query::executor::executor::RowRef)> = results
                 .into_iter()
                 .map(|(id, doc)| (id, crate::query::executor::executor::RowRef::Owned(doc)))
-                .collect());
+                .collect();
+            return Ok(if distinct.is_empty() {
+                rows
+            } else {
+                self.apply_distinct(rows, &distinct, query.limit, query.offset)?
+            });
         }
 
         // SIMPLE CALL: No blob_file or encryption passed here!
@@ -5097,7 +5150,32 @@ impl Hako {
             ok: true, // prev ->results.is_ok()
         });
 
-        Ok(results)
+        // #675: the distinct de-dup. The plan carried no page (the de-dup
+        // runs over the whole matching set), so the page is cut here - over
+        // the DISTINCT rows (the SQL rule: LIMIT counts distinct rows).
+        Ok(if distinct.is_empty() {
+            results
+        } else {
+            self.apply_distinct(results, &distinct, query.limit, query.offset)?
+        })
+    }
+
+    /// The distinct de-dup (#675): one row per distinct key - the first
+    /// occurrence's values, in the engine's row order - then the page.
+    fn apply_distinct(
+        &self,
+        rows: Vec<(String, crate::query::executor::executor::RowRef)>,
+        fields: &[String],
+        limit: Option<usize>,
+        offset: Option<usize>,
+    ) -> Result<Vec<(String, crate::query::executor::executor::RowRef)>> {
+        crate::query::distinct::distinct_rows(
+            rows,
+            |id, row| crate::query::distinct::doc_key(id, row.doc(), fields),
+            limit,
+            offset,
+            crate::query::distinct::MAX_DISTINCT_COUNT,
+        )
     }
 
     /// EXPLAIN: return the plan `query()` would execute, without running it.
@@ -5196,6 +5274,7 @@ impl Hako {
             limit: plan.limit,
             offset: plan.offset,
             projection: plan.projection.clone(),
+            distinct: plan.distinct.clone(),
             covering: plan.covering_projection().is_some(),
             available_indexes: available,
             estimated_selectivity,
@@ -5223,12 +5302,14 @@ impl Hako {
             }
         };
         let mut spec = spec;
-        if !plan.order_by.is_empty() {
+        if !plan.order_by.is_empty() || !plan.distinct.is_empty() {
             // #486/#488: the ORDER BY needs the WHOLE hit set - the sort
             // ranks the hits, so a walk cut at the page size ranks the
             // wrong row set (and the cursor window filters the SORTED
             // set). The unordered shape keeps the cap: the BFS order IS
             // the answer.
+            // #675: the distinct de-dup needs the whole hit set too - the
+            // page is cut after the de-dup.
             spec.limit = usize::MAX;
         } else if !extra.is_empty() || !plan.not_groups.is_empty() || !plan.elem_match.is_empty() {
             // #494: the residual filters run AFTER the walk, so a cap
@@ -5354,6 +5435,14 @@ impl Hako {
         // set are refused loudly (the decoded funnel refuses them the same
         // way).
         Self::refuse_widening_matchers(&query)?;
+        // #675: the raw lane answers the storage bytes - they carry no
+        // de-dup. The JSON lane falls back to the decoded path on a
+        // QueryError, so the FFI's answer stays the same.
+        if !query.distinct.is_empty() {
+            return Err(HakoError::QueryError(
+                "the raw lane cannot de-duplicate; use the decoded query".into(),
+            ));
+        }
         if !self.allowed(&query.collection, AccessOp::Query) {
             return Err(self.deny(AccessOp::Query, &query.collection, None));
         }
@@ -5605,6 +5694,10 @@ impl Hako {
 
         let mut q = query.clone();
         q.projection = fields.to_vec();
+        // #675: the distinct shapes the engine cannot answer are refused
+        // loudly too (a distinct field outside the projection - the
+        // EFFECTIVE projection, the one this lane decodes).
+        Self::refuse_unsupported_distinct(&q)?;
 
         let Some(shard_arc) = self.try_get_shard_on_disk(&q.collection)? else { return Ok(Vec::new()) };
         let indexes = self.indexes.read().unwrap();
@@ -5616,6 +5709,21 @@ impl Hako {
 
         // SIMPLE CALL: Worker handles blob resolution internally
         let results = self.executor.execute_projected(shard_arc, &indexes, plan.clone(), cancel)?;
+
+        // #675: the distinct de-dup - the plan carried no page, so the page
+        // is cut here, over the DISTINCT rows.
+        let results = if plan.distinct.is_empty() {
+            results
+        } else {
+            let fields = plan.distinct.clone();
+            crate::query::distinct::distinct_rows(
+                results,
+                |id, row| crate::query::distinct::projected_key(id, row, &fields),
+                query.limit,
+                query.offset,
+                crate::query::distinct::MAX_DISTINCT_COUNT,
+            )?
+        };
 
         // 5. Audit & Return
         self.record_audit(AuditEntry {
@@ -5811,6 +5919,9 @@ impl Hako {
             || !query.elem_match.is_empty()
             // Issue #503: a NOT group cannot be answered by an index.
             || !query.not_groups.is_empty()
+            // #675: a distinct query's match set is the de-duped set - the
+            // index lane answers the raw matches, so the generic path runs.
+            || !query.distinct.is_empty()
             || query.start_at.is_some()
             || query.start_after.is_some()
             || query.end_at.is_some()
@@ -6825,6 +6936,9 @@ impl Hako {
         // set are refused loudly (the decoded funnel refuses them the same
         // way).
         Self::refuse_widening_matchers(&query)?;
+        // #675: an aggregate answers a value, not a row set - a distinct
+        // query has no meaning here.
+        Self::refuse_unsupported_distinct(&query)?;
         if !self.allowed(&query.collection, AccessOp::Query) {
             return Err(self.deny(AccessOp::Query, &query.collection, None));
         }
@@ -6880,6 +6994,9 @@ impl Hako {
         // set are refused loudly (the decoded funnel refuses them the same
         // way).
         Self::refuse_widening_matchers(&query)?;
+        // #675: the groups are the grouping, not a de-dup of the rows - a
+        // distinct query has no meaning here.
+        Self::refuse_unsupported_distinct(&query)?;
         if !self.allowed(&query.collection, AccessOp::Query) {
             return Err(self.deny(AccessOp::Query, &query.collection, None));
         }

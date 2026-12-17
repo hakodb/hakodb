@@ -356,7 +356,7 @@ pub(crate) enum RowRef {
 }
 
 impl RowRef {
-    fn doc(&self) -> &HakoDoc {
+    pub(crate) fn doc(&self) -> &HakoDoc {
         match self {
             RowRef::Owned(d) => d,
             RowRef::Shared(a) => a,
@@ -5332,6 +5332,7 @@ mod tests {
             limit: q.limit,
             offset: None,
             projection,
+            distinct: Vec::new(),
             scan_limit: None,
             order_by_satisfied: true,
             filters_satisfied_by_index: false,
