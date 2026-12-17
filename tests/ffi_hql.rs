@@ -225,6 +225,29 @@ fn the_aggregate_commands_answer_their_rows_as_json() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The `HAVING` clause rides the **same** script path - no new symbol. The
+/// clause filters the **groups**, so only the matching group comes back.
+#[test]
+fn the_having_filters_the_groups_over_the_ffi() {
+    let (engine, dir) = open_with_departments("having");
+    let json = unsafe {
+        hk_hql_execute(
+            engine,
+            cs("SELECT dept, COUNT(*) FROM users GROUP BY dept HAVING dept = 'eng'").as_ptr(),
+            std::ptr::null(),
+        )
+    };
+    let rows = read_cstr(json);
+    assert_eq!(
+        rows,
+        r#"[{"dept":"eng","count":1.0}]"#,
+        "the clause filtered the groups"
+    );
+
+    unsafe { hk_engine_free(engine) };
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The named parameters bind from a JSON object.
 #[test]
 fn the_named_parameters_bind_from_a_json_object() {

@@ -230,6 +230,29 @@ count), a plain column with no `GROUP BY`, a column that is not a
 `LIMIT` on the aggregate-only command (it answers one row - the engine
 would ignore them).
 
+### The `HAVING` - the filter over the groups
+
+```rust
+// The clause filters the GROUPS - it runs after the grouping and before
+// the limit.
+let rows = db.hql(
+    "SELECT city, COUNT(*) FROM users GROUP BY city HAVING count > 1",
+    &HqlParams::new(),
+)?;
+assert_eq!(rows.len(), 1);
+assert_eq!(rows[0].fields[0], ("city".to_string(), Value::String("Paris".to_string())));
+```
+
+The clause names the **output columns** (`count`, `sum_age`, the group key
+`city`) - not the aggregate calls (`HAVING COUNT(*) > 1` is a parse error).
+The comparisons are the engine's, the truth is three-valued (a column the
+row does not carry is UNKNOWN, and only a **true** predicate keeps the
+group).
+
+**The refusals are loud:** a `HAVING` without a `GROUP BY`, an element
+shape in the clause, a column no row carries, and a cursor with the clause
+(the cursor's window would run over the unfiltered groups).
+
 ---
 
 ## 11. The errors
@@ -261,7 +284,6 @@ HQL v1 cannot express:
 * a date literal or a date arithmetic (there is no date type, only
   `timestamp()`);
 * a user-defined function, a UDF, a stored procedure;
-* a `HAVING` (a filter over the groups);
 * a `COUNT(field)` - the engine's count is the **row** count;
 * a subquery (`WHERE x IN (SELECT ...)`);
 * a join in the language (a join command is a separate command, not a

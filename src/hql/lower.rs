@@ -68,6 +68,17 @@ pub struct AggregatePlan {
     pub group_fields: Vec<String>,
     /// The output columns of the aggregates, in the `SELECT`'s order.
     pub columns: Vec<AggregateColumn>,
+    /// The `HAVING` filter over the groups - `None` when the command has
+    /// no `HAVING`.
+    pub having: Option<eval::HavingPlan>,
+    /// The `LIMIT` - applied **after** the `HAVING` filter, so it stays out
+    /// of the engine's query (the engine would cut the groups before the
+    /// filter). `None` when the command has no `HAVING` - the engine's own
+    /// call applies it then.
+    pub limit: Option<usize>,
+    /// The `OFFSET` - applied **after** the `HAVING` filter, like the
+    /// limit.
+    pub offset: Option<usize>,
 }
 
 /// One output column of an aggregate command.
@@ -347,7 +358,7 @@ fn lower_select(select: &Select, params: &HqlParams) -> Result<Lowered, HqlError
     }
     // The aggregate commands: the engine's two calls, not the query path.
     if !select.aggregates.is_empty() {
-        return lower_aggregate(select, query, point_read);
+        return lower_aggregate(select, query, point_read, params);
     }
     // A `GROUP BY` without an aggregate is not the query path: the grouping
     // would be dropped, and the rows would be the documents - not the
@@ -355,6 +366,13 @@ fn lower_select(select: &Select, params: &HqlParams) -> Result<Lowered, HqlError
     if !select.group_by.is_empty() {
         return Err(plan_error(
             "a `GROUP BY` needs an aggregate - the grouped command answers the groups",
+        ));
+    }
+    // A `HAVING` without an aggregate: the clause filters the **groups**,
+    // and there are none - refuse it rather than ignore it.
+    if select.having.is_some() {
+        return Err(plan_error(
+            "a `HAVING` needs an aggregate - the clause filters the groups",
         ));
     }
     let (all, columns) = match &select.projection {
@@ -405,6 +423,7 @@ fn lower_aggregate(
     select: &Select,
     mut query: Query,
     point_read: Option<PointRead>,
+    params: &HqlParams,
 ) -> Result<Lowered, HqlError> {
     if point_read.is_some() {
         return Err(plan_error(
@@ -412,6 +431,20 @@ fn lower_aggregate(
         ));
     }
     let grouped = !select.group_by.is_empty();
+    // The `HAVING` filters the **groups**: the aggregate-only command
+    // answers one row, and there are no groups to filter.
+    if select.having.is_some() && !grouped {
+        return Err(plan_error(
+            "a `HAVING` needs a `GROUP BY` - the aggregate-only command answers one row",
+        ));
+    }
+    // The cursor's window would run over the **unfiltered** groups (the
+    // engine's window), and SQL's runs after the filter.
+    if select.having.is_some() && !select.cursor.is_empty() {
+        return Err(plan_error(
+            "a `HAVING` cannot carry a cursor - the cursor's window would run over the unfiltered groups",
+        ));
+    }
     // The plain columns: with a grouping they are the group keys; without
     // one, the aggregate-only command answers one row and cannot carry a
     // plain column.
@@ -487,6 +520,51 @@ fn lower_aggregate(
         columns.push(AggregateColumn { name, key });
     }
     query.group_by = select.group_by.clone();
+    // The `HAVING`: the language's own filter over the groups (the engine
+    // has no such call).
+    let having = match &select.having {
+        Some(expr) => {
+            let having = lower_having(expr, params)?;
+            // The clause names the **output columns**: the group key columns
+            // (named by their last segment) + the aggregate columns (the
+            // alias or the engine's key). A name outside them is refused -
+            // the filter would read a column no row carries.
+            let mut known: Vec<&str> = select
+                .group_by
+                .iter()
+                .map(|field| last_segment(field))
+                .collect();
+            known.extend(columns.iter().map(|column| column.name.as_str()));
+            let mut named = Vec::new();
+            eval::having_fields(&having, &mut named);
+            for field in named {
+                if !known.contains(&field.as_str()) {
+                    return Err(plan_error(&format!(
+                        "the `HAVING` names `{field}` - the group's row carries {}",
+                        known
+                            .iter()
+                            .map(|name| format!("`{name}`"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )));
+                }
+            }
+            Some(having)
+        }
+        None => None,
+    };
+    // The `HAVING` filters the groups **before** the `LIMIT`/`OFFSET` (SQL's
+    // order), so the limit/offset stay out of the engine's query and the
+    // language applies them after the filter.
+    let (limit, offset) = if having.is_some() {
+        let limit = select.limit;
+        let offset = select.offset;
+        query.limit = None;
+        query.offset = None;
+        (limit, offset)
+    } else {
+        (None, None)
+    };
     Ok(Lowered {
         query,
         point_read: None,
@@ -497,8 +575,51 @@ fn lower_aggregate(
         command: Command::Aggregate(AggregatePlan {
             group_fields: select.group_by.clone(),
             columns,
+            having,
+            limit,
+            offset,
         }),
     })
+}
+
+/// Lower the `HAVING` - the filter over the **groups**.
+///
+/// The predicates are the engine's `Filter`s (the engine's comparison
+/// semantics); the boolean shape is the language's own, because the engine
+/// has no filter over the groups.
+fn lower_having(expr: &BoolExpr, params: &HqlParams) -> Result<eval::HavingPlan, HqlError> {
+    match expr {
+        BoolExpr::And(left, right) => Ok(eval::HavingPlan::All(vec![
+            lower_having(left, params)?,
+            lower_having(right, params)?,
+        ])),
+        BoolExpr::Or(left, right) => Ok(eval::HavingPlan::Any(vec![
+            lower_having(left, params)?,
+            lower_having(right, params)?,
+        ])),
+        BoolExpr::Not(inner) => Ok(eval::HavingPlan::Not(Box::new(lower_having(
+            inner, params,
+        )?))),
+        BoolExpr::Predicate(predicate) => {
+            // The element shapes are the document matcher's shapes: a
+            // group's row carries no arrays.
+            match predicate {
+                Predicate::ElemMatch { .. }
+                | Predicate::ArrayAnyOf { .. }
+                | Predicate::ArrayAllOf { .. }
+                | Predicate::ArrayAll { .. } => {
+                    return Err(plan_error(
+                        "a `HAVING` cannot carry an element shape - a group's row carries no arrays",
+                    ))
+                }
+                _ => {}
+            }
+            match lower_predicate(predicate, params, false)? {
+                LoweredPredicate::Filters(filters) => Ok(eval::HavingPlan::Filters(filters)),
+                LoweredPredicate::ElemMatch(_) => unreachable!("the elemMatch shape is refused"),
+            }
+        }
+    }
 }
 
 /// Lower a `TRAVERSE` - the reachable set over the query path.

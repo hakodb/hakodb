@@ -527,6 +527,33 @@ engine's shapes need:
   fields itself, and a projection would cut the fields the aggregate
   needs.
 
+**The `HAVING` (Phase 8).** The engine has **no** "filter over the groups"
+call: the grouped aggregation answers the groups and the filter layer works
+over **documents**. So the `HAVING` is a **language** surface, like the
+aggregate commands themselves:
+
+* the clause runs **after** the grouping and **before** the
+  `ORDER BY`/`LIMIT`/`OFFSET` (SQL's order). The engine's grouped call
+  applies its own `LIMIT`/`OFFSET` to the groups, so with a `HAVING` the
+  limit/offset stay **out** of the engine's query and the language applies
+  them after the filter - otherwise the engine would cut the groups before
+  the filter ran;
+* the clause names the **output columns** (the group key columns - named by
+  their last segment - and the aggregate columns - the engine's key or the
+  `AS` alias). A name outside them is refused: the filter would read a
+  column no row carries;
+* the comparisons are the **engine's** (`compare_values`), and the values
+  on the right are **constants** (the engine's filter values are
+  constants);
+* the truth is **three-valued** (SQL's): a predicate over a column the row
+  does not carry is **UNKNOWN**, and a group satisfies the clause only when
+  the predicate is **true** (`NOT UNKNOWN` is UNKNOWN);
+* the **refusals**: a `HAVING` without a `GROUP BY` (the aggregate-only
+  command answers one row - there are no groups to filter), an element
+  shape (the document matcher's shapes - a group's row carries no arrays),
+  and a cursor (the cursor's window would run over the **unfiltered**
+  groups, and SQL's runs after the filter).
+
 ---
 
 ## 9. The transactions
@@ -613,7 +640,8 @@ pub struct HqlRow {
   `SELECT`'s order - the map's own order is not the answer's order);
 * a **grouped** row (`GROUP BY` - **Phase 8**): the id is empty, the
   fields are the group key columns + the aggregate columns (the engine's
-  `GroupRow`).
+  `GroupRow`). A `HAVING` filters those rows - it does not change their
+  shape.
 
 **The mutation rows (Phase 6).** The mutation commands answer **one row**
 each - the write's own result, not the documents it touched:
@@ -861,7 +889,7 @@ that adds no FFI symbol keeps the header byte-identical.
 | **5** | the graph/traverse + the vector commands: `TRAVERSE` (the traverse scan), `MATCH` (the node walk), `NEAR` (the scored KNN), `HYBRID` (the RRF fusion) - the reserved columns `_depth`/`_path`/`_score` | - (done) |
 | **6** | the mutation commands + the transactions | Phase 2's differential tests **and #584** (the `patch_where`/`delete_where` bug - a wrong-result fix ships alone) |
 | **7** | the FFI + hakojs exposure, the docs | Phase 2-6 |
-| **8** | the SQL surface: the aggregate + grouped commands, `HAVING`, the `JOIN` command, `UPSERT`, `DISTINCT` - each item its own issue, its own PR, its own measurement (**the aggregate + grouped commands shipped - #679**) | the language-only items need nothing; `DISTINCT`, the subquery and the window functions need their **generic engine issues** first (#675, #676, #677) |
+| **8** | the SQL surface: the aggregate + grouped commands, `HAVING`, the `JOIN` command, `UPSERT`, `DISTINCT` - each item its own issue, its own PR, its own measurement (**the aggregate + grouped commands shipped - #679; the `HAVING` shipped - #683**) | the language-only items need nothing; `DISTINCT`, the subquery and the window functions need their **generic engine issues** first (#675, #676, #677) |
 | **9** | the performance tuning round: the §8.2 queue, worked as one phase (each item its own issue, its own PR, its own measurement) - **the last phase** | the §8.1 capability studies (done) |
 
 **The release cadence:** every phase ships with a **patch bump** after it

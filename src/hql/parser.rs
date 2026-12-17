@@ -184,10 +184,12 @@ impl<'a> Parser<'a> {
         let (projection, aggregates) = self.projection()?;
         self.expect_keyword("FROM")?;
         let collection = self.collection_path()?;
-        // The `WHERE` and the `GROUP BY` - either order (SQL puts the
-        // `WHERE` first; the issue's grammar puts the `GROUP BY` first).
+        // The `WHERE`, the `GROUP BY` and the `HAVING` - the filter over the
+        // groups rides with them (SQL puts the `WHERE` first; the issue's
+        // grammar puts the `GROUP BY` first).
         let mut filter = None;
         let mut group_by = Vec::new();
+        let mut having = None;
         loop {
             if filter.is_none() && self.eat_keyword("WHERE") {
                 filter = Some(self.boolean()?);
@@ -196,6 +198,10 @@ impl<'a> Parser<'a> {
             if group_by.is_empty() && self.eat_keyword("GROUP") {
                 self.expect_keyword("BY")?;
                 group_by = self.group_fields()?;
+                continue;
+            }
+            if having.is_none() && self.eat_keyword("HAVING") {
+                having = Some(self.boolean()?);
                 continue;
             }
             break;
@@ -225,6 +231,7 @@ impl<'a> Parser<'a> {
             projection,
             aggregates,
             group_by,
+            having,
             collection,
             filter,
             order_by,
