@@ -38,6 +38,8 @@ pub enum Command {
     Query,
     /// The aggregate commands - an aggregate-only or a grouped `SELECT`.
     Aggregate(AggregatePlan),
+    /// The keyed join - a `JOIN`.
+    Join(JoinPlan),
     /// The node walk - a `MATCH`.
     Match(MatchPlan),
     /// The vector KNN - a `NEAR`.
@@ -91,6 +93,13 @@ pub struct AggregateColumn {
     pub name: String,
     /// The engine's key for the value (`count`, `sum_x`, ...).
     pub key: String,
+}
+
+/// The plan of a `JOIN` command - the engine's keyed join.
+#[derive(Debug, Clone)]
+pub struct JoinPlan {
+    /// The engine's join clause - the inner side and the two keys.
+    pub join: crate::query::join::Join,
 }
 
 /// The plan of an `INSERT` - the document to write.
@@ -193,6 +202,7 @@ pub struct Column {
 pub fn lower(stmt: &Stmt, params: &HqlParams) -> Result<Lowered, HqlError> {
     match stmt {
         Stmt::Select(select) => lower_select(select, params),
+        Stmt::Join(join) => lower_join(join, params),
         Stmt::Traverse(traverse) => lower_traverse(traverse, params),
         Stmt::Match(command) => lower_match(command),
         Stmt::Near(near) => lower_near(near, params),
@@ -619,6 +629,79 @@ fn lower_having(expr: &BoolExpr, params: &HqlParams) -> Result<eval::HavingPlan,
                 LoweredPredicate::ElemMatch(_) => unreachable!("the elemMatch shape is refused"),
             }
         }
+    }
+}
+
+/// Lower a `JOIN` - the engine's keyed join.
+///
+/// The engine's join is an **inner** join: only the matched pairs come back
+/// (the SQL default). The `WHERE` filters the **outer** rows, and the
+/// `LIMIT`/`OFFSET` cut the **joined** rows (the engine's rule).
+fn lower_join(command: &Join, params: &HqlParams) -> Result<Lowered, HqlError> {
+    let outer = lower_join_target(&command.outer, "outer side")?;
+    let inner = lower_join_target(&command.inner, "inner side")?;
+    // The engine reads the outer row's key with a **top-level** fetch
+    // (`HakoDoc::get`), so a dotted path would never match - refuse it
+    // rather than answer no rows.
+    if command.on_outer.contains('.') {
+        return Err(plan_error(
+            "the join's outer key must be a top-level field - the engine reads the outer row's top-level fields",
+        ));
+    }
+    let on_inner = if command.on_inner.contains('.') {
+        // The engine re-checks the inner row's key with a top-level fetch
+        // too (a stale posting must not match).
+        return Err(plan_error(
+            "the join's inner key must be a top-level field - the engine re-checks the inner row's top-level fields",
+        ));
+    } else {
+        command.on_inner.clone()
+    };
+    let mut query = Query::new(&outer);
+    if let Some(filter) = &command.filter {
+        lower_bool(filter, params, &mut query)?;
+    }
+    for item in &command.order_by {
+        query.order_by.push(OrderBy {
+            field: item.path.clone(),
+            ascending: item.ascending,
+        });
+    }
+    query.limit = command.limit;
+    query.offset = command.offset;
+    // The engine's join clause: the by-id shape (the inner document's id)
+    // or the by-field shape (an indexed inner field).
+    let join = if on_inner.is_empty() {
+        crate::query::join::Join::by_id(&inner, &command.on_outer)
+    } else {
+        crate::query::join::Join::by_field(&inner, &command.on_outer, &on_inner)
+    };
+    Ok(Lowered {
+        query,
+        point_read: None,
+        projection: ProjectionPlan {
+            all: true,
+            columns: Vec::new(),
+        },
+        command: Command::Join(JoinPlan { join }),
+    })
+}
+
+/// Lower one side of a join - a collection or the nested collection path.
+///
+/// A two-segment path is the **point read** (`SELECT * FROM c/id`) - a join
+/// side is a collection, not one document.
+fn lower_join_target(path: &CollectionPath, side: &str) -> Result<String, HqlError> {
+    if path.quoted {
+        // A quoted identifier names a collection literally.
+        return Ok(path.segments.join("/"));
+    }
+    match path.segments.len() {
+        1 => Ok(path.segments[0].clone()),
+        2 => Err(plan_error(&format!(
+            "a join's {side} must be a collection - `c/id` is the point read"
+        ))),
+        _ => Ok(path.segments.join("/")),
     }
 }
 

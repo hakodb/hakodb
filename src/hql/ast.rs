@@ -10,6 +10,8 @@ use crate::query::query::AggregateOp;
 pub enum Stmt {
     /// A `SELECT` command.
     Select(Select),
+    /// A `JOIN` command - the engine's keyed join.
+    Join(Join),
     /// An `INSERT` command.
     Insert(Insert),
     /// An `UPDATE` command.
@@ -30,6 +32,33 @@ pub enum Stmt {
     Near(Near),
     /// A `HYBRID` command.
     Hybrid(Hybrid),
+}
+
+/// A `JOIN` command - the engine's keyed join.
+///
+/// A join's result is a **joined row**, not a document, so the join is a
+/// **separate** command - not a `FROM` clause (the study §17).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Join {
+    /// The outer collection - the side that is scanned.
+    pub outer: CollectionPath,
+    /// The inner collection - the side that is looked up.
+    pub inner: CollectionPath,
+    /// The outer field that carries the join key - a **top-level** field.
+    pub on_outer: String,
+    /// The inner field to join on - empty when the inner document's **id**
+    /// is the key (`ON <outer field> = _id`).
+    pub on_inner: String,
+    /// The `WHERE` filter - the engine's boolean shape, over the **outer**
+    /// rows.
+    pub filter: Option<BoolExpr>,
+    /// The `ORDER BY` keys - the outer query's order (the engine's join
+    /// keeps it).
+    pub order_by: Vec<OrderItem>,
+    /// The `LIMIT` - the most **joined** rows to return.
+    pub limit: Option<usize>,
+    /// The `OFFSET` - the joined rows to skip.
+    pub offset: Option<usize>,
 }
 
 /// An `INSERT` command - one document into a collection.

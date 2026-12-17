@@ -142,6 +142,9 @@ impl<'a> Parser<'a> {
         if self.eat_keyword("SELECT") {
             return Ok(Stmt::Select(self.select()?));
         }
+        if self.eat_keyword("JOIN") {
+            return Ok(Stmt::Join(self.join()?));
+        }
         if self.eat_keyword("INSERT") {
             return Ok(Stmt::Insert(self.insert()?));
         }
@@ -238,6 +241,58 @@ impl<'a> Parser<'a> {
             limit,
             offset,
             cursor,
+        })
+    }
+
+    /// A `JOIN` command - the engine's keyed join.
+    ///
+    /// The grammar: `JOIN <outer> <inner> ON <outer field> = <inner field>`
+    /// - the inner field may be `_id`, the inner document's id (the
+    /// reserved namespace). The `WHERE` filters the **outer** rows, and the
+    /// `LIMIT`/`OFFSET` cut the **joined** rows (the engine's rule).
+    fn join(&mut self) -> Result<Join, HqlError> {
+        let outer = self.collection_path()?;
+        let inner = self.collection_path()?;
+        self.expect_keyword("ON")?;
+        let on_outer = self.path()?;
+        self.expect_sym("=")?;
+        let on_inner = if self.at_keyword("_id") {
+            self.pos += 1;
+            // The inner document's id - the engine's by-id join.
+            String::new()
+        } else {
+            self.path()?
+        };
+        let filter = if self.eat_keyword("WHERE") {
+            Some(self.boolean()?)
+        } else {
+            None
+        };
+        let order_by = if self.eat_keyword("ORDER") {
+            self.expect_keyword("BY")?;
+            self.order_items()?
+        } else {
+            Vec::new()
+        };
+        let limit = if self.eat_keyword("LIMIT") {
+            Some(self.integer()?)
+        } else {
+            None
+        };
+        let offset = if self.eat_keyword("OFFSET") {
+            Some(self.integer()?)
+        } else {
+            None
+        };
+        Ok(Join {
+            outer,
+            inner,
+            on_outer,
+            on_inner,
+            filter,
+            order_by,
+            limit,
+            offset,
         })
     }
 

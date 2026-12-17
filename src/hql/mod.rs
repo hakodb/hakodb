@@ -21,6 +21,10 @@
 //!   [WHERE <boolean>] [GROUP BY <field> [, ...]] [HAVING <boolean>]
 //!   [ORDER BY <group field> [ASC|DESC]] [LIMIT <n>] [OFFSET <n>]
 //!
+//! JOIN <outer collection> <inner collection> ON <outer field> = <inner field>
+//!   [WHERE <boolean>] [ORDER BY <field> [ASC|DESC], ...]
+//!   [LIMIT <n>] [OFFSET <n>]
+//!
 //! TRAVERSE FROM <collection>/<id> [EDGE <field>] [VIA <edges>] [DEPTH <n>]
 //!   [DIR OUTGOING|INCOMING|BOTH] [WHERE <boolean>] [ORDER BY <field> ...] [LIMIT <n>]
 //! MATCH <collection>/<id> [VIA <edges>] [DEPTH <n>] [LIMIT <k>]
@@ -76,6 +80,14 @@
 //!   `_path` for the `MATCH`, `_score` for the `NEAR` and the `HYBRID`.
 //!   The vector query is a **constant** (a list of numbers or a parameter)
 //!   - a field reference there is a plan error;
+//! * the **`JOIN` is the engine's keyed join** (`Hako::join`): the outer
+//!   rows are scanned, the inner side is looked up by the inner document's
+//!   id (`ON <outer field> = _id`) or by an **indexed** inner field. It is
+//!   an **inner** join (only the matched pairs), the `WHERE` filters the
+//!   **outer** rows, and the `LIMIT`/`OFFSET` cut the **joined** rows. The
+//!   row's id is the **outer** document's id and the inner document's
+//!   fields ride in the **reserved namespace** (`_inner_id`,
+//!   `_inner_<field>`) - the two sides never collide;
 //! * the **`NEAR`/`HYBRID` need a `LIMIT`** - the engine's `k` rides it and
 //!   the language does not guess a `k`;
 //! * the **mutations are the engine's own writes**: the `INSERT` is
@@ -137,7 +149,7 @@ pub use ast::{
 pub use eval::HavingPlan;
 pub use lower::{
     lower, AggregateColumn, AggregatePlan, Column, Command, DeletePlan, HybridPlan, InsertPlan,
-    Lowered, MatchPlan, NearPlan, PointRead, ProjectionPlan, UpdatePlan,
+    JoinPlan, Lowered, MatchPlan, NearPlan, PointRead, ProjectionPlan, UpdatePlan,
 };
 pub use parser::parse;
 
@@ -386,6 +398,7 @@ impl Hako {
         match &lowered.command {
             Command::Query => self.hql_query_rows(lowered, params, tx),
             Command::Aggregate(plan) => self.aggregate_rows(lowered, plan),
+            Command::Join(plan) => self.join_rows(lowered, plan),
             Command::Match(plan) => self.match_rows(plan),
             Command::Near(plan) => self.near_rows(plan),
             Command::Hybrid(plan) => self.hybrid_rows(plan),
@@ -460,6 +473,35 @@ impl Hako {
             rows.truncate(limit);
         }
         Ok(rows)
+    }
+
+    /// The rows of a `JOIN` - the engine's joined rows.
+    ///
+    /// The id is the **outer** document's id and the fields are the outer
+    /// document's fields + the inner document's fields, which ride in the
+    /// **reserved namespace** (`_inner_id`, `_inner_<field>`) - the two
+    /// sides never collide (the engine's `JoinRow` keeps them apart too).
+    fn join_rows(&self, lowered: &Lowered, plan: &JoinPlan) -> Result<Vec<HqlRow>, HqlError> {
+        let joined = self.join(lowered.query.clone(), plan.join.clone())?;
+        Ok(joined
+            .into_iter()
+            .map(|row| {
+                let mut fields: Vec<(String, Value)> = row
+                    .outer
+                    .fields
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.clone()))
+                    .collect();
+                fields.push(("_inner_id".to_string(), Value::String(row.inner_id.clone())));
+                for (name, value) in row.inner.fields.iter() {
+                    fields.push((format!("_inner_{name}"), value.clone()));
+                }
+                HqlRow {
+                    id: row.outer_id,
+                    fields,
+                }
+            })
+            .collect())
     }
 
     /// The rows of the query path - a `SELECT` or a `TRAVERSE`.
