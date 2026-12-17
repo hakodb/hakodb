@@ -154,6 +154,9 @@ impl<'a> Parser<'a> {
         if self.eat_keyword("DELETE") {
             return Ok(Stmt::Delete(self.delete()?));
         }
+        if self.eat_keyword("UPSERT") {
+            return Ok(Stmt::Upsert(self.upsert()?));
+        }
         if self.eat_keyword("BEGIN") {
             // `BEGIN TRANSACTION` - the keyword is optional (the study §3).
             self.eat_keyword("TRANSACTION");
@@ -248,8 +251,8 @@ impl<'a> Parser<'a> {
     ///
     /// The grammar: `JOIN <outer> <inner> ON <outer field> = <inner field>`
     /// - the inner field may be `_id`, the inner document's id (the
-    /// reserved namespace). The `WHERE` filters the **outer** rows, and the
-    /// `LIMIT`/`OFFSET` cut the **joined** rows (the engine's rule).
+    ///   reserved namespace). The `WHERE` filters the **outer** rows, and
+    ///   the `LIMIT`/`OFFSET` cut the **joined** rows (the engine's rule).
     fn join(&mut self) -> Result<Join, HqlError> {
         let outer = self.collection_path()?;
         let inner = self.collection_path()?;
@@ -374,6 +377,29 @@ impl<'a> Parser<'a> {
             None
         };
         Ok(Delete { collection, filter })
+    }
+
+    /// An `UPSERT` command - insert the document, or update the one that
+    /// holds the conflict target's value.
+    ///
+    /// The spelling is `UPSERT INTO c ID 'u1' CONFLICT email VALUES
+    /// {email: 'a@b', name: 'alice'}`: the conflict target's value is the
+    /// field's value in the written document, so the field is in `VALUES`.
+    fn upsert(&mut self) -> Result<Upsert, HqlError> {
+        self.expect_keyword("INTO")?;
+        let collection = self.collection_path()?;
+        self.expect_keyword("ID")?;
+        let doc_id = self.expression()?;
+        self.expect_keyword("CONFLICT")?;
+        let conflict_field = self.path()?;
+        self.expect_keyword("VALUES")?;
+        let values = self.object_literal()?;
+        Ok(Upsert {
+            collection,
+            doc_id,
+            conflict_field,
+            values,
+        })
     }
 
     /// A `TRAVERSE` command - the reachable set over the query path.

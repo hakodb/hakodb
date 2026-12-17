@@ -131,11 +131,29 @@ assert_eq!(rows[0].fields[0], ("updated".to_string(), Value::Int(1)));
 
 // DELETE - the row carries `deleted` (the count).
 let rows = db.hql("DELETE FROM users WHERE age < 30", &HqlParams::new())?;
+
+// UPSERT - insert the document, or update the one that holds the
+// conflict target's value. The row carries the affected document's id,
+// the written fields and `upserted` (`inserted` or `updated`).
+let rows = db.hql(
+    "UPSERT INTO users ID 'u6' CONFLICT email VALUES {email: 'a@b', name: 'alice2'}",
+    &HqlParams::new())?;
+assert_eq!(rows[0].id, "u1");   // the MATCHED document's id
+assert_eq!(rows[0].fields[2], ("upserted".to_string(), Value::String("updated".into())));
 ```
 
 A mutation that matches **nothing** answers `updated = 0` (or
 `deleted = 0`) - never an empty result. The difference matters: "no
 document matched" and "the command did not run" are different answers.
+
+**The `UPSERT`'s conflict target** is one **top-level** field, and its
+value is the field's value in the written document (so the field must be
+in `VALUES`). One match -> the fields are **merged** into the matched
+document (the fields the statement does not name survive) and the matched
+document's id is kept; no match -> the document is **inserted** under the
+given id; more than one match -> **refused** (the collection needs a
+unique index on the field). An id that is already taken while the
+conflict target does not match is **refused** too - never overwritten.
 
 **The refusals are loud:** a mutation on the point-read path
 (`INSERT INTO users/u1 ...`) and a dotted assignment
