@@ -28,7 +28,6 @@ pub struct HK_Doc {
 extern "C" {
     fn hk_engine_open(path: *const c_char) -> *mut HK_Engine;
     fn hk_engine_free(engine: *mut HK_Engine);
-    fn hk_engine_is_indexes_ready(engine: *mut HK_Engine) -> bool;
     fn hk_doc_new() -> *mut HK_Doc;
     fn hk_doc_free(doc: *mut HK_Doc);
     fn hk_doc_insert_str(doc: *mut HK_Doc, key: *const c_char, value: *const c_char) -> c_int;

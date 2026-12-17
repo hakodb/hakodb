@@ -10,7 +10,7 @@
 //! - planner-cache hit on identical queries                         [query_planner_cached]
 //! - composite (2-field) vs single-field secondary query           [query_composite_vs_eq]
 //! - the upsert by conflict target vs the hand-written read-then-write
-//!                                                                    [upsert_vs_manual/*]
+//!   [upsert_vs_manual/*]
 //!
 //! Run with `cargo bench --bench write_path`.
 //!
