@@ -4578,6 +4578,83 @@ pub extern "C" fn hk_engine_patch(
     })
 }
 
+/// Upsert by conflict target: write the document, or update the one that
+/// holds the conflict target's value.
+///
+/// `fields` carries the document's fields; the conflict field must be among
+/// them (its value is the conflict target's value). Returns a JSON object
+/// `{"id": "<the document's id>", "inserted": true}` - the **matched**
+/// document's id on the update branch - or NULL on error (with
+/// `hk_last_error()` set). Free the returned string with `hk_string_free`.
+#[no_mangle]
+pub extern "C" fn hk_upsert(
+    engine: *mut HK_Engine,
+    collection: *const c_char,
+    conflict_field: *const c_char,
+    doc_id: *const c_char,
+    fields: *const HK_Doc,
+) -> *mut c_char {
+    safety_shield!(std::ptr::null_mut(), {
+        if engine.is_null() || fields.is_null() {
+            set_last_error_err("null engine/fields handle");
+            return std::ptr::null_mut();
+        }
+        let collection = match cstr_to_string(collection) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error_err(e);
+                return std::ptr::null_mut();
+            }
+        };
+        let conflict_field = match cstr_to_string(conflict_field) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error_err(e);
+                return std::ptr::null_mut();
+            }
+        };
+        let doc_id = match cstr_to_string(doc_id) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error_err(e);
+                return std::ptr::null_mut();
+            }
+        };
+        let fields_doc = unsafe { &*fields };
+        let fields: Vec<(String, Value)> = fields_doc
+            .hako()
+            .fields
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.clone()))
+            .collect();
+
+        let engine = unsafe { &*engine };
+        match engine
+            .db
+            .upsert(&collection, &conflict_field, &doc_id, fields)
+        {
+            Ok(outcome) => {
+                let json = serde_json::json!({
+                    "id": outcome.doc_id,
+                    "inserted": outcome.inserted,
+                })
+                .to_string();
+                match CString::new(json) {
+                    Ok(c_str) => {
+                        clear_last_error();
+                        c_str.into_raw()
+                    }
+                    Err(_) => std::ptr::null_mut(),
+                }
+            }
+            Err(e) => {
+                set_last_error_err(e);
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
 // --- 1. INDEX MANAGEMENT ---
 
 /// Declare several secondary and composite indexes in one pass.

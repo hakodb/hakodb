@@ -9,6 +9,8 @@
 //! - serializable transaction get+put+commit throughput             [tx_get_put_commit]
 //! - planner-cache hit on identical queries                         [query_planner_cached]
 //! - composite (2-field) vs single-field secondary query           [query_composite_vs_eq]
+//! - the upsert by conflict target vs the hand-written read-then-write
+//!   [upsert_vs_manual/*]
 //!
 //! Run with `cargo bench --bench write_path`.
 //!
@@ -355,6 +357,106 @@ fn bench_query_composite_vs_eq(c: &mut Criterion) {
     cleanup("cmp");
 }
 
+// ---------------------------------------------------------------------------
+// 7. The upsert by conflict target vs the hand-written read-then-write.
+//    The engine's upsert resolves the conflict target (the index's ids -
+//    no document decode) and writes once; the SDK's own equivalent today
+//    is a query + a put/patch, and the query decodes the matched
+//    document. Same corpus, same fields, same work.
+// ---------------------------------------------------------------------------
+
+fn bench_upsert_vs_manual(c: &mut Criterion) {
+    let db = open_engine("upsert", DurabilityMode::Manual);
+    // The index first, so the writes populate it (no backfill window).
+    db.create_index("bench", "email").expect("idx email");
+    std::thread::sleep(Duration::from_millis(500));
+
+    let doc_of = |i: usize| -> HakoDoc {
+        let mut doc = HakoDoc::default();
+        doc.insert("email", Value::String(format!("user-{i}@example.com")));
+        doc.insert("name", Value::String(format!("name {i}")));
+        doc
+    };
+    db.write_batch({
+        let mut m = Vec::with_capacity(SMALL_N);
+        for i in 0..SMALL_N {
+            m.push(BatchMutation::Put {
+                collection: "bench".into(),
+                doc_id: format!("u_{i}"),
+                doc: doc_of(i),
+            });
+        }
+        m
+    })
+    .expect("seed");
+    std::thread::sleep(Duration::from_millis(500));
+
+    let mut group = c.benchmark_group("upsert_vs_manual");
+    group.throughput(Throughput::Elements(1));
+
+    let mut counter: usize = 0;
+    group.bench_function("engine_upsert", |b| {
+        b.iter(|| {
+            let i = counter % SMALL_N;
+            counter += 1;
+            db.upsert(
+                "bench",
+                "email",
+                &format!("u_{i}"),
+                vec![
+                    ("email".into(), Value::String(format!("user-{i}@example.com"))),
+                    ("name".into(), Value::String(format!("name {i}"))),
+                ],
+            )
+            .expect("upsert");
+        });
+    });
+
+    let mut counter: usize = 0;
+    group.bench_function("manual_read_then_write", |b| {
+        b.iter(|| {
+            let i = counter % SMALL_N;
+            counter += 1;
+            let email = Value::String(format!("user-{i}@example.com"));
+            let updates = vec![
+                ("email".into(), email.clone()),
+                ("name".into(), Value::String(format!("name {i}"))),
+            ];
+            // The hand-written equivalent: a query for the conflict target,
+            // then the patch (the matched document is updated).
+            let mut q = Query::new("bench");
+            q.filters.push(hakodb::query::filter::Filter {
+                field: "email".into(),
+                op: Operator::Eq,
+                value: email,
+            });
+            let ids: Vec<String> = db
+                .query(q)
+                .expect("q")
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            match ids.as_slice() {
+                [matched] => {
+                    db.patch("bench", matched, updates).expect("patch");
+                }
+                [] => {
+                    let mut doc = HakoDoc::default();
+                    for (name, value) in updates {
+                        doc.insert(name, value);
+                    }
+                    db.put("bench", &format!("u_{i}"), &doc).expect("put");
+                }
+                _ => panic!("the conflict target must identify one document"),
+            }
+        });
+    });
+
+    group.finish();
+    drop(db);
+    cleanup("upsert");
+}
+
 criterion_group!(
     name = benches;
     config = Criterion::default()
@@ -368,6 +470,7 @@ criterion_group!(
         bench_tx,
         bench_query_planner_cached,
         bench_query_composite_vs_eq,
+        bench_upsert_vs_manual,
 );
 
 criterion_main!(benches);

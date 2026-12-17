@@ -364,6 +364,16 @@ pub enum BatchMutation {
     },
 }
 
+/// The outcome of an upsert ([`Hako::upsert`]).
+#[derive(Debug, Clone)]
+pub struct UpsertOutcome {
+    /// The document's id - the **matched** document's id on the update
+    /// branch, the given id on the insert branch.
+    pub doc_id: String,
+    /// True when the document was **inserted**, false when it was updated.
+    pub inserted: bool,
+}
+
 /// Kind of change reported by a watch subscription.
 #[derive(Debug, Clone)]
 pub enum ChangeKind {
@@ -5757,6 +5767,107 @@ impl Hako {
         });
 
         Ok(data?.into_iter().next().unwrap_or_default()) 
+    }
+
+    /// Upsert by conflict target: write the document, or update the one
+    /// that holds the conflict target's value.
+    ///
+    /// The conflict target's value is the field's value in the written
+    /// document (the field must be among the `fields` - there is no second
+    /// value to keep in sync), and the target is a **top-level** field.
+    ///
+    /// * one match -> the fields are **merged** into the matched document
+    ///   (the patch semantics - the fields that are not named survive) and
+    ///   the matched document's id is kept;
+    /// * no match -> the document is **inserted** under the given id;
+    /// * more than one match -> an **error** (the conflict target does not
+    ///   identify a document - the collection needs a unique index);
+    /// * an id that is already taken while the conflict target does not
+    ///   match -> an **error** (the insert would otherwise **replace** that
+    ///   document - a silent overwrite).
+    ///
+    /// The **concurrency** is the engine's honest rule: the resolution is a
+    /// read-then-write, so without a unique index on the conflict field two
+    /// concurrent upserts of the same key can both insert. With the unique
+    /// index, the second one is refused by the admission gate.
+    ///
+    /// The call needs the collection's **query** access (the lookup) and its
+    /// **put** access (the write); the insert branch's id check reads the id.
+    pub fn upsert(
+        &self,
+        collection: &str,
+        conflict_field: &str,
+        doc_id: &str,
+        fields: Vec<(String, Value)>,
+    ) -> Result<UpsertOutcome> {
+        if conflict_field.contains('.') {
+            return Err(HakoError::InvalidInput(
+                "the conflict target must be a top-level field".into(),
+            ));
+        }
+        let conflict_value = fields
+            .iter()
+            .find(|(name, _)| name == conflict_field)
+            .map(|(_, value)| value.clone())
+            .ok_or_else(|| {
+                HakoError::InvalidInput(
+                    "the conflict target's field is not among the written fields".into(),
+                )
+            })?;
+
+        // The lookup: the documents whose conflict field holds the value.
+        // The index lane answers the ids without decoding the documents -
+        // but only while the index is **ready**: a backfill in flight would
+        // answer a partial match set, and a stale "no match" here would
+        // insert a **duplicate** (a silent wrong result). The generic path
+        // scans instead.
+        let mut query = crate::query::query::Query::new(collection);
+        query = query.where_eq(conflict_field, conflict_value);
+        let ids = if self.index_query_ready(collection) {
+            match self.matching_ids_from_index(&query) {
+                Some(ids) => ids,
+                None => self.query(query)?.into_iter().map(|(id, _)| id).collect(),
+            }
+        } else {
+            self.query(query)?.into_iter().map(|(id, _)| id).collect()
+        };
+
+        match ids.as_slice() {
+            // The conflict: the matched document is updated, and its id is
+            // kept - the id in the call names the **inserted** document.
+            [matched] => {
+                self.patch(collection, matched, fields)?;
+                Ok(UpsertOutcome {
+                    doc_id: matched.clone(),
+                    inserted: false,
+                })
+            }
+            // No conflict: the document is inserted under its id.
+            [] => {
+                // The id must be free: the insert would otherwise
+                // **replace** the document that holds the id - a silent
+                // overwrite of a document the conflict target never named.
+                if self.exists(collection, doc_id)? {
+                    return Err(HakoError::QueryError(
+                        "the document's id already exists and the conflict target does not match".into(),
+                    ));
+                }
+                let mut doc = HakoDoc::default();
+                for (name, value) in &fields {
+                    doc.insert(name, value.clone());
+                }
+                self.put_owned(collection, doc_id, doc)?;
+                Ok(UpsertOutcome {
+                    doc_id: doc_id.to_string(),
+                    inserted: true,
+                })
+            }
+            // The conflict target does not identify a document: the
+            // collection needs a unique index on the field.
+            _ => Err(HakoError::QueryError(
+                "the conflict target matches more than one document - the collection needs a unique index on the field".into(),
+            )),
+        }
     }
 
     pub fn delete_where(&self, query: crate::query::query::Query) -> Result<usize> {
