@@ -2,6 +2,82 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.26.2 - The HQL mutations and the transactions
+
+The **patch** release that carries the HQL **Phase 6**: the language could
+**read** (the Phases 2-5) but not **write**. This release ships the
+mutation commands and the transaction commands - the engine's own writes,
+the engine's own conflict detection, and no new engine machinery.
+
+**The commands**
+
+* `INSERT INTO <collection> ID <id> VALUES {<field>: <value>, ...}` -
+  the engine's `put`: the engine's insert always takes the document's id
+  (there is no id generation in the engine), so the language takes it
+  explicitly - the id may be a parameter (`ID $id`);
+* `UPDATE <collection> SET <field> = <value>, ... [WHERE ...]` - the
+  engine's `patch_where`;
+* `DELETE FROM <collection> [WHERE ...]` - the engine's `delete_where`
+  (the soft delete);
+* `BEGIN [TRANSACTION]` / `COMMIT` / `ROLLBACK` - the engine's
+  `SerializableTransaction`.
+
+**The rows**
+
+| command | the id | the columns |
+|---|---|---|
+| `INSERT` | the document's id | the inserted fields (the `VALUES`' members) |
+| `UPDATE` | empty | `updated` - an `Int`, the number of the patched documents |
+| `DELETE` | empty | `deleted` - an `Int`, the number of the deleted documents |
+| `BEGIN`/`COMMIT`/`ROLLBACK` | - | **no row** |
+
+A mutation that matched nothing answers `updated = 0` / `deleted = 0` -
+**not** an empty result.
+
+**The transactions**
+
+The transaction is the **engine's** `SerializableTransaction`: the reads
+inside it feed the read-set, the writes are buffered as mutations, and
+the `COMMIT` applies them with the engine's own conflict detection (a
+conflict is a runtime error, never a silent overwrite). There is **no**
+automatic retry - the caller retries the whole script.
+
+Two shapes, one code path: the **script** form (`Hako::hql(script,
+params)` - one call, the whole script) and the **session** form
+(`Hako::hql_session()` -> `HqlSession::execute` - the transaction holds
+**across the calls**, so a `BEGIN` in one call and a `COMMIT` in the next
+are one transaction). The session is what the FFI's `hk_hql_begin` wraps
+(v0.26.3).
+
+**The limits** (the engine's own semantics, each pinned by a test):
+
+* a **collection scan** inside a transaction does **not** register its
+  documents in the read-set - the engine has no scan read-set; the point
+  reads and the mutation targets do;
+* the transaction's reads do **not** see its own **buffered** writes
+  (there is no overlay): the writes land at the `COMMIT`.
+
+**The refusals** (loud, never a silent wrong answer): a mutation on
+`c/id` (the point read), a dotted assignment (`SET profile.city = ...` -
+the engine's patch sets a **top-level** field), a `COMMIT`/`ROLLBACK`
+without a `BEGIN`, and a second `BEGIN` in an open transaction.
+
+**The ABI does not move**: the generated `hakodb.h` is byte-identical
+(md5 `cd7c5b0b4674bc96c23f70c466a4f280`) - the phase adds no FFI symbol
+(the HQL entry points land in v0.26.3). The document format stays **v5**
+and the sync protocol does not change.
+
+**The evidence**
+
+The new suite (`tests/hql_mutations.rs`, 16 cases) is **differential**: the
+`INSERT`/`UPDATE`/`DELETE` answer the same documents the engine's own
+`put`/`patch_where`/`delete_where` touch (the counts, the patched fields,
+the soft delete's visibility), the transaction cases pin the commit, the
+rollback, the conflict and the refused shapes, and the limit case pins
+the no-overlay read. No lane applies - the harness has no HQL lane and the
+diff touches only the HQL module - so the measurement is the **rows**,
+not a timing.
+
 ### v0.26.1 - The graph and the vector commands, the nested collections, the FFI mirrors, five wrong-result fixes
 
 The **patch** release that carries the HQL **Phase 5** (the graph and the
