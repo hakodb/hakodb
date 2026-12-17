@@ -2,6 +2,70 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.26.3 - The HQL surface in the FFI, the docs and the JS SDK
+
+The **patch** release that carries the HQL **Phase 7**: the language was
+usable from Rust only (`hakodb::hql`) - this release ships the **C ABI**,
+the **SDK shape** and the **docs**.
+
+**The FFI**
+
+* the **seven** new symbols: `hk_hql_execute`, `hk_hql_begin`,
+  `hk_hql_execute_in`, `hk_hql_commit`, `hk_hql_rollback`, `hk_hql_free`
+  and `hk_hql_error_kind`;
+* the **JSON row shape**: one object per row - the document's key under
+  **`_id`** beside the output columns, in the **SELECT's order**. The key
+  rides under `_id` (HQL's reserved, underscore-prefixed namespace, next
+  to `_depth`/`_path`/`_score`) and **not** under `id`: the flat JSON has
+  one `id` slot, and a document's own `id` field is common - under `_id`
+  the two never collide. The shape is written **by hand** (a `serde_json`
+  map sorts the keys, and a sorted row would lose the order the Rust API
+  keeps);
+* the **parameters**: a JSON object (the named ones) or a JSON array (the
+  positional ones), converted with the engine's own `Value::from_json`
+  rules;
+* the **error class as a code**: `hk_hql_error_kind` - 1 = parse,
+  2 = plan, 3 = runtime - so an SDK never string-matches the message. It
+  is **separate** from the engine's `hk_error_last_kind` (the **engine**
+  classification, e.g. the retryable conflict of a failed commit);
+* **one implementation, not two**: the session's statement loop moved into
+  `hql::execute_script`, so the Rust `HqlSession::execute` and the FFI's
+  `hk_hql_execute_in` are the **same** loop and cannot drift;
+* a **transaction is a session**, not a statement: the session holds the
+  transaction state between the statements, so the commit carries the
+  engine's own conflict detection.
+
+**The docs**
+
+* `docs/hql-reference.md` - the language reference (the commands, the path
+  model, the projection, the WHERE, the expressions, the parameters, the
+  rows, the transactions, the errors, the limits, the performance notes);
+* `docs/hql-examples.md` - a runnable tour (the first query, the projection
+  pushdown, the expressions, the order/limit/cursor, the point read, the
+  nested path, the mutations, the transaction, the graph and the vector
+  commands, the errors, the limits).
+
+**The JS SDK** (the `hakojs` repo, its own PR and its own release):
+`client.hql(script, params?)`, `client.hqlSession()` and `HqlError` - the
+seven symbols bound in **both** backends (the Bun `dlopen` map and the
+koffi table, with `HK_HqlSession` declared opaque).
+
+**The ABI moves here**: the generated `hakodb.h` gains the seven symbols
+and the `HK_HqlSession` opaque type - the header's md5 goes from
+`cd7c5b0b4674bc96c23f70c466a4f280` to `de3a635fedc6897c3252020ec844d9e2`
+(the diff is **exactly** the new surface - no other line moves). The
+document format stays **v5** and the sync protocol does not change.
+
+**The evidence**
+
+The new suite (`tests/ffi_hql.rs`, 8 cases) pins the rows' JSON shape (the
+key first, the columns in the SELECT's order), the collision rule (a
+document's own `id` field keeps its name), the named and the positional
+parameters, the session's commit and rollback, the three error classes and
+the commit without a begin. No lane applies - the FFI is not on any lane's
+path and the harness has no HQL lane - so the measurement is the
+**structural** one: the header's diff plus the FFI tests.
+
 ### v0.26.2 - The HQL mutations and the transactions
 
 The **patch** release that carries the HQL **Phase 6**: the language could
