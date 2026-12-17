@@ -1460,7 +1460,11 @@ impl QueryPlanner {
     /// encoding the semantic compare would accept. Original first; order
     /// otherwise irrelevant (union dedups nothing â€” keys are type-tagged,
     /// so alternatives never collide).
-    fn numeric_alternatives(val: &Value) -> Vec<Value> {
+    ///
+    /// #701: the engine's index-only id lane (`matching_ids_from_index`)
+    /// probes the same closure - the shortcut's answer must be the
+    /// planner's answer, or a "no match" is a wrong answer.
+    pub(crate) fn numeric_alternatives(val: &Value) -> Vec<Value> {
         let mut out = vec![val.clone()];
         match val {
             Value::String(s) => {

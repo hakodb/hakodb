@@ -6056,14 +6056,35 @@ impl Hako {
             };
             let mut union: HashSet<Arc<str>> = HashSet::new();
             for value in values {
-                let encoded = crate::index::index_key::encode_scalar(&value);
-                // A field with **no** secondary index cannot be answered
-                // from the index: the lookup answers `None` (not an empty
-                // posting list), so the scan answers the shape (#584).
-                // An empty posting list is an answer - no document holds
-                // the value.
-                let ids = indexes.lookup_secondary(&query.collection, &filter.field, &encoded)?;
-                union.extend(ids);
+                // #701: the index's keys are **type-tagged** (an `Int(42)`
+                // and a `Float(42.0)` are different keys), but the compare
+                // joins the numeric types - so the probe must try every
+                // spelling the compare accepts (the planner's alternatives
+                // closure). And the index's flags must show the closure is
+                // **exhaustive** for this field (the planner's claim gate):
+                // otherwise the lookup answers a **partial** match set and
+                // its "no match" is a wrong answer - a missed update for a
+                // mutation, a **duplicate** for an upsert.
+                if !crate::query::planner::QueryPlanner::claim_exhaustive(
+                    &indexes,
+                    &query.collection,
+                    &filter.field,
+                    &value,
+                ) {
+                    return None;
+                }
+                for alternative in
+                    crate::query::planner::QueryPlanner::numeric_alternatives(&value)
+                {
+                    let encoded = crate::index::index_key::encode_scalar(&alternative);
+                    // A field with **no** secondary index cannot be answered
+                    // from the index: the lookup answers `None` (not an empty
+                    // posting list), so the scan answers the shape (#584).
+                    // An empty posting list is an answer - no document holds
+                    // the value.
+                    let ids = indexes.lookup_secondary(&query.collection, &filter.field, &encoded)?;
+                    union.extend(ids);
+                }
             }
             matched = Some(match matched {
                 None => union,

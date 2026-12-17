@@ -112,3 +112,39 @@ fn the_indexed_path_still_answers_from_the_index() {
     assert!(db.get("t", "c").expect("get").is_some());
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// #701: the index's keys are **type-tagged** (an `Int(42)` and a
+/// `Float(42.0)` are different keys), but the compare joins the numeric
+/// types - so a bound that spells the number differently must still find
+/// the document. The lane that probes only the bound's own key answers a
+/// **partial** match set, and its "no match" is a wrong answer: the
+/// mutation silently does not happen.
+#[test]
+fn the_cross_type_numeric_bound_finds_the_document() {
+    let d = dir("cross-type");
+    let db = open(&d);
+    db.create_index("t", "serial").expect("index");
+    let mut doc = HakoDoc::default();
+    doc.insert("serial", Value::Int(42));
+    db.put("t", "b", &doc).expect("put");
+    assert!(db.await_quiescent(Duration::from_secs(30)));
+
+    // The patch: the float spelling of the stored int.
+    let n = db
+        .patch_where(
+            Query::new("t").where_filter("serial", Operator::Eq, Value::Float(42.0)),
+            vec![("name".into(), Value::String("patched".into()))],
+        )
+        .expect("patch");
+    assert_eq!(n, 1, "the matching document must be patched");
+    let doc = db.get("t", "b").expect("get").expect("the document");
+    assert_eq!(doc.get("name"), Some(&Value::String("patched".into())));
+
+    // The delete: the same bound, the other lane.
+    let n = db
+        .delete_where(Query::new("t").where_filter("serial", Operator::Eq, Value::Float(42.0)))
+        .expect("delete");
+    assert_eq!(n, 1, "the matching document must be deleted");
+    assert!(db.get("t", "b").expect("get").is_none());
+    let _ = std::fs::remove_dir_all(&d);
+}

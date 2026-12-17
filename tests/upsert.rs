@@ -379,3 +379,82 @@ fn the_upsert_works_on_a_numeric_conflict_target() {
     let doc = db.get("things", "t1").expect("get").expect("the document");
     assert_eq!(doc.get_path("name").cloned(), Some(s("thing")));
 }
+
+/// #701: the conflict target's value may carry a **different numeric
+/// spelling** than the stored document (`Int(42)` stored, `Float(42.0)`
+/// written). The compare joins the numeric types, so the upsert must
+/// update the matched document - over the **index lane** too. The index's
+/// keys are type-tagged, so a lane that probes only the bound's own key
+/// answers "no match" and writes a **duplicate**.
+#[test]
+fn the_upsert_matches_the_cross_type_numeric_conflict_target() {
+    let db = open("cross-type");
+    db.create_index("things", "serial").expect("index");
+    let mut doc = HakoDoc::default();
+    doc.insert("serial", Value::Int(42));
+    db.put("things", "t1", &doc).expect("put");
+    assert!(
+        db.await_quiescent(std::time::Duration::from_secs(30)),
+        "the index is ready"
+    );
+
+    let outcome = db
+        .upsert(
+            "things",
+            "serial",
+            "t2",
+            fields(&[("serial", Value::Float(42.0)), ("name", s("thing"))]),
+        )
+        .expect("upsert");
+    assert!(!outcome.inserted, "the matched document is updated");
+    assert_eq!(outcome.doc_id, "t1");
+    let ids: Vec<String> = db
+        .query(Query::new("things"))
+        .expect("query")
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(ids.len(), 1, "no duplicate: {ids:?}");
+}
+
+/// #701: the index lane and the scan lane must answer the **same** - the
+/// upsert's answer may not depend on whether the conflict field carries an
+/// index.
+#[test]
+fn the_upsert_answers_the_same_over_the_index_and_the_scan_lane() {
+    let rows = fields(&[("serial", Value::Float(42.0)), ("name", s("thing"))]);
+
+    let indexed = open("cross-type-indexed");
+    indexed.create_index("things", "serial").expect("index");
+    let mut doc = HakoDoc::default();
+    doc.insert("serial", Value::Int(42));
+    indexed.put("things", "t1", &doc).expect("put");
+    assert!(indexed.await_quiescent(std::time::Duration::from_secs(30)));
+    let over_index = indexed
+        .upsert("things", "serial", "t2", rows.clone())
+        .expect("upsert");
+
+    let scan = open("cross-type-scan");
+    let mut doc = HakoDoc::default();
+    doc.insert("serial", Value::Int(42));
+    scan.put("things", "t1", &doc).expect("put");
+    let over_scan = scan
+        .upsert("things", "serial", "t2", rows.clone())
+        .expect("upsert");
+
+    assert_eq!(over_index.inserted, over_scan.inserted, "the same branch");
+    assert_eq!(over_index.doc_id, over_scan.doc_id, "the same document");
+    let indexed_ids: Vec<String> = indexed
+        .query(Query::new("things"))
+        .expect("query")
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let scan_ids: Vec<String> = scan
+        .query(Query::new("things"))
+        .expect("query")
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(indexed_ids, scan_ids, "the same documents");
+}
