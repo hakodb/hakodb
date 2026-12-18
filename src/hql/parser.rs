@@ -23,6 +23,14 @@ const FUNCTIONS: [&str; 9] = [
     "timestamp",
 ];
 
+/// The reserved member of the multi-row write forms - the document's
+/// **key**, not a stored field (#688).
+///
+/// The spelling is the uppercase `ID`: the identifiers are the engine's
+/// data and stay case-sensitive, so a document can keep a lowercase `id`
+/// field.
+const ID_MEMBER: &str = "ID";
+
 /// Parse a script into its statements. The `;` between the statements is
 /// required; the one at the end is optional.
 pub fn parse(script: &str) -> Result<Vec<Stmt>, HqlError> {
@@ -156,6 +164,9 @@ impl<'a> Parser<'a> {
         }
         if self.eat_keyword("UPSERT") {
             return Ok(Stmt::Upsert(self.upsert()?));
+        }
+        if self.eat_keyword("BATCH") {
+            return Ok(Stmt::Batch(self.batch()?));
         }
         if self.eat_keyword("BEGIN") {
             // `BEGIN TRANSACTION` - the keyword is optional (the study §3).
@@ -309,23 +320,57 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// An `INSERT` command - one document into a collection.
+    /// An `INSERT` command - the documents to write into a collection.
     ///
-    /// The spelling is `INSERT INTO c ID 'u1' VALUES {name: 'alice'}`: the
-    /// engine's insert always takes the document's id, so the language
-    /// takes it explicitly (the study §8).
+    /// The spellings: `INSERT INTO c ID 'u1' VALUES {name: 'alice'}` (one
+    /// document, the id explicit) and `INSERT INTO c VALUES {ID: 'u1',
+    /// name: 'alice'}, {ID: 'u2', name: 'bob'}` (many documents, each
+    /// carrying its id in the reserved `ID` member).
     fn insert(&mut self) -> Result<Insert, HqlError> {
         self.expect_keyword("INTO")?;
         let collection = self.collection_path()?;
-        self.expect_keyword("ID")?;
-        let doc_id = self.expression()?;
-        self.expect_keyword("VALUES")?;
-        let values = self.object_literal()?;
-        Ok(Insert {
-            collection,
-            doc_id,
-            values,
-        })
+        let mut rows = Vec::new();
+        if self.eat_keyword("ID") {
+            // The single-row form: the document's id is explicit.
+            let doc_id = self.expression()?;
+            self.expect_keyword("VALUES")?;
+            let values = self.object_literal()?;
+            rows.push(WriteRow {
+                doc_id: Some(doc_id),
+                values,
+            });
+        } else {
+            // The multi-row form: each object carries its id in the
+            // reserved `ID` member.
+            self.expect_keyword("VALUES")?;
+            loop {
+                rows.push(self.write_row()?);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+        }
+        Ok(Insert { collection, rows })
+    }
+
+    /// One row of the multi-row write forms - an object whose reserved
+    /// `ID` member is the document's **key**.
+    ///
+    /// The member is the key, not a stored field, so it is lifted out of
+    /// the object's fields. A row without it is refused by the lowering
+    /// (a plan error - the shape parses).
+    fn write_row(&mut self) -> Result<WriteRow, HqlError> {
+        let members = self.object_literal()?;
+        let mut doc_id = None;
+        let mut values = Vec::with_capacity(members.len());
+        for member in members {
+            if member.name == ID_MEMBER {
+                doc_id = Some(member.value);
+            } else {
+                values.push(member);
+            }
+        }
+        Ok(WriteRow { doc_id, values })
     }
 
     /// The object literal - `{name: value, ...}`.
@@ -389,27 +434,71 @@ impl<'a> Parser<'a> {
         Ok(Delete { collection, filter })
     }
 
-    /// An `UPSERT` command - insert the document, or update the one that
-    /// holds the conflict target's value.
+    /// An `UPSERT` command - the documents to write.
     ///
-    /// The spelling is `UPSERT INTO c ID 'u1' CONFLICT email VALUES
-    /// {email: 'a@b', name: 'alice'}`: the conflict target's value is the
-    /// field's value in the written document, so the field is in `VALUES`.
+    /// The spellings: `UPSERT INTO c ID 'u1' CONFLICT email VALUES
+    /// {email: 'a@b', name: 'alice'}` (one document) and `UPSERT INTO c
+    /// CONFLICT email VALUES {ID: 'u1', email: 'a@b'}, {ID: 'u2',
+    /// email: 'c@d'}` (many documents, each carrying its id in the
+    /// reserved `ID` member).
     fn upsert(&mut self) -> Result<Upsert, HqlError> {
         self.expect_keyword("INTO")?;
         let collection = self.collection_path()?;
-        self.expect_keyword("ID")?;
-        let doc_id = self.expression()?;
+        // The single-row form names the id before the conflict target; the
+        // multi-row form carries the ids in the objects' `ID` members.
+        let doc_id = if self.eat_keyword("ID") {
+            Some(self.expression()?)
+        } else {
+            None
+        };
         self.expect_keyword("CONFLICT")?;
         let conflict_field = self.path()?;
         self.expect_keyword("VALUES")?;
-        let values = self.object_literal()?;
+        let rows = match doc_id {
+            Some(doc_id) => vec![WriteRow {
+                doc_id: Some(doc_id),
+                values: self.object_literal()?,
+            }],
+            None => {
+                let mut rows = Vec::new();
+                loop {
+                    rows.push(self.write_row()?);
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                }
+                rows
+            }
+        };
         Ok(Upsert {
             collection,
-            doc_id,
             conflict_field,
-            values,
+            rows,
         })
+    }
+
+    /// A `BATCH` block - the statements' mutations in **one** engine batch.
+    ///
+    /// The spelling: `BATCH; <statement>; ...; END;` - the statements are
+    /// the write statements, and the block ends with `END`.
+    fn batch(&mut self) -> Result<Batch, HqlError> {
+        self.expect_sym(";")?;
+        let mut statements = Vec::new();
+        loop {
+            while self.eat_sym(";") {}
+            if self.at_keyword("END") {
+                self.pos += 1;
+                break;
+            }
+            if self.at_eof() {
+                return Err(self.error("a `BATCH` block needs an `END`"));
+            }
+            statements.push(self.statement()?);
+            if !self.eat_sym(";") && !self.at_keyword("END") {
+                return Err(self.error("two statements need a `;` between them"));
+            }
+        }
+        Ok(Batch { statements })
     }
 
     /// A `TRAVERSE` command - the reachable set over the query path.

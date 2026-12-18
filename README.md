@@ -101,7 +101,7 @@ See [`example/rust/basic`](example/rust/basic) for a complete runnable project.
 
 ## HQL (the command language)
 
-HQL is the **command language** over HakoDB's generic NoSQL API - a CQL/SQL-like surface for the select (with the **distinct**), the aggregate, the join, the mutation (insert, update, delete, upsert), the transaction, the graph and the vector commands. It is not a second query engine: every statement lowers to the engine's own calls, so the planner, the index selection, the residual filters, the cursor window and the ordering are the engine's.
+HQL is the **command language** over HakoDB's generic NoSQL API - a CQL/SQL-like surface for the select (with the **distinct**), the aggregate, the join, the mutation (insert, update, delete, upsert), the **write batch** (the `BATCH ... END` block and the inline multi-row form), the transaction, the graph and the vector commands. It is not a second query engine: every statement lowers to the engine's own calls, so the planner, the index selection, the residual filters, the cursor window and the ordering are the engine's.
 
 ```rust,ignore
 let rows = db.hql("SELECT name, age FROM users WHERE age >= $min ORDER BY age DESC LIMIT 10",

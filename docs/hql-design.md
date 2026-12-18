@@ -63,7 +63,7 @@ The EBNF. `?` = optional, `*` = zero or more, `|` = alternatives.
 ```ebnf
 script        = statement ( ";" statement )* ";"? ;
 
-statement     = select | insert | upsert | update | delete
+statement     = select | insert | upsert | update | delete | batch
               | begin | commit | rollback
               | traverse | match | near | hybrid ;
 
@@ -109,11 +109,13 @@ array_predicate = path "ANY" "OF" "(" literal_list ")"      (* array_contains_an
 filter_list   = filter ( "," filter )* ;
 filter        = path op literal ;
 
-insert        = "INSERT" "INTO" path "ID" literal "VALUES" object ;
-upsert        = "UPSERT" "INTO" path "ID" literal "CONFLICT" path "VALUES" object ;
+insert        = "INSERT" "INTO" path [ "ID" literal ] "VALUES" object ( "," object )* ;
+upsert        = "UPSERT" "INTO" path [ "ID" literal ] "CONFLICT" path "VALUES" object ( "," object )* ;
 update        = "UPDATE" path "SET" assignment ( "," assignment )* where_clause? ;
 assignment    = path "=" expression ;
 delete        = "DELETE" "FROM" path where_clause? ;
+
+batch         = "BATCH" ";" statement ( ";" statement )* "END" ;
 
 begin         = "BEGIN" [ "TRANSACTION" ] ;
 commit        = "COMMIT" ;
@@ -135,6 +137,14 @@ not a field), so the arrow form is **dropped**: the `MATCH` walks from
 the anchor and the path rides in the row (`_path`). The `HYBRID` names
 the vector field with the same `VECTOR` keyword it uses for the query
 vector (`HYBRID c TEXT f 'q' VECTOR g VECTOR [...] LIMIT k`).
+
+**The write batch's spellings (Phase 9).** The `INSERT`/`UPSERT` carry
+an **optional** `ID` clause: with it the statement is the **single-row**
+form (the id is explicit), without it the statement is the **multi-row**
+form (each object carries its id in the reserved `ID` member - the
+document's **key**, not a stored field). The `BATCH` block is
+`BATCH; <statement>; ...; END;` - the statements are the write
+statements, and the block ends with `END`.
 
 ### 3.1 The expressions
 
@@ -446,10 +456,13 @@ and the language that does not expose them is the poorer one.
 | `SELECT COUNT(*), SUM(x) FROM c [WHERE ...]` | `Hako::execute_aggregation(Query)` |
 | `SELECT dept, COUNT(*) FROM c GROUP BY dept` | `Hako::execute_grouped_aggregation(Query)` |
 | `JOIN a b ON a.f = b.g` | `Hako::join(Query, Join)` - the engine's **keyed** join |
-| `INSERT INTO c ID 'u1' VALUES {...}` | `Hako::put(c, "u1", doc)` - the engine's insert **always** takes the document id (there is no id generation in the engine), so the language takes it explicitly; the id may be a parameter (`ID $id`) |
-| `UPSERT INTO c ID 'u1' CONFLICT email VALUES {...}` | `Hako::query(Query)` (the conflict lookup) + `Hako::patch(c, id, updates)` (the update) / `Hako::put(c, "u1", doc)` (the insert) |
+| `INSERT INTO c ID 'u1' VALUES {...}` | `Hako::write_batch` (the engine's insert **always** takes the document id - there is no id generation in the engine), so the language takes it explicitly; the id may be a parameter (`ID $id`) |
+| `INSERT INTO c VALUES {ID: 'u1', ...}, {...}` | `Hako::write_batch` - **one** batch for the rows (the reserved `ID` member is the key, not a stored field) |
+| `UPSERT INTO c ID 'u1' CONFLICT email VALUES {...}` | `Hako::upsert(c, "email", "u1", fields)` - the engine's **upsert by conflict target** (#689) |
+| `UPSERT INTO c CONFLICT email VALUES {ID: 'u1', ...}, {...}` | `Hako::upsert_batch(c, "email", rows)` - **one** conflict resolution, **one** batch (#690) |
 | `UPDATE c SET a = 1 WHERE ...` | `Hako::patch_where(Query, updates)` |
 | `DELETE FROM c WHERE ...` | `Hako::delete_where(Query)` |
+| `BATCH; ...; END;` | `Hako::write_batch` - the block's statements' mutations in **one** batch (inside a transaction: the transaction's buffered mutations, #691) |
 | `BEGIN` / `COMMIT` / `ROLLBACK` | `Hako::begin_serializable_transaction()` + `tx.commit(&db)` (§9) |
 | `TRAVERSE FROM c/id [EDGE f] [VIA edges] [DEPTH n] [DIR outgoing\|incoming\|both] [WHERE ...] [ORDER BY ...] [LIMIT n]` | the traverse scan: the engine's own traverse filter (the one `QueryBuilder::where_traverse` builds) - the query path, so the WHERE/ORDER/LIMIT ride the engine's machinery |
 | `MATCH c/id [VIA edges] [DEPTH n] [LIMIT k]` | `Hako::find_paths(...)` (the node walk) |
@@ -595,11 +608,9 @@ a document, so the join is a **separate** command - not a `FROM` clause
   hash join and the reference join (the command reaches the **keyed** join
   only).
 
-**The `UPSERT` command (Phase 8).** The engine has **no**
-upsert-by-conflict-target call - `Hako::put` is insert-or-replace by id
-and `Hako::patch` creates the document when the id is missing - so the
-command is a **language** surface over the engine's own calls (the lookup
-is a query, the update is a patch, the insert is a put):
+**The `UPSERT` command (Phase 8).** The engine's **upsert by conflict
+target** (#689) is the call - the conflict lookup, the put and the patch
+are the engine's:
 
 * the **conflict target** is one **top-level** field, and its value is the
   field's value in the written document (SQL's `ON CONFLICT (col)` names a
@@ -628,6 +639,43 @@ is a query, the update is a patch, the insert is a put):
 * inside a transaction the **conflict lookup is a read**: it sees the
   committed state, not the transaction's own buffered writes (the engine's
   transaction has no overlay - §9).
+
+**The write batch (Phase 9).** The engine's batch write is generic
+(`Hako::write_batch` - atomic, the caller's order, the last operation for
+an id wins), so the language reaches it in **two** shapes - and it needs
+**no new engine capability** beyond the three the phase's engine issues
+shipped (#689 the upsert, #690 the batch upsert, #691 the batch that
+joins a transaction):
+
+* the **inline multi-row form** (`INSERT INTO c VALUES {ID: 'u1', ...},
+  {...}`) is the SQL style's `VALUES (...), (...)`: one **object** per row,
+  and the reserved **`ID`** member is the document's **key**, not a stored
+  field. The rows go in **one** engine call - one `write_batch` for the
+  insert, one conflict resolution + one batch for the upsert. The
+  single-row spelling keeps its form (`INSERT INTO c ID 'u1' VALUES
+  {...}`);
+* the **block** (`BATCH; <statement>; ...; END;`) is the NoSQL style's
+  write batch: the statements contribute their mutations to **one** engine
+  batch. The **atomicity** is the engine's (every row lands or none
+  does), the **ordering** is the statements' order, and the **reads
+  inside the block see the committed state** - the query-shaped
+  statements resolve their query before the batch is applied, and the
+  `UPSERT`'s conflict resolution is a read against the committed state, so
+  its branch (put or patch) is resolved there. The language says so, it
+  does not pretend: a block's own writes are **not** visible to the
+  block's own reads;
+* the **refusals**: a transaction command inside a block (the transaction
+  and the block are two batch shapes, not nested), a nested block, and a
+  read inside a block (it would not see the block's own writes);
+* a **block inside a transaction** is the transaction's buffered
+  mutations (`tx.write_batch`, #691): the commit applies them as one
+  batch, with the transaction's read-set and the engine's conflict
+  detection;
+* the **upsert's rule stays in one place**: the plain path delegates to
+  the engine's own upsert (`Hako::upsert` / `Hako::upsert_batch`), and the
+  transaction and the block paths use the engine's **resolution** (the
+  same rule, the mutations without the write) - so the language keeps no
+  second copy of the conflict rule.
 
 ---
 

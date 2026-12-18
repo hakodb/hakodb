@@ -15,6 +15,8 @@
 //!   and vs the plain batch                                 [upsert_batch_vs_rows/*]
 //! - the batch inside a transaction (one FFI call) vs the per-document
 //!   transaction writes                                      [tx_batch_vs_rows/*]
+//! - the HQL write batch: the block (one engine batch) vs the
+//!   per-statement script                                     [hql_batch_vs_statements/*]
 //!
 //! Run with `cargo bench --bench write_path`.
 //!
@@ -634,6 +636,80 @@ fn bench_tx_batch_vs_rows(c: &mut Criterion) {
     cleanup("tx_batch");
 }
 
+// ---------------------------------------------------------------------------
+// 10. The HQL write batch (#688): the block (one engine batch) vs the
+//     per-statement script (one engine batch per statement) - the same
+//     documents, the same script's work, one batch against many.
+//
+//     The scripts are rebuilt per iteration (fresh ids - the bulk-load
+//     case the phase targets), so the build cost rides in both paths.
+// ---------------------------------------------------------------------------
+
+fn bench_hql_batch_vs_statements(c: &mut Criterion) {
+    use hakodb::hql::HqlParams;
+
+    let db = open_engine("hql_batch", DurabilityMode::Manual);
+
+    // The two scripts: the same 1000 documents - the block's one engine
+    // batch against the per-statement script's 1000 batches.
+    let script_of = |block: bool| -> String {
+        let mut script = String::with_capacity(SMALL_N * 64);
+        if block {
+            script.push_str("BATCH;\n");
+        }
+        for i in 0..SMALL_N {
+            script.push_str(&format!(
+                "INSERT INTO bench ID 'u_{i}' VALUES {{name: 'name {i}', score: 0.5}};\n"
+            ));
+        }
+        if block {
+            script.push_str("END;\n");
+        }
+        script
+    };
+
+    let mut group = c.benchmark_group("hql_batch_vs_statements");
+    group.throughput(Throughput::Elements(SMALL_N as u64));
+
+    let mut counter = 0usize;
+    group.bench_function("hql_batch_block", |b| {
+        b.iter(|| {
+            let script = script_of(true);
+            counter += 1;
+            db.hql(&script, &HqlParams::new()).expect("hql");
+        });
+    });
+
+    let mut counter = 0usize;
+    group.bench_function("hql_per_statement", |b| {
+        b.iter(|| {
+            let script = script_of(false);
+            counter += 1;
+            db.hql(&script, &HqlParams::new()).expect("hql");
+        });
+    });
+
+    // The language's own cost - the parse and the lowering of the same
+    // statements, without the write. It rides in both paths, so the
+    // difference between the two above is the engine's per-batch
+    // overhead (the block's one batch against the script's 1000).
+    let mut counter = 0usize;
+    group.bench_function("hql_parse_lower", |b| {
+        b.iter(|| {
+            let script = script_of(false);
+            counter += 1;
+            let statements = hakodb::hql::parse(&script).expect("parse");
+            for statement in &statements {
+                hakodb::hql::lower(statement, &HqlParams::new()).expect("lower");
+            }
+        });
+    });
+
+    group.finish();
+    drop(db);
+    cleanup("hql_batch");
+}
+
 criterion_group!(
     name = benches;
     config = Criterion::default()
@@ -650,6 +726,7 @@ criterion_group!(
         bench_upsert_vs_manual,
         bench_upsert_batch_vs_rows,
         bench_tx_batch_vs_rows,
+        bench_hql_batch_vs_statements,
 );
 
 criterion_main!(benches);

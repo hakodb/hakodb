@@ -52,8 +52,10 @@ pub enum Command {
     Update(UpdatePlan),
     /// A `DELETE` - the matching documents.
     Delete(DeletePlan),
-    /// An `UPSERT` - the document to write and the conflict target.
+    /// An `UPSERT` - the documents to write and the conflict target.
     Upsert(UpsertPlan),
+    /// A `BATCH` block - the statements' mutations in one engine batch.
+    Batch(BatchPlan),
     /// A `BEGIN` - the transaction starts.
     Begin,
     /// A `COMMIT` - the transaction's mutations are applied.
@@ -104,11 +106,18 @@ pub struct JoinPlan {
     pub join: crate::query::join::Join,
 }
 
-/// The plan of an `INSERT` - the document to write.
+/// The plan of an `INSERT` - the documents to write.
 #[derive(Debug, Clone)]
 pub struct InsertPlan {
     /// The collection to write into.
     pub collection: String,
+    /// The documents - the id and the fields, per row.
+    pub rows: Vec<WriteRowPlan>,
+}
+
+/// One row of a write plan - the document's id and its fields.
+#[derive(Debug, Clone)]
+pub struct WriteRowPlan {
     /// The document's id.
     pub doc_id: String,
     /// The document's fields - the object's members.
@@ -131,7 +140,7 @@ pub struct DeletePlan {
     pub collection: String,
 }
 
-/// The plan of an `UPSERT` - the document to write and the conflict target.
+/// The plan of an `UPSERT` - the documents to write and the conflict target.
 ///
 /// The conflict target's value is the field's value in the written
 /// document, so the lookup is the engine's own query on that field.
@@ -139,15 +148,23 @@ pub struct DeletePlan {
 pub struct UpsertPlan {
     /// The collection to write into.
     pub collection: String,
-    /// The document's id - used when the document is **inserted**.
-    pub doc_id: String,
     /// The conflict target - the **top-level** field that decides whether
-    /// the document is inserted or updated.
+    /// a document is inserted or updated.
     pub conflict_field: String,
-    /// The conflict target's value - the field's value in the document.
-    pub conflict_value: Value,
-    /// The document's fields - the object's members.
-    pub fields: Vec<(String, Value)>,
+    /// The documents - the id and the fields, per row.
+    pub rows: Vec<WriteRowPlan>,
+}
+
+/// The plan of a `BATCH` block - the statements' mutations in one engine
+/// batch.
+///
+/// The statements are the **lowered** forms: the query-shaped statements
+/// need their query (the resolution is a read, before the batch is
+/// applied), so the plan carries the whole lowered statement.
+#[derive(Debug, Clone)]
+pub struct BatchPlan {
+    /// The block's statements - the write statements, in order.
+    pub statements: Vec<Lowered>,
 }
 
 /// The plan of a `MATCH` - the node walk.
@@ -232,6 +249,7 @@ pub fn lower(stmt: &Stmt, params: &HqlParams) -> Result<Lowered, HqlError> {
         Stmt::Update(update) => lower_update(update, params),
         Stmt::Delete(delete) => lower_delete(delete, params),
         Stmt::Upsert(upsert) => lower_upsert(upsert, params),
+        Stmt::Batch(batch) => lower_batch(batch, params),
         Stmt::Begin => Ok(transaction_command(Command::Begin)),
         Stmt::Commit => Ok(transaction_command(Command::Commit)),
         Stmt::Rollback => Ok(transaction_command(Command::Rollback)),
@@ -251,16 +269,12 @@ fn transaction_command(command: Command) -> Lowered {
     }
 }
 
-/// Lower an `INSERT` - the document to write.
+/// Lower an `INSERT` - the documents to write.
 fn lower_insert(insert: &Insert, params: &HqlParams) -> Result<Lowered, HqlError> {
     let collection = lower_mutation_target(&insert.collection)?;
-    let doc_id = match lower_value(&insert.doc_id, params)? {
-        Value::String(text) => text,
-        _ => return Err(plan_error("the document's id is a string")),
-    };
-    let mut fields = Vec::with_capacity(insert.values.len());
-    for member in &insert.values {
-        fields.push((member.name.clone(), lower_value(&member.value, params)?));
+    let mut rows = Vec::with_capacity(insert.rows.len());
+    for row in &insert.rows {
+        rows.push(lower_write_row(row, params)?);
     }
     Ok(Lowered {
         query: Query::new(&collection),
@@ -269,12 +283,29 @@ fn lower_insert(insert: &Insert, params: &HqlParams) -> Result<Lowered, HqlError
             all: true,
             columns: Vec::new(),
         },
-        command: Command::Insert(InsertPlan {
-            collection,
-            doc_id,
-            fields,
-        }),
+        command: Command::Insert(InsertPlan { collection, rows }),
     })
+}
+
+/// Lower one write row - the document's id and its fields.
+fn lower_write_row(row: &WriteRow, params: &HqlParams) -> Result<WriteRowPlan, HqlError> {
+    let doc_id = match &row.doc_id {
+        Some(expr) => match lower_value(expr, params)? {
+            Value::String(text) => text,
+            _ => return Err(plan_error("the document's id is a string")),
+        },
+        // The multi-row form's object without the reserved `ID` member.
+        None => {
+            return Err(plan_error(
+                "each row needs the reserved `ID` member - the document's key",
+            ))
+        }
+    };
+    let mut fields = Vec::with_capacity(row.values.len());
+    for member in &row.values {
+        fields.push((member.name.clone(), lower_value(&member.value, params)?));
+    }
+    Ok(WriteRowPlan { doc_id, fields })
 }
 
 /// Lower an `UPDATE` - the fields to set, over the matching documents.
@@ -327,31 +358,25 @@ fn lower_delete(delete: &Delete, params: &HqlParams) -> Result<Lowered, HqlError
     })
 }
 
-/// Lower an `UPSERT` - the document to write and the conflict target.
+/// Lower an `UPSERT` - the documents to write and the conflict target.
 fn lower_upsert(upsert: &Upsert, params: &HqlParams) -> Result<Lowered, HqlError> {
     let collection = lower_mutation_target(&upsert.collection)?;
-    let doc_id = match lower_value(&upsert.doc_id, params)? {
-        Value::String(text) => text,
-        _ => return Err(plan_error("the document's id is a string")),
-    };
     // The conflict target is a **top-level** field: the engine's filter
     // reads the top-level fields, and the unique index's fields are
     // top-level too.
     if upsert.conflict_field.contains('.') {
         return Err(plan_error("the conflict target must be a top-level field"));
     }
-    let mut fields = Vec::with_capacity(upsert.values.len());
-    for member in &upsert.values {
-        fields.push((member.name.clone(), lower_value(&member.value, params)?));
+    let mut rows = Vec::with_capacity(upsert.rows.len());
+    for row in &upsert.rows {
+        let plan = lower_write_row(row, params)?;
+        // The conflict target's value is the field's value in the written
+        // document, so the field must be among the row's fields.
+        if !plan.fields.iter().any(|(name, _)| *name == upsert.conflict_field) {
+            return Err(plan_error("the conflict target's field must be in `VALUES`"));
+        }
+        rows.push(plan);
     }
-    // The conflict target's value is the field's value in the document.
-    let conflict_value = fields
-        .iter()
-        .find(|(name, _)| *name == upsert.conflict_field)
-        .map(|(_, value)| value.clone())
-        .ok_or_else(|| {
-            plan_error("the conflict target's field must be in `VALUES`")
-        })?;
     Ok(Lowered {
         query: Query::new(&collection),
         point_read: None,
@@ -361,11 +386,45 @@ fn lower_upsert(upsert: &Upsert, params: &HqlParams) -> Result<Lowered, HqlError
         },
         command: Command::Upsert(UpsertPlan {
             collection,
-            doc_id,
             conflict_field: upsert.conflict_field.clone(),
-            conflict_value,
-            fields,
+            rows,
         }),
+    })
+}
+
+/// Lower a `BATCH` block - the statements' mutations in one engine batch.
+///
+/// The block carries the **write** statements only: a read inside a block
+/// would not see the block's own writes, so it is refused rather than
+/// answer a stale row. A transaction command inside a block is refused
+/// too - the transaction and the block are two batch shapes, not nested.
+fn lower_batch(batch: &Batch, params: &HqlParams) -> Result<Lowered, HqlError> {
+    let mut statements = Vec::with_capacity(batch.statements.len());
+    for statement in &batch.statements {
+        let lowered = lower(statement, params)?;
+        match &lowered.command {
+            Command::Insert(_)
+            | Command::Update(_)
+            | Command::Delete(_)
+            | Command::Upsert(_) => {}
+            Command::Begin | Command::Commit | Command::Rollback => {
+                return Err(plan_error(
+                    "a transaction command cannot run inside a `BATCH` block",
+                ))
+            }
+            Command::Batch(_) => return Err(plan_error("a `BATCH` block cannot nest")),
+            _ => return Err(plan_error("a `BATCH` block carries write statements only")),
+        }
+        statements.push(lowered);
+    }
+    Ok(Lowered {
+        query: Query::new(""),
+        point_read: None,
+        projection: ProjectionPlan {
+            all: true,
+            columns: Vec::new(),
+        },
+        command: Command::Batch(BatchPlan { statements }),
     })
 }
 

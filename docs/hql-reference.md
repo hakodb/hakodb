@@ -16,6 +16,8 @@ reference**.
 - [The WHERE](#the-where)
 - [The aggregates and the groups](#the-aggregates-and-the-groups)
 - [The join](#the-join)
+- [The upsert](#the-upsert)
+- [The write batch](#the-write-batch)
 - [The expressions and the functions](#the-expressions-and-the-functions)
 - [The parameters](#the-parameters)
 - [The rows](#the-rows)
@@ -77,9 +79,12 @@ JOIN <outer collection> <inner collection> ON <outer field> = <inner field>
   [LIMIT <n>] [OFFSET <n>]
 
 INSERT INTO <collection> ID <id> VALUES {<field>: <value>, ...}
+INSERT INTO <collection> VALUES {ID: <id>, <field>: <value>, ...}, {ID: <id>, ...}, ...
 UPSERT INTO <collection> ID <id> CONFLICT <field> VALUES {<field>: <value>, ...}
+UPSERT INTO <collection> CONFLICT <field> VALUES {ID: <id>, <field>: <value>, ...}, {ID: <id>, ...}, ...
 UPDATE <collection> SET <field> = <value>, ... [WHERE <boolean>]
 DELETE FROM <collection> [WHERE <boolean>]
+BATCH; <statement>; ...; END;
 BEGIN [TRANSACTION] | COMMIT | ROLLBACK
 
 TRAVERSE FROM <collection>/<id> [EDGE <field>] [VIA <edges>] [DEPTH <n>]
@@ -103,10 +108,13 @@ rows of its statements, in order.
 | `SELECT COUNT(*), SUM(x) FROM c` | `Hako::execute_aggregation(Query)` |
 | `SELECT dept, COUNT(*) FROM c GROUP BY dept` | `Hako::execute_grouped_aggregation(Query)` |
 | `JOIN a b ON a.f = b.g` | `Hako::join(Query, Join)` (the keyed join) |
-| `INSERT INTO c ID 'u1' VALUES {...}` | `Hako::put(c, "u1", doc)` |
-| `UPSERT INTO c ID 'u1' CONFLICT email VALUES {...}` | `Hako::query` (the conflict lookup) + `Hako::patch` (the update) / `Hako::put` (the insert) |
+| `INSERT INTO c ID 'u1' VALUES {...}` | `Hako::write_batch` (the engine's insert - the id is explicit; the id may be a parameter, `ID $id`) |
+| `INSERT INTO c VALUES {ID: 'u1', ...}, {...}` | `Hako::write_batch` - **one** batch for the rows |
+| `UPSERT INTO c ID 'u1' CONFLICT email VALUES {...}` | `Hako::upsert` (the engine's upsert by conflict target) |
+| `UPSERT INTO c CONFLICT email VALUES {ID: 'u1', ...}, {...}` | `Hako::upsert_batch` - **one** conflict resolution, **one** batch |
 | `UPDATE c SET a = 1 WHERE ...` | `Hako::patch_where(Query, updates)` |
 | `DELETE FROM c WHERE ...` | `Hako::delete_where(Query)` (the soft delete) |
+| `BATCH; ...; END;` | `Hako::write_batch` - the block's statements' mutations in **one** batch |
 | `BEGIN` / `COMMIT` / `ROLLBACK` | `Hako::begin_serializable_transaction()` + `tx.commit(&db)` |
 | `TRAVERSE` | the traverse scan (the query path) |
 | `MATCH` | `Hako::find_paths(...)` (the node walk) |
@@ -398,6 +406,68 @@ written fields + `upserted` (`inserted` or `updated`).
 **Not in the command yet:** a multi-field conflict target, an
 `ON CONFLICT DO NOTHING` variant, an id generation (the engine has none -
 the id is explicit, like the `INSERT`'s).
+
+---
+
+## The write batch
+
+The engine's batch write is generic (`Hako::write_batch` - atomic, all the
+mutations land or none does), and HQL reaches it in **two** shapes.
+
+### The inline multi-row form
+
+The SQL style's `VALUES (...), (...)`: one **object** per row, and the
+reserved **`ID`** member is the document's **key** (a string) - not a
+stored field.
+
+```sql
+INSERT INTO users VALUES {ID: 'u1', name: 'alice'}, {ID: 'u2', name: 'bob'};
+UPSERT INTO users CONFLICT email VALUES {ID: 'u1', email: 'a@b'}, {ID: 'u2', email: 'c@d'};
+```
+
+* the rows go in **one** engine call - one `write_batch` for the insert,
+  one conflict resolution + one batch for the upsert;
+* the `ID` member is the uppercase spelling: the identifiers are the
+  engine's data and stay case-sensitive, so a document can keep a
+  lowercase `id` **field**;
+* the upsert's rows are decided **together**: the rows that share a
+  conflict value land in **one** document (the first row's id; the last
+  row's fields win) - the engine's batch upsert's rule;
+* the single-row spelling keeps its form (`INSERT INTO c ID 'u1' VALUES
+  {...}`).
+
+### The block
+
+The NoSQL style's write batch: the statements contribute their mutations
+to **one** engine batch.
+
+```sql
+BATCH;
+  INSERT INTO users ID 'u1' VALUES {name: 'alice'};
+  UPDATE users SET age = 31 WHERE dept = 'eng';
+  DELETE FROM users WHERE age < 18;
+  UPSERT INTO users ID 'u9' CONFLICT email VALUES {email: 'a@b', name: 'alice2'};
+END;
+```
+
+* the **atomicity** is the engine's: the block's mutations go in **one**
+  `write_batch` - every row lands or none does;
+* the **ordering** is the statements' order (the engine's batch applies
+  the caller's order - the **last** operation for an id wins);
+* the **reads inside the block see the committed state**: the query-shaped
+  statements resolve their query **before** the batch is applied, and the
+  `UPSERT`'s conflict resolution is a read against the committed state, so
+  its branch (put or patch) is resolved there. A block's own writes are
+  **not** visible to the block's own reads;
+* the **rows** are the statements' rows, in order (the `INSERT`'s row, the
+  `UPDATE`'s `updated` count, the `DELETE`'s `deleted` count, the
+  `UPSERT`'s row);
+* a **transaction command inside a block is refused** (`BEGIN`, `COMMIT`,
+  `ROLLBACK`), a **nested block is refused**, and a **read inside a block
+  is refused** (it would not see the block's own writes);
+* a **block inside a transaction** is the transaction's buffered
+  mutations: the commit applies them as one batch, with the transaction's
+  read-set and the engine's conflict detection.
 
 ---
 

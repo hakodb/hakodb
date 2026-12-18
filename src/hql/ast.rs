@@ -21,6 +21,8 @@ pub enum Stmt {
     /// An `UPSERT` command - insert the document, or update the one that
     /// holds the conflict target's value.
     Upsert(Upsert),
+    /// A `BATCH` block - the statements' mutations in **one** engine batch.
+    Batch(Batch),
     /// A `BEGIN` command - the transaction starts.
     Begin,
     /// A `COMMIT` command - the transaction's mutations are applied.
@@ -64,18 +66,32 @@ pub struct Join {
     pub offset: Option<usize>,
 }
 
-/// An `INSERT` command - one document into a collection.
+/// An `INSERT` command - the documents to write into a collection.
 ///
 /// The engine's insert always takes the document's id (there is no id
 /// generation in the engine's API), so the language takes it explicitly -
-/// a literal or a parameter.
+/// a literal or a parameter. The **single-row** spelling is
+/// `INSERT INTO c ID 'u1' VALUES {...}`; the **multi-row** spelling is
+/// `INSERT INTO c VALUES {ID: 'u1', ...}, {ID: 'u2', ...}` (the reserved
+/// `ID` member is the key, not a stored field).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Insert {
     /// The collection to write into.
     pub collection: CollectionPath,
-    /// The document's id - a constant (a literal or a parameter).
-    pub doc_id: Expr,
-    /// The document's fields - the object's members.
+    /// The documents to write - one per row.
+    pub rows: Vec<WriteRow>,
+}
+
+/// One row of a write statement - a document to write.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WriteRow {
+    /// The document's id - a constant (a literal or a parameter). The
+    /// single-row form names it explicitly; the multi-row form carries it
+    /// in the object's reserved `ID` member. `None` when the multi-row
+    /// form's object does not carry the member - the lowering refuses it.
+    pub doc_id: Option<Expr>,
+    /// The document's fields - the object's members. The reserved `ID`
+    /// member is the document's **key**, so it is not a field.
     pub values: Vec<ObjectMember>,
 }
 
@@ -121,22 +137,27 @@ pub struct Delete {
 /// An `UPSERT` command - insert the document, or update the one that
 /// holds the **conflict target**'s value.
 ///
-/// The engine has no upsert-by-conflict-target call, so the command is a
-/// **language** surface over the engine's own calls (the lookup is a
-/// query, the update is a patch, the insert is a put).
+/// The engine's upsert resolves the conflict target and writes the
+/// document (the engine's `Hako::upsert`), so the command names the
+/// **target** and the documents to write.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Upsert {
     /// The collection to write into.
     pub collection: CollectionPath,
-    /// The document's id - a constant (a literal or a parameter). It is
-    /// used when the document is **inserted**; the conflict branch keeps
-    /// the matched document's id.
-    pub doc_id: Expr,
     /// The conflict target - a **top-level** field.
     pub conflict_field: String,
-    /// The document's fields - the object's members. The conflict target's
-    /// field must be among them: its value is the conflict target's value.
-    pub values: Vec<ObjectMember>,
+    /// The documents to write - one per row.
+    pub rows: Vec<WriteRow>,
+}
+
+/// A `BATCH` block - the statements' mutations in **one** engine batch.
+///
+/// The block is the NoSQL style's write batch: the statements contribute
+/// their mutations to one engine call, so the whole block is atomic.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Batch {
+    /// The block's statements - the write statements, in order.
+    pub statements: Vec<Stmt>,
 }
 
 /// A `TRAVERSE` command - the reachable set over the query path.
