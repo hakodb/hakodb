@@ -832,6 +832,65 @@ fn transaction_get_put_commit() {
 }
 
 #[test]
+fn transaction_write_batch_commits_the_whole_batch() {
+    let dir = temp_dir("tx_batch");
+    let path = cs(dir.to_str().unwrap());
+    let engine = unsafe { hk_engine_open(path.as_ptr()) };
+
+    let coll = cs("bench");
+    unsafe {
+        let seed = hk_doc_new();
+        hk_doc_insert_int(seed, cs("counter").as_ptr(), 1);
+        let batch = hk_batch_new();
+        hk_batch_set(batch, coll.as_ptr(), cs("old").as_ptr(), seed);
+        assert_eq!(hk_batch_commit(engine, batch), 0);
+    }
+
+    // #691: the batch inside a transaction - one FFI call, the commit
+    // applies it with the transaction's read-set and conflict detection.
+    #[cfg_attr(windows, link(name = "hakodb.dll", kind = "dylib"))]
+    #[cfg_attr(not(windows), link(name = "hakodb", kind = "dylib"))]
+    extern "C" {
+        fn hk_transaction_begin(engine: *mut HK_Engine) -> *mut HK_Transaction;
+        fn hk_transaction_write_batch(engine: *mut HK_Engine, tx: *mut HK_Transaction, batch: *mut HK_Batch) -> c_int;
+        fn hk_transaction_commit(engine: *mut HK_Engine, tx: *mut HK_Transaction) -> c_int;
+        fn hk_batch_free(batch: *mut HK_Batch);
+        fn hk_batch_patch(batch: *mut HK_Batch, collection: *const c_char, doc_id: *const c_char, updates_json: *const c_char) -> c_int;
+    }
+
+    unsafe {
+        // The batch: a put and a patch, built with the batch symbols.
+        let batch = hk_batch_new();
+        assert_eq!(
+            hk_batch_set_json(batch, coll.as_ptr(), cs("new").as_ptr(), cs(r#"{"counter":7}"#).as_ptr()),
+            0
+        );
+        assert_eq!(
+            hk_batch_patch(batch, coll.as_ptr(), cs("old").as_ptr(), cs(r#"{"counter":9}"#).as_ptr()),
+            0
+        );
+        let tx = hk_transaction_begin(engine);
+        assert!(!tx.is_null(), "tx_begin null");
+        assert_eq!(hk_transaction_write_batch(engine, tx, batch), 0);
+        assert_eq!(hk_transaction_commit(engine, tx), 0);
+        hk_batch_free(batch);
+    }
+
+    let after = unsafe { hk_engine_get(engine, coll.as_ptr(), cs("new").as_ptr()) };
+    let json = read_cstr(unsafe { hk_doc_to_json(after) });
+    assert!(json.contains("7"), "the batch's put should land, got {json}");
+    unsafe { hk_doc_free(after) };
+
+    let after = unsafe { hk_engine_get(engine, coll.as_ptr(), cs("old").as_ptr()) };
+    let json = read_cstr(unsafe { hk_doc_to_json(after) });
+    assert!(json.contains("9"), "the batch's patch should land, got {json}");
+    unsafe { hk_doc_free(after) };
+
+    unsafe { hk_engine_free(engine); }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn result_set_free_is_idempotent_safe() {
     // Calling hk_result_set_free twice on the same pointer must not crash.
     // The slab-alloc path in v0.7.2 made this safer (Vec drops in place)
