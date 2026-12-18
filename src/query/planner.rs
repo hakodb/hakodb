@@ -1454,13 +1454,66 @@ impl QueryPlanner {
                 .any(|f| check(&f.field, &f.op, &f.value))
     }
 
+    /// #701: can this bound match a key of a type the index holds besides
+    /// its own?
+    ///
+    /// The alternatives closure ([`Self::numeric_alternatives`])
+    /// enumerates every spelling the compare accepts, but a spelling the
+    /// index **cannot hold** (the census says the field carries no key of
+    /// that type) contributes nothing: its probe finds an empty posting
+    /// list. So a bound that cannot bridge to a type the index holds needs
+    /// **no closure** - its own key is the whole match set.
+    ///
+    /// The census is the index's own flags - the same ones
+    /// [`Self::claim_exhaustive`] reads - so the index-only id lane's
+    /// answer stays the planner's answer (the lane must not answer "no
+    /// match" where the planner answers a match).
+    pub(crate) fn bound_bridges_to_held_keys(
+        sec: Option<&crate::index::secondary_index::SecondaryIndex>,
+        value: &Value,
+    ) -> bool {
+        let Some(sec) = sec else {
+            // No secondary index: the lookup answers `None` anyway (#584) -
+            // the scan answers the shape.
+            return false;
+        };
+        match value {
+            // A String bridges to the numeric rows (the compare parses
+            // it), to the Bool rows (a bool-like String) and to the blob
+            // rows (#567).
+            Value::String(_) => {
+                sec.has_int_key()
+                    || sec.has_float_key()
+                    || sec.has_bool_key()
+                    || sec.has_blob_key()
+            }
+            // An Int bridges to the Float rows, the Bool rows (as 0/1)
+            // and the numeric String rows.
+            Value::Int(_) => {
+                sec.has_float_key() || sec.has_bool_key() || sec.has_numeric_string()
+            }
+            // A Float bridges to the Int rows and the numeric String rows.
+            Value::Float(_) => sec.has_int_key() || sec.has_numeric_string(),
+            // A Bool bridges to the Int(0/1) rows.
+            Value::Bool(_) => sec.has_bridge_int_key(),
+            // A Binary bridges to the blob rows (#567).
+            Value::Binary(_) => sec.has_blob_key(),
+            // The rest bridge to nothing.
+            _ => false,
+        }
+    }
+
     /// Cross-type Eq alternatives (mirrors compare_values numeric arms):
     /// the stored side may carry the number as a String (legacy imports,
     /// CSV seeds) or float, so an exact-key index probe must try every
     /// encoding the semantic compare would accept. Original first; order
     /// otherwise irrelevant (union dedups nothing â€” keys are type-tagged,
     /// so alternatives never collide).
-    fn numeric_alternatives(val: &Value) -> Vec<Value> {
+    ///
+    /// #701: the engine's index-only id lane (`matching_ids_from_index`)
+    /// probes the same closure - the shortcut's answer must be the
+    /// planner's answer, or a "no match" is a wrong answer.
+    pub(crate) fn numeric_alternatives(val: &Value) -> Vec<Value> {
         let mut out = vec![val.clone()];
         match val {
             Value::String(s) => {
