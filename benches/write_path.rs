@@ -11,6 +11,8 @@
 //! - composite (2-field) vs single-field secondary query           [query_composite_vs_eq]
 //! - the upsert by conflict target vs the hand-written read-then-write
 //!   [upsert_vs_manual/*]
+//! - the batch upsert (one resolution, one batch) vs the per-row upserts
+//!   and vs the plain batch                                 [upsert_batch_vs_rows/*]
 //!
 //! Run with `cargo bench --bench write_path`.
 //!
@@ -457,6 +459,95 @@ fn bench_upsert_vs_manual(c: &mut Criterion) {
     cleanup("upsert");
 }
 
+// ---------------------------------------------------------------------------
+// 8. The batch upsert: one resolution, one batch vs the per-row upserts and
+//    vs the plain batch (no conflict resolution at all). Same corpus, same
+//    documents, same fields.
+// ---------------------------------------------------------------------------
+
+fn bench_upsert_batch_vs_rows(c: &mut Criterion) {
+    let db = open_engine("upsert_batch", DurabilityMode::Manual);
+    db.create_index("bench", "email").expect("idx email");
+    std::thread::sleep(Duration::from_millis(500));
+
+    let doc_of = |i: usize| -> HakoDoc {
+        let mut doc = HakoDoc::default();
+        doc.insert("email", Value::String(format!("user-{i}@example.com")));
+        doc.insert("name", Value::String(format!("name {i}")));
+        doc
+    };
+    db.write_batch({
+        let mut m = Vec::with_capacity(SMALL_N);
+        for i in 0..SMALL_N {
+            m.push(BatchMutation::Put {
+                collection: "bench".into(),
+                doc_id: format!("u_{i}"),
+                doc: doc_of(i),
+            });
+        }
+        m
+    })
+    .expect("seed");
+    std::thread::sleep(Duration::from_millis(500));
+
+    let rows: Vec<(String, Vec<(String, Value)>)> = (0..SMALL_N)
+        .map(|i| {
+            (
+                format!("u_{i}"),
+                vec![
+                    ("email".into(), Value::String(format!("user-{i}@example.com"))),
+                    ("name".into(), Value::String(format!("name {i}"))),
+                ],
+            )
+        })
+        .collect();
+
+    let mut group = c.benchmark_group("upsert_batch_vs_rows");
+    group.throughput(Throughput::Elements(SMALL_N as u64));
+
+    group.bench_function("engine_upsert_batch", |b| {
+        b.iter(|| {
+            db.upsert_batch("bench", "email", rows.clone())
+                .expect("upsert batch");
+        });
+    });
+
+    group.bench_function("per_row_upsert", |b| {
+        b.iter(|| {
+            for (id, fields) in &rows {
+                db.upsert("bench", "email", id, fields.clone())
+                    .expect("upsert");
+            }
+        });
+    });
+
+    group.bench_function("plain_write_batch", |b| {
+        b.iter(|| {
+            db.write_batch(
+                rows
+                    .iter()
+                    .map(|(id, fields)| BatchMutation::Put {
+                        collection: "bench".into(),
+                        doc_id: id.clone(),
+                        doc: {
+                            let mut doc = HakoDoc::default();
+                            for (name, value) in fields {
+                                doc.insert(name.clone(), value.clone());
+                            }
+                            doc
+                        },
+                    })
+                    .collect(),
+            )
+            .expect("write batch");
+        });
+    });
+
+    group.finish();
+    drop(db);
+    cleanup("upsert_batch");
+}
+
 criterion_group!(
     name = benches;
     config = Criterion::default()
@@ -471,6 +562,7 @@ criterion_group!(
         bench_query_planner_cached,
         bench_query_composite_vs_eq,
         bench_upsert_vs_manual,
+        bench_upsert_batch_vs_rows,
 );
 
 criterion_main!(benches);

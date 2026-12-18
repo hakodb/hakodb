@@ -40,6 +40,12 @@ extern "C" {
         doc_id: *const c_char,
         fields: *const HK_Doc,
     ) -> *mut c_char;
+    fn hk_upsert_batch(
+        engine: *mut HK_Engine,
+        collection: *const c_char,
+        conflict_field: *const c_char,
+        rows_json: *const c_char,
+    ) -> *mut c_char;
     fn hk_string_free(s: *mut c_char);
     fn hk_last_error() -> *const c_char;
 }
@@ -198,6 +204,109 @@ fn the_ffi_upsert_refuses_loudly() {
         "{}",
         last_error()
     );
+
+    unsafe { hk_engine_free(eng) };
+}
+
+/// #690: the FFI's batch upsert answers the same outcomes as the Rust API -
+/// and the same documents: one resolution, one batch.
+#[test]
+fn the_ffi_batch_upsert_answers_the_same_outcomes_as_the_rust_api() {
+    let dir = tmp("batch");
+    std::fs::create_dir_all(&dir).unwrap();
+    let eng = unsafe { hk_engine_open(cs(dir.to_str().unwrap()).as_ptr()) };
+    assert!(!eng.is_null(), "open failed: {}", last_error());
+
+    let seed = doc_of(&[("email", "a@b"), ("name", "alice"), ("city", "paris")]);
+    assert_eq!(
+        unsafe { hk_engine_insert(eng, cs("users").as_ptr(), cs("u1").as_ptr(), seed) },
+        0,
+        "insert: {}",
+        last_error()
+    );
+    unsafe { hk_doc_free(seed) };
+
+    let rows = r#"[{"id":"u2","fields":{"email":"c@d","name":"carol"}},{"id":"other","fields":{"email":"a@b","name":"alice2"}}]"#;
+    let json = read_cstr(unsafe {
+        hk_upsert_batch(
+            eng,
+            cs("users").as_ptr(),
+            cs("email").as_ptr(),
+            cs(rows).as_ptr(),
+        )
+    });
+    assert_eq!(
+        json,
+        r#"[{"id":"u2","inserted":true},{"id":"u1","inserted":false}]"#,
+        "{json}"
+    );
+
+    // The documents: the inserted one, and the merged one (the unnamed
+    // field survives).
+    let doc_json = read_cstr(unsafe {
+        hk_engine_get_json(eng, cs("users").as_ptr(), cs("u2").as_ptr())
+    });
+    let doc: serde_json::Value = serde_json::from_str(&doc_json).expect("the document's JSON");
+    assert_eq!(doc["name"], "carol");
+    let doc_json = read_cstr(unsafe {
+        hk_engine_get_json(eng, cs("users").as_ptr(), cs("u1").as_ptr())
+    });
+    let doc: serde_json::Value = serde_json::from_str(&doc_json).expect("the document's JSON");
+    assert_eq!(doc["name"], "alice2", "the named field");
+    assert_eq!(doc["city"], "paris", "the unnamed field survives");
+
+    unsafe { hk_engine_free(eng) };
+}
+
+/// #690: the FFI's refusals are loud - a NULL result with the last error
+/// set, and nothing written.
+#[test]
+fn the_ffi_batch_upsert_refuses_loudly() {
+    let dir = tmp("batch-refuse");
+    std::fs::create_dir_all(&dir).unwrap();
+    let eng = unsafe { hk_engine_open(cs(dir.to_str().unwrap()).as_ptr()) };
+    assert!(!eng.is_null(), "open failed: {}", last_error());
+
+    let seed = doc_of(&[("email", "a@b"), ("name", "alice")]);
+    assert_eq!(
+        unsafe { hk_engine_insert(eng, cs("users").as_ptr(), cs("u1").as_ptr(), seed) },
+        0,
+        "insert: {}",
+        last_error()
+    );
+    unsafe { hk_doc_free(seed) };
+
+    // The id is taken while the conflict target does not match.
+    let rows = r#"[{"id":"u1","fields":{"email":"c@d"}}]"#;
+    let p = unsafe {
+        hk_upsert_batch(
+            eng,
+            cs("users").as_ptr(),
+            cs("email").as_ptr(),
+            cs(rows).as_ptr(),
+        )
+    };
+    assert!(p.is_null(), "the insert would replace the document");
+    assert!(last_error().contains("already exists"), "{}", last_error());
+
+    // The rows are not an array.
+    let p = unsafe {
+        hk_upsert_batch(
+            eng,
+            cs("users").as_ptr(),
+            cs("email").as_ptr(),
+            cs("{}").as_ptr(),
+        )
+    };
+    assert!(p.is_null(), "the rows must be an array");
+    assert!(last_error().contains("must be a JSON array"), "{}", last_error());
+
+    // The document survives: nothing was written.
+    let doc_json = read_cstr(unsafe {
+        hk_engine_get_json(eng, cs("users").as_ptr(), cs("u1").as_ptr())
+    });
+    let doc: serde_json::Value = serde_json::from_str(&doc_json).expect("the document's JSON");
+    assert_eq!(doc["name"], "alice", "the document survives");
 
     unsafe { hk_engine_free(eng) };
 }
