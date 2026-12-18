@@ -2,6 +2,56 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.26.5 - The HQL write batch: the block and the inline multi-row forms
+
+The **patch** release that carries the HQL **Phase 9**: the language's
+write batch. The engine's batch write already existed (and was generic);
+the phase adds the **language** surface - the block and the inline
+multi-row form - over the engine's own calls.
+
+**The two shapes**
+
+* `BATCH; <statement>; ...; END;` - the statements contribute their
+  mutations to **one** engine batch: atomic, in the statements' order.
+  The reads inside the block see the **committed** state (the query-shaped
+  statements resolve their query before the batch is applied, and the
+  `UPSERT`'s conflict resolution is a read), so a block's own writes are
+  not visible to the block's own reads;
+* `INSERT INTO c VALUES {ID: 'u1', ...}, {...}` and `UPSERT INTO c
+  CONFLICT email VALUES {ID: 'u1', ...}, {...}` - the SQL style's
+  `VALUES (...), (...)`: one **object** per row, and the reserved `ID`
+  member is the document's **key**, not a stored field. The rows go in
+  **one** engine call.
+
+**The rules**
+
+* a transaction command inside a block is refused, a nested block is
+  refused, and a read inside a block is refused;
+* a block inside a transaction is the transaction's buffered mutations -
+  the commit applies them as one batch, with the transaction's read-set
+  and the engine's conflict detection (#691);
+* the upsert's rule stays in one place: the plain path delegates to the
+  engine's own upsert (`Hako::upsert` / `Hako::upsert_batch`), and the
+  transaction and the block paths use the engine's resolution - so the
+  language keeps no second copy of the conflict rule.
+
+**The measurement**
+
+* the criterion bench: the block's one engine batch against the
+  per-statement script's 1000 batches - **1.94x faster** for the script
+  (the engine's part: **2.45x**);
+* the lane A/B: no regression on the 17 existing lanes (the paired
+  per-phase medians inside the box's null band, the null control
+  included, the checksum parity 34/34).
+
+**The engine's touch**
+
+* `Hako::upsert_batch`'s resolution is extracted into a crate-internal
+  `Hako::resolve_upsert_batch` (the mutations + the outcomes, no write) -
+  a pure refactor, so the HQL's block and transaction paths can compose
+  it. **No public API change and no new FFI symbol** - the C header is
+  byte-identical.
+
 ### v0.26.4 - The SQL surface: the aggregates, the groups, the HAVING, the join, the upsert and the distinct
 
 The **patch** release that carries the HQL **Phase 8**: the SQL-shaped
