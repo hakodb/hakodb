@@ -5996,8 +5996,29 @@ impl Hako {
         conflict_field: &str,
         rows: Vec<(String, Vec<(String, Value)>)>,
     ) -> Result<Vec<UpsertOutcome>> {
+        let (mutations, outcomes) =
+            self.resolve_upsert_batch(collection, conflict_field, rows)?;
+        // ONE atomic batch: every row lands or none does.
+        self.write_batch(mutations)?;
+        Ok(outcomes)
+    }
+
+    /// The upsert batch's **resolution** - the mutations and the outcomes,
+    /// **without** the write.
+    ///
+    /// The crate-internal half of [`Self::upsert_batch`]: the same rule,
+    /// the same messages, the same outcomes - but the caller applies the
+    /// mutations itself. The HQL's batch block needs that (the block's
+    /// statements join **one** engine batch, #688), so the rule stays in
+    /// one place: the engine's.
+    pub(crate) fn resolve_upsert_batch(
+        &self,
+        collection: &str,
+        conflict_field: &str,
+        rows: Vec<(String, Vec<(String, Value)>)>,
+    ) -> Result<(Vec<BatchMutation>, Vec<UpsertOutcome>)> {
         if rows.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         if conflict_field.contains('.') {
             return Err(HakoError::InvalidInput(
@@ -6171,12 +6192,13 @@ impl Hako {
                 });
             }
         }
-        // ONE atomic batch: every row lands or none does.
-        self.write_batch(mutations)?;
-        Ok(outcomes
-            .into_iter()
-            .map(|outcome| outcome.expect("every row has an outcome"))
-            .collect())
+        Ok((
+            mutations,
+            outcomes
+                .into_iter()
+                .map(|outcome| outcome.expect("every row has an outcome"))
+                .collect(),
+        ))
     }
 
     pub fn delete_where(&self, query: crate::query::query::Query) -> Result<usize> {
@@ -6331,7 +6353,17 @@ impl Hako {
     /// Index-only id collection for the common `field = ?` / `field IN [...]`
     /// shapes shared by patch and mass-delete. Returns `None` for anything
     /// requiring document decoding.
-    fn matching_ids_from_index(&self, query: &crate::query::query::Query) -> Option<Vec<String>> {
+    /// The ids a mutation's query matches - the index lane when it can
+    /// answer the match set **exhaustively**, the scan otherwise.
+    ///
+    /// The crate-internal form of the mutation path's resolution (#688: the
+    /// HQL's batch block resolves its own statements' queries, so the
+    /// block's one batch sees the same match set `patch_where` /
+    /// `delete_where` see).
+    pub(crate) fn matching_ids_from_index(
+        &self,
+        query: &crate::query::query::Query,
+    ) -> Option<Vec<String>> {
         use crate::query::filter::Operator;
 
         if query.filters.is_empty()

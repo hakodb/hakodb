@@ -33,9 +33,12 @@
 //!   VECTOR [<number>, ...] | $<param> LIMIT <k>
 //!
 //! INSERT INTO <collection> ID <id> VALUES {<field>: <value>, ...}
+//! INSERT INTO <collection> VALUES {ID: <id>, <field>: <value>, ...}, {ID: <id>, ...}, ...
 //! UPSERT INTO <collection> ID <id> CONFLICT <field> VALUES {<field>: <value>, ...}
+//! UPSERT INTO <collection> CONFLICT <field> VALUES {ID: <id>, <field>: <value>, ...}, {ID: <id>, ...}, ...
 //! UPDATE <collection> SET <field> = <value>, ... [WHERE <boolean>]
 //! DELETE FROM <collection> [WHERE <boolean>]
+//! BATCH; <statement>; ...; END;
 //! BEGIN [TRANSACTION] | COMMIT | ROLLBACK
 //! ```
 //!
@@ -102,13 +105,26 @@
 //! * the **`NEAR`/`HYBRID` need a `LIMIT`** - the engine's `k` rides it and
 //!   the language does not guess a `k`;
 //! * the **mutations are the engine's own writes**: the `INSERT` is
-//!   `Hako::put` (the engine's insert always takes the document's id, so
-//!   the language takes it explicitly - a literal or a parameter), the
-//!   `UPDATE` is `Hako::patch_where` and the `DELETE` is
+//!   `Hako::write_batch` (the engine's insert always takes the document's
+//!   id, so the language takes it explicitly - a literal or a parameter),
+//!   the `UPDATE` is `Hako::patch_where` and the `DELETE` is
 //!   `Hako::delete_where` (the soft delete). Each one answers **one row**:
 //!   the `INSERT` carries the document's id and its fields, the `UPDATE`
 //!   carries `updated` (the number of the patched documents), the `DELETE`
 //!   carries `deleted` (the number of the deleted documents);
+//! * the **write batch** is the engine's batch, twice over: the
+//!   **inline multi-row form** (`INSERT INTO c VALUES {ID: 'u1', ...},
+//!   {ID: 'u2', ...}`) writes its documents in **one** `write_batch` (the
+//!   reserved `ID` member is the document's **key**, not a stored field),
+//!   and the **block** (`BATCH; <statement>; ...; END;`) collects its
+//!   statements' mutations into **one** `write_batch` - atomic, in the
+//!   statements' order. The block's **reads** (the query-shaped
+//!   statements' resolution, the `UPSERT`'s conflict lookup) see the
+//!   **committed** state, so a block's own writes are not visible to them;
+//!   a transaction command inside a block is refused, a nested block is
+//!   refused, a read inside a block is refused, and a block inside a
+//!   transaction is the transaction's buffered mutations (the commit
+//!   applies them as one batch);
 //! * the **`UPSERT` inserts the document, or updates the one that holds
 //!   the conflict target's value**: the conflict target is one **top-level**
 //!   field, and its value is the field's value in the written document (so
@@ -118,7 +134,10 @@
 //!   the given id, and an id that is already taken is **refused** (never
 //!   overwritten); more than one match -> **refused** (the collection needs
 //!   a unique index on the field). The row carries the document's id, the
-//!   written fields and `upserted` (`inserted` or `updated`);
+//!   written fields and `upserted` (`inserted` or `updated`). The
+//!   **multi-row** form decides its rows **together**: the rows that share
+//!   a conflict value land in one document (the first row's id) - the
+//!   engine's batch upsert's rule;
 //! * the **transactions are the engine's own**: a `BEGIN` opens the
 //!   engine's `SerializableTransaction`, the writes inside it are buffered
 //!   as mutations, the reads inside it feed the read-set, and the `COMMIT`
@@ -157,20 +176,21 @@ mod lower;
 mod parser;
 
 use crate::document::value::Value;
-use crate::engine::{Hako, SerializableTransaction};
+use crate::engine::{BatchMutation, Hako, SerializableTransaction, UpsertOutcome};
 use crate::error::HakoError;
 
 use lower::{last_segment, plan_error};
 
 pub use ast::{
-    AggregateItem, ArithOp, Assignment, BoolExpr, CollectionPath, CompareOp, CursorBound, Delete,
-    Direction, Expr, Hybrid, Insert, Match, Near, ObjectMember, OrderItem, Predicate, Projection,
-    Select, SelectItem, Stmt, Traverse, Update, Upsert, VectorQuery,
+    AggregateItem, ArithOp, Assignment, Batch, BoolExpr, CollectionPath, CompareOp, CursorBound,
+    Delete, Direction, Expr, Hybrid, Insert, Match, Near, ObjectMember, OrderItem, Predicate,
+    Projection, Select, SelectItem, Stmt, Traverse, Update, Upsert, VectorQuery, WriteRow,
 };
 pub use eval::HavingPlan;
 pub use lower::{
-    lower, AggregateColumn, AggregatePlan, Column, Command, DeletePlan, HybridPlan, InsertPlan,
-    JoinPlan, Lowered, MatchPlan, NearPlan, PointRead, ProjectionPlan, UpdatePlan, UpsertPlan,
+    lower, AggregateColumn, AggregatePlan, BatchPlan, Column, Command, DeletePlan, HybridPlan,
+    InsertPlan, JoinPlan, Lowered, MatchPlan, NearPlan, PointRead, ProjectionPlan, UpdatePlan,
+    UpsertPlan, WriteRowPlan,
 };
 pub use parser::parse;
 
@@ -287,9 +307,9 @@ impl Hako {
     ///
     /// The script is one or more statements separated by `;`. Every statement
     /// is a `SELECT`, a `TRAVERSE`, a `MATCH`, a `NEAR`, a `HYBRID`, an
-    /// `INSERT`, an `UPDATE`, a `DELETE`, a `BEGIN`, a `COMMIT` or a
-    /// `ROLLBACK`, and the rows of the script are the rows of its
-    /// statements, in order.
+    /// `INSERT`, an `UPDATE`, a `DELETE`, an `UPSERT`, a `BATCH` block, a
+    /// `BEGIN`, a `COMMIT` or a `ROLLBACK`, and the rows of the script are
+    /// the rows of its statements, in order.
     ///
     /// **The transaction.** A `BEGIN` opens the session's transaction: the
     /// writes inside it are buffered as mutations, the reads inside it feed
@@ -326,25 +346,26 @@ impl Hako {
         }
     }
 
-    /// The rows of an `INSERT` - the document's id and its fields.
+    /// The rows of an `INSERT` - the documents' ids and their fields.
+    ///
+    /// The write is the engine's: the statement's documents go in **one**
+    /// `write_batch` (the single-row form is the one-row case), or they
+    /// are buffered as the transaction's mutations inside a transaction.
     fn insert_rows(
         &self,
         plan: &InsertPlan,
         tx: Option<&mut SerializableTransaction>,
     ) -> Result<Vec<HqlRow>, HqlError> {
-        let doc = document_of(&plan.fields);
+        let (mutations, rows) = insert_mutations(plan);
         match tx {
             // Inside a transaction the write is buffered as a mutation -
             // the `COMMIT` applies it.
-            Some(tx) => tx.put(&plan.collection, &plan.doc_id, doc),
+            Some(tx) => tx.write_batch(self, mutations)?,
             None => {
-                self.put(&plan.collection, &plan.doc_id, &doc)?;
+                self.write_batch(mutations)?;
             }
         }
-        Ok(vec![HqlRow {
-            id: plan.doc_id.clone(),
-            fields: plan.fields.clone(),
-        }])
+        Ok(rows)
     }
 
     /// The rows of an `UPDATE` - the number of the patched documents.
@@ -367,10 +388,7 @@ impl Hako {
             }
             None => self.patch_where(lowered.query.clone(), plan.updates.clone())?,
         };
-        Ok(vec![HqlRow {
-            id: String::new(),
-            fields: vec![("updated".to_string(), Value::Int(count as i64))],
-        }])
+        Ok(vec![count_row("updated", count)])
     }
 
     /// The rows of a `DELETE` - the number of the deleted documents.
@@ -391,76 +409,125 @@ impl Hako {
             }
             None => self.delete_where(lowered.query.clone())?,
         };
-        Ok(vec![HqlRow {
-            id: String::new(),
-            fields: vec![("deleted".to_string(), Value::Int(count as i64))],
-        }])
+        Ok(vec![count_row("deleted", count)])
     }
 
-    /// The rows of an `UPSERT` - the affected document's id and its fields.
+    /// The rows of an `UPSERT` - the affected documents' ids and their
+    /// fields.
     ///
     /// The conflict target's value decides the branch: the document that
     /// holds it is **updated** (the engine's patch - a merge), otherwise
     /// the document is **inserted** under its id (the engine's put).
+    ///
+    /// The **plain** path delegates to the engine's own upsert (the
+    /// single-row and the batch form - the index lane included). The
+    /// **transaction** and the **block** paths need the mutations, not a
+    /// write, so they use the engine's resolution (the same rule) and
+    /// buffer the write.
     fn upsert_rows(
         &self,
         plan: &UpsertPlan,
         tx: Option<&mut SerializableTransaction>,
     ) -> Result<Vec<HqlRow>, HqlError> {
-        // The lookup: the documents whose conflict field holds the value.
-        let mut query = crate::query::query::Query::new(&plan.collection);
-        query = query.where_eq(&plan.conflict_field, plan.conflict_value.clone());
-        let ids = self.matching_ids(&query)?;
-        let (doc_id, inserted) = match ids.as_slice() {
-            // The conflict: the matched document is updated, and its id is
-            // kept - the id in the statement names the **inserted**
-            // document.
-            [id] => (id.to_string(), false),
-            // No conflict: the document is inserted under its id.
-            [] => {
-                // The id must be free: the insert would otherwise
-                // **replace** the document that holds the id - a silent
-                // overwrite of a document the conflict target never named.
-                if self.get(&plan.collection, &plan.doc_id)?.is_some() {
-                    return Err(eval::runtime_error(
-                        "the document's id already exists and the conflict target does not match",
-                    ));
-                }
-                (plan.doc_id.clone(), true)
-            }
-            // The conflict target does not identify a document: the
-            // collection needs a unique index on the field.
-            _ => {
-                return Err(eval::runtime_error(
-                    "the conflict target matches more than one document - the collection needs a unique index on the field",
-                ))
-            }
-        };
-        match tx {
-            // Inside a transaction the write is buffered as a mutation -
-            // the `COMMIT` applies it.
+        let rows = upsert_rows_of(plan);
+        let outcomes = match tx {
+            // Inside a transaction the write is buffered - the engine's
+            // resolution decides the branch, the commit applies it.
             Some(tx) => {
-                if inserted {
-                    tx.put(&plan.collection, &doc_id, document_of(&plan.fields));
-                } else {
-                    tx.patch(self, &plan.collection, &doc_id, plan.fields.clone())?;
-                }
+                let (mutations, outcomes) =
+                    self.resolve_upsert_batch(&plan.collection, &plan.conflict_field, rows)?;
+                tx.write_batch(self, mutations)?;
+                outcomes
             }
             None => {
-                if inserted {
-                    self.put(&plan.collection, &doc_id, &document_of(&plan.fields))?;
+                if rows.len() == 1 {
+                    // The engine's single-row upsert.
+                    let (doc_id, fields) = &rows[0];
+                    vec![self.upsert(
+                        &plan.collection,
+                        &plan.conflict_field,
+                        doc_id,
+                        fields.clone(),
+                    )?]
                 } else {
-                    self.patch(&plan.collection, &doc_id, plan.fields.clone())?;
+                    self.upsert_batch(&plan.collection, &plan.conflict_field, rows)?
+                }
+            }
+        };
+        Ok(upsert_outcome_rows(plan, outcomes))
+    }
+
+    /// The rows of a `BATCH` block - the statements' rows, in order.
+    ///
+    /// The block's statements contribute their mutations to **one** engine
+    /// batch: the reads (the query-shaped statements' resolution and the
+    /// upsert's conflict lookup) see the committed state, and the writes
+    /// land together - atomic, in the statements' order.
+    fn batch_rows(
+        &self,
+        plan: &BatchPlan,
+        tx: Option<&mut SerializableTransaction>,
+    ) -> Result<Vec<HqlRow>, HqlError> {
+        let mut mutations: Vec<BatchMutation> = Vec::new();
+        let mut rows = Vec::new();
+        for statement in &plan.statements {
+            match &statement.command {
+                Command::Insert(plan) => {
+                    let (mutations_of, rows_of) = insert_mutations(plan);
+                    mutations.extend(mutations_of);
+                    rows.extend(rows_of);
+                }
+                Command::Update(plan) => {
+                    // The resolution is a read - the committed state.
+                    let ids = self.matching_ids_for_batch(&statement.query)?;
+                    for id in &ids {
+                        mutations.push(BatchMutation::Patch {
+                            collection: plan.collection.clone(),
+                            doc_id: id.clone(),
+                            updates: plan.updates.clone(),
+                        });
+                    }
+                    rows.push(count_row("updated", ids.len()));
+                }
+                Command::Delete(plan) => {
+                    // The resolution is a read - the committed state.
+                    let ids = self.matching_ids_for_batch(&statement.query)?;
+                    for id in &ids {
+                        mutations.push(BatchMutation::SoftDelete {
+                            collection: plan.collection.clone(),
+                            doc_id: id.clone(),
+                        });
+                    }
+                    rows.push(count_row("deleted", ids.len()));
+                }
+                Command::Upsert(plan) => {
+                    // The conflict resolution is a read - the committed
+                    // state - so the branch (put or patch) is resolved
+                    // there.
+                    let (mutations_of, outcomes) = self.resolve_upsert_batch(
+                        &plan.collection,
+                        &plan.conflict_field,
+                        upsert_rows_of(plan),
+                    )?;
+                    mutations.extend(mutations_of);
+                    rows.extend(upsert_outcome_rows(plan, outcomes));
+                }
+                // The lowering refuses everything else.
+                _ => return Err(plan_error("a `BATCH` block carries write statements only")),
+            }
+        }
+        // ONE atomic batch: every row lands or none does.
+        match tx {
+            // Inside a transaction the mutations are buffered - the
+            // `COMMIT` applies them as one batch.
+            Some(tx) => tx.write_batch(self, mutations)?,
+            None => {
+                if !mutations.is_empty() {
+                    self.write_batch(mutations)?;
                 }
             }
         }
-        // The row: the document's id, the written fields and the branch.
-        let mut fields = plan.fields.clone();
-        fields.push((
-            "upserted".to_string(),
-            Value::String(if inserted { "inserted" } else { "updated" }.to_string()),
-        ));
-        Ok(vec![HqlRow { id: doc_id, fields }])
+        Ok(rows)
     }
 
     /// The ids of the documents a mutation's query matches.
@@ -470,6 +537,22 @@ impl Hako {
             .into_iter()
             .map(|(id, _)| id)
             .collect())
+    }
+
+    /// The ids of the documents a mutation's query matches - the engine's
+    /// own mutation resolution: the index lane when it can answer the
+    /// match set **exhaustively**, the scan otherwise.
+    ///
+    /// The batch block's statements resolve their queries the way
+    /// `patch_where` / `delete_where` do (#688) - the same match set.
+    fn matching_ids_for_batch(
+        &self,
+        query: &crate::query::query::Query,
+    ) -> Result<Vec<String>, HqlError> {
+        match self.matching_ids_from_index(query) {
+            Some(ids) => Ok(ids),
+            None => self.matching_ids(query),
+        }
     }
 
     /// The rows of one lowered statement.
@@ -849,6 +932,9 @@ pub(crate) fn execute_script(
             Command::Upsert(plan) => {
                 rows.extend(db.upsert_rows(plan, tx.as_mut())?);
             }
+            Command::Batch(plan) => {
+                rows.extend(db.batch_rows(plan, tx.as_mut())?);
+            }
             _ => rows.extend(db.hql_rows(&lowered, params, tx.as_mut())?),
         }
     }
@@ -873,4 +959,62 @@ fn document_of(fields: &[(String, Value)]) -> crate::document::hako_doc::HakoDoc
         doc.insert(name, value.clone());
     }
     doc
+}
+
+/// The mutations and the rows of an `INSERT` - the engine's batch and the
+/// documents' ids and fields.
+fn insert_mutations(plan: &InsertPlan) -> (Vec<BatchMutation>, Vec<HqlRow>) {
+    let mutations = plan
+        .rows
+        .iter()
+        .map(|row| BatchMutation::Put {
+            collection: plan.collection.clone(),
+            doc_id: row.doc_id.clone(),
+            doc: document_of(&row.fields),
+        })
+        .collect();
+    let rows = plan
+        .rows
+        .iter()
+        .map(|row| HqlRow {
+            id: row.doc_id.clone(),
+            fields: row.fields.clone(),
+        })
+        .collect();
+    (mutations, rows)
+}
+
+/// The rows of an `UPSERT` - the engine's shape: the document's id and its
+/// fields, per row.
+fn upsert_rows_of(plan: &UpsertPlan) -> Vec<(String, Vec<(String, Value)>)> {
+    plan.rows
+        .iter()
+        .map(|row| (row.doc_id.clone(), row.fields.clone()))
+        .collect()
+}
+
+/// The rows of an `UPSERT` - the affected document's id, the written
+/// fields and the branch (`inserted` or `updated`).
+fn upsert_outcome_rows(plan: &UpsertPlan, outcomes: Vec<UpsertOutcome>) -> Vec<HqlRow> {
+    let mut rows = Vec::with_capacity(outcomes.len());
+    for (row, outcome) in plan.rows.iter().zip(outcomes) {
+        let mut fields = row.fields.clone();
+        fields.push((
+            "upserted".to_string(),
+            Value::String(if outcome.inserted { "inserted" } else { "updated" }.to_string()),
+        ));
+        rows.push(HqlRow {
+            id: outcome.doc_id,
+            fields,
+        });
+    }
+    rows
+}
+
+/// The row of a counted mutation - `updated` or `deleted`.
+fn count_row(name: &str, count: usize) -> HqlRow {
+    HqlRow {
+        id: String::new(),
+        fields: vec![(name.to_string(), Value::Int(count as i64))],
+    }
 }

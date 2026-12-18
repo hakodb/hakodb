@@ -162,6 +162,42 @@ misinterpretation.
 
 ---
 
+## 7b. The write batch
+
+Two shapes reach the engine's **one** batch.
+
+```rust
+// The inline multi-row form - the reserved `ID` member is the key, not
+// a stored field. The rows go in ONE engine call.
+let rows = db.hql(
+    "INSERT INTO users VALUES {ID: 'u4', name: 'eve'}, {ID: 'u5', name: 'frank'}",
+    &HqlParams::new())?;
+assert_eq!(rows.len(), 2);
+
+// The block - the statements contribute their mutations to ONE engine
+// batch: atomic, in the statements' order.
+let rows = db.hql(
+    "BATCH;
+       INSERT INTO users ID 'u6' VALUES {name: 'grace'};
+       UPDATE users SET age = 31 WHERE name = 'alice';
+       DELETE FROM users WHERE age < 18;
+     END;",
+    &HqlParams::new())?;
+// The rows are the statements' rows, in order.
+assert_eq!(rows[1].fields[0], ("updated".to_string(), Value::Int(1)));
+```
+
+**The reads inside a block see the committed state.** The block's `UPDATE`
+resolves its query **before** the block's own insert is applied, so it
+does not see the block's writes. The language says so, it does not
+pretend.
+
+**A block inside a transaction** is the transaction's buffered mutations:
+the commit applies them as one batch, with the transaction's read-set and
+the engine's conflict detection.
+
+---
+
 ## 8. The transaction
 
 ```rust

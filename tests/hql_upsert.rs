@@ -311,14 +311,18 @@ fn the_plan_carries_the_conflict_target() {
         panic!("the upsert command");
     };
     assert_eq!(plan.collection, "users");
-    assert_eq!(plan.doc_id, "u3");
     assert_eq!(plan.conflict_field, "email");
-    // The conflict target's value is the field's value in the document.
-    assert_eq!(plan.conflict_value, Value::String("e@f".into()));
-    assert_eq!(plan.fields.len(), 2);
-    assert_eq!(plan.fields[0], ("email".to_string(), Value::String("e@f".into())));
+    // The row: the document's id and its fields. The conflict target's
+    // value is the field's value in the written document.
+    assert_eq!(plan.rows.len(), 1);
+    assert_eq!(plan.rows[0].doc_id, "u3");
+    assert_eq!(plan.rows[0].fields.len(), 2);
     assert_eq!(
-        plan.fields[1],
+        plan.rows[0].fields[0],
+        ("email".to_string(), Value::String("e@f".into()))
+    );
+    assert_eq!(
+        plan.rows[0].fields[1],
         ("name".to_string(), Value::String("carol".into()))
     );
 }
