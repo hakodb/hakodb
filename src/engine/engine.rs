@@ -1351,27 +1351,31 @@ pub struct DropReport {
 /// strings and the bools as 0/1), the string's own bytes for the other
 /// strings, and the value's own encoding for the rest.
 fn conflict_class(value: &Value) -> Vec<u8> {
-    fn numeric(bits: u64) -> Vec<u8> {
+    // The zero: the compare says -0.0 and 0.0 are **equal** (IEEE), so
+    // both must land in the same bucket - the class is a superset of the
+    // compare's equality.
+    fn numeric(value: f64) -> Vec<u8> {
+        let value = if value == 0.0 { 0.0 } else { value };
         let mut out = Vec::with_capacity(9);
         out.push(0);
-        out.extend_from_slice(&bits.to_le_bytes());
+        out.extend_from_slice(&value.to_bits().to_le_bytes());
         out
     }
     match value {
-        Value::Int(i) => numeric((*i as f64).to_bits()),
-        Value::Float(f) => numeric(f.to_bits()),
-        Value::Bool(b) => numeric(if *b { 1.0f64 } else { 0.0f64 }.to_bits()),
+        Value::Int(i) => numeric(*i as f64),
+        Value::Float(f) => numeric(*f),
+        Value::Bool(b) => numeric(if *b { 1.0f64 } else { 0.0f64 }),
         Value::String(s) => {
             if let Ok(i) = s.parse::<i64>() {
-                return numeric((i as f64).to_bits());
+                return numeric(i as f64);
             }
             if let Ok(f) = s.parse::<f64>() {
                 if f.is_finite() {
-                    return numeric(f.to_bits());
+                    return numeric(f);
                 }
             }
             if let Some(b) = crate::query::filter::parse_bool_like(s) {
-                return numeric(if b { 1.0f64 } else { 0.0f64 }.to_bits());
+                return numeric(if b { 1.0f64 } else { 0.0f64 });
             }
             let mut out = Vec::with_capacity(s.len() + 1);
             out.push(1);

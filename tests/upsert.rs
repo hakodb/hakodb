@@ -799,3 +799,35 @@ fn the_batch_upsert_of_no_rows_writes_nothing() {
         .collect();
     assert!(ids.is_empty(), "nothing was written");
 }
+
+/// #690: the signed zero - the compare says -0.0 and 0.0 are **equal**
+/// (IEEE), so the batch's mapping must put them in the same bucket: the
+/// matched document is updated, not duplicated.
+#[test]
+fn the_batch_upsert_matches_the_signed_zero_float() {
+    let db = open("batch-zero");
+    let mut doc = HakoDoc::default();
+    doc.insert("email", Value::Float(-0.0));
+    doc.insert("name", s("a"));
+    db.put("users", "u1", &doc).expect("put");
+
+    let outcomes = db
+        .upsert_batch(
+            "users",
+            "email",
+            vec![(
+                "u2".to_string(),
+                fields(&[("email", Value::Float(0.0)), ("name", s("b"))]),
+            )],
+        )
+        .expect("batch upsert");
+    assert!(!outcomes[0].inserted, "the matched document was updated");
+    assert_eq!(outcomes[0].doc_id, "u1");
+    let ids: Vec<String> = db
+        .query(Query::new("users"))
+        .expect("query")
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(ids, vec!["u1".to_string()], "one document, no duplicate");
+}
