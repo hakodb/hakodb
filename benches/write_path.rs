@@ -13,6 +13,8 @@
 //!   [upsert_vs_manual/*]
 //! - the batch upsert (one resolution, one batch) vs the per-row upserts
 //!   and vs the plain batch                                 [upsert_batch_vs_rows/*]
+//! - the batch inside a transaction (one FFI call) vs the per-document
+//!   transaction writes                                      [tx_batch_vs_rows/*]
 //!
 //! Run with `cargo bench --bench write_path`.
 //!
@@ -548,6 +550,90 @@ fn bench_upsert_batch_vs_rows(c: &mut Criterion) {
     cleanup("upsert_batch");
 }
 
+// ---------------------------------------------------------------------------
+// 9. The batch inside a transaction (#691): the batch's ops + one handoff vs
+//    the per-document transaction writes. Both paths build the documents the
+//    same way (the SDK's own cost, one doc handle per row); the difference
+//    is the FFI's per-row work - the per-document call clones the document
+//    into the transaction, the batch's call moves it.
+//
+//    The bench measures the **buffering** only: the commit is the engine's
+//    and identical in both paths (the same mutations, one batch either way),
+//    so the feature's delta lives in the buffering.
+// ---------------------------------------------------------------------------
+
+fn bench_tx_batch_vs_rows(c: &mut Criterion) {
+    use hakodb::ffi::{
+        hk_batch_free, hk_batch_new, hk_batch_set, hk_doc_free, hk_doc_insert_bool,
+        hk_doc_insert_int, hk_doc_insert_str, hk_doc_new, hk_engine_free,
+        hk_engine_open_with_config, hk_transaction_begin, hk_transaction_free,
+        hk_transaction_set, hk_transaction_write_batch, HK_Config,
+    };
+    use std::ffi::CString;
+
+    let dir = temp_dir("tx_batch");
+    let path = CString::new(dir.to_str().unwrap()).expect("path");
+    let engine = hk_engine_open_with_config(
+        path.as_ptr(),
+        Box::into_raw(Box::new(HK_Config {
+            inner: cfg_for(DurabilityMode::Manual, 16 * 1024),
+        })),
+    );
+    assert!(!engine.is_null(), "the engine must open");
+
+    let coll = CString::new("bench").unwrap();
+    let ids: Vec<CString> = (0..SMALL_N)
+        .map(|i| CString::new(format!("t_{i}")).unwrap())
+        .collect();
+    // One document per row - the SDK's own cost (the doc handle), the same
+    // in both paths.
+    let doc_of = |i: usize| {
+        let d = hk_doc_new();
+        hk_doc_insert_str(
+            d,
+            CString::new("tenant").unwrap().as_ptr(),
+            CString::new(format!("tenant-{i}")).unwrap().as_ptr(),
+        );
+        hk_doc_insert_int(d, CString::new("age").unwrap().as_ptr(), i as i64);
+        hk_doc_insert_bool(d, CString::new("active").unwrap().as_ptr(), true);
+        d
+    };
+
+    let mut group = c.benchmark_group("tx_batch_vs_rows");
+    group.throughput(Throughput::Elements(SMALL_N as u64));
+
+    group.bench_function("tx_write_batch", |b| {
+        b.iter(|| {
+            let batch = hk_batch_new();
+            for (i, id) in ids.iter().enumerate() {
+                let d = doc_of(i);
+                assert_eq!(hk_batch_set(batch, coll.as_ptr(), id.as_ptr(), d), 0);
+                hk_doc_free(d);
+            }
+            let tx = hk_transaction_begin(engine);
+            assert_eq!(hk_transaction_write_batch(engine, tx, batch), 0);
+            hk_transaction_free(tx);
+            hk_batch_free(batch);
+        });
+    });
+
+    group.bench_function("tx_per_row_set", |b| {
+        b.iter(|| {
+            let tx = hk_transaction_begin(engine);
+            for (i, id) in ids.iter().enumerate() {
+                let d = doc_of(i);
+                assert_eq!(hk_transaction_set(tx, coll.as_ptr(), id.as_ptr(), d), 0);
+                hk_doc_free(d);
+            }
+            hk_transaction_free(tx);
+        });
+    });
+
+    group.finish();
+    hk_engine_free(engine);
+    cleanup("tx_batch");
+}
+
 criterion_group!(
     name = benches;
     config = Criterion::default()
@@ -563,6 +649,7 @@ criterion_group!(
         bench_query_composite_vs_eq,
         bench_upsert_vs_manual,
         bench_upsert_batch_vs_rows,
+        bench_tx_batch_vs_rows,
 );
 
 criterion_main!(benches);

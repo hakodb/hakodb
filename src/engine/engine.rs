@@ -974,6 +974,24 @@ impl SerializableTransaction {
         });
         Ok(())
     }
+    /// Buffer a batch of mutations inside the transaction (#691).
+    ///
+    /// The mutations join the transaction's mutation list: the `COMMIT`
+    /// applies them in the commit's one batch, with the transaction's
+    /// read-set and the engine's conflict detection. The `Patch` mutations
+    /// register the document's version in the read-set, exactly like
+    /// [`Self::patch`] does - a concurrent write between the buffer and
+    /// the commit conflicts instead of being overwritten.
+    pub fn write_batch(&mut self, db: &Hako, mutations: Vec<BatchMutation>) -> Result<()> {
+        for m in &mutations {
+            if let BatchMutation::Patch { collection, doc_id, .. } = m {
+                let version = db.read_version_for_txn(collection, doc_id)?;
+                self.reads.entry(version_key(collection, doc_id)).or_insert(version);
+            }
+        }
+        self.mutations.extend(mutations);
+        Ok(())
+    }
     /// Issue #71/F5 item 5: batched read-set registration via the item-3
     /// atomic read. One hash lookup per id, same shard lock each time.
     pub fn get_many(

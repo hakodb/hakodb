@@ -112,7 +112,7 @@ The same script from C (`hk_hql_execute`) and from JS (`db.hql(...)`). The refer
 
 ## C ABI (multi-language)
 
-Flat C API over opaque handles (`HK_Engine`, `HK_Doc`, `HK_Query`, `HK_Batch`, `HK_Transaction`, `HK_Watch`, `HK_ResultSet`, `HK_HqlSession`, sync handles): CRUD, upserts, batches, transactions, queries, HQL, watch, result sets, sync. Build outputs: `target/release/libhakodb.so` (Linux), `.dylib` (macOS), `hakodb.dll` (Windows) + per-target `hakodb.h`.
+Flat C API over opaque handles (`HK_Engine`, `HK_Doc`, `HK_Query`, `HK_Batch`, `HK_Transaction`, `HK_Watch`, `HK_ResultSet`, `HK_HqlSession`, sync handles): CRUD, upserts, batches (a batch can join a transaction), transactions, queries, HQL, watch, result sets, sync. Build outputs: `target/release/libhakodb.so` (Linux), `.dylib` (macOS), `hakodb.dll` (Windows) + per-target `hakodb.h`.
 
 Use `hk_query_execute_ex` as the canonical query executor; plain page queries now take a pinned-byte JSON fast path, while projected/cancellable shapes keep the decoded path. Existing execute entry points remain for compatibility but are advisory-deprecated. For index schema lifecycle use `hk_engine_ensure_indexes` / `hk_engine_drop_indexes`; `hk_engine_effective_config` reports durability, index definitions, quiescence, and stats in one call. See [docs/ffi-query-lanes.md](docs/ffi-query-lanes.md) for the materialization trade-offs — the entry points differ in what they return, and only `execute_to_handles` matches `benchmark.cpp`.
 

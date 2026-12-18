@@ -393,7 +393,6 @@ fn hako_doc_from_json(raw: *const c_char) -> Result<HakoDoc, String> {
     }
     Ok(doc)
 }
-
 fn parse_filter_op(name: &str) -> Result<Operator, String> {
     // #612: the shared lookup - the filter grammar and the `array_all`
     // element predicate resolve their operator through the same function,
@@ -1952,6 +1951,43 @@ pub extern "C" fn hk_batch_set_json(
         collection,
         doc_id,
         doc,
+    });
+    clear_last_error();
+    0
+}
+
+/// Queue a patch on the batch (#691): the batch's patch op, the batch-join
+/// twin of `hk_transaction_patch`. `updates_json` is `{"field": <json>, ...}`
+/// (the top-level fields). The patch applies at the commit, merged into the
+/// stored document.
+#[no_mangle]
+pub extern "C" fn hk_batch_patch(
+    batch: *mut HK_Batch,
+    collection: *const c_char,
+    doc_id: *const c_char,
+    updates_json: *const c_char,
+) -> i32 {
+    if batch.is_null() {
+        return set_last_error_err("null batch handle");
+    }
+    let collection = match cstr_to_string(collection) {
+        Ok(v) => v,
+        Err(e) => return set_last_error_err(e),
+    };
+    let doc_id = match cstr_to_string(doc_id) {
+        Ok(v) => v,
+        Err(e) => return set_last_error_err(e),
+    };
+    let updates = match parse_updates_json(updates_json) {
+        Ok(v) => v,
+        Err(e) => return set_last_error_err(e),
+    };
+
+    let batch = unsafe { &mut *batch };
+    batch.ops.push(BatchMutation::Patch {
+        collection,
+        doc_id,
+        updates,
     });
     clear_last_error();
     0
@@ -7717,6 +7753,45 @@ pub extern "C" fn hk_transaction_patch(
             Err(e) => return set_last_error_err(e),
         };
         match tx.tx.patch(&engine.db, &collection, &doc_id, updates) {
+            Ok(()) => {
+                clear_last_error();
+                0
+            }
+            Err(e) => set_last_error_err(e),
+        }
+    })
+}
+
+/// Join a batch to the transaction (#691).
+///
+/// The batch's mutations join the transaction's mutation list: the `COMMIT`
+/// applies them in the commit's one batch, with the transaction's read-set
+/// and the engine's conflict detection. The batch's `Patch` mutations
+/// register the document's version in the read-set, exactly like
+/// `hk_transaction_patch` does.
+///
+/// The batch is **consumed**: its mutations move into the transaction, so
+/// the handle is left empty (the caller still owns it and frees it). Build
+/// the batch with the `hk_batch_*` symbols (`hk_batch_set`,
+/// `hk_batch_set_json`, `hk_batch_patch`, `hk_batch_delete`,
+/// `hk_batch_delete_ext`).
+///
+/// Returns 0 on success, -1 on error (with `hk_last_error()` set).
+#[no_mangle]
+pub extern "C" fn hk_transaction_write_batch(
+    engine: *mut HK_Engine,
+    tx: *mut HK_Transaction,
+    batch: *mut HK_Batch,
+) -> i32 {
+    safety_shield!(-1, {
+        if engine.is_null() || tx.is_null() || batch.is_null() {
+            return set_last_error_err("null engine/tx/batch handle");
+        }
+        let engine = unsafe { &*engine };
+        let tx = unsafe { &mut *tx };
+        let batch = unsafe { &mut *batch };
+        let mutations = std::mem::take(&mut batch.ops);
+        match tx.tx.write_batch(&engine.db, mutations) {
             Ok(()) => {
                 clear_last_error();
                 0
