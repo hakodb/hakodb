@@ -29,7 +29,7 @@ Your app *is* the database host: ideal for local-first/offline-first products, d
 
 ## Key features
 
-- **Engine** — `open/put/get/delete/query`, atomic `write_batch`, serializable transactions, `upsert` (write, or update the document that holds the conflict target's value), `watch_collection` streams, subcollections; `open_exclusive` refuses a second writable engine on one data dir, `ensure_indexes` declares the boot schema in one idempotent call.
+- **Engine** — `open/put/get/delete/query`, atomic `write_batch`, serializable transactions, `upsert` (write, or update the document that holds the conflict target's value), `upsert_batch` (many rows, one conflict resolution, one atomic batch), `watch_collection` streams, subcollections; `open_exclusive` refuses a second writable engine on one data dir, `ensure_indexes` declares the boot schema in one idempotent call.
 - **Queries** — `eq/ne/gt/gte/lt/lte/in/notIn/arrayContains/match/contains/startsWith`, ordering, limit/offset, cursor bounds, `count/sum/avg/min/max`, `distinct` (one row per distinct value), cost-aware parallel planner with projection pushdown.
 - **Indexes** — secondary B-Tree, composite, full-text, HNSW vector (KNN, plus scored/filtered variants and RRF-fused hybrid text+vector search), graph (BFS/Dijkstra) with edge predicates; built asynchronously in the background, or declared up front with idempotent `ensure_indexes`.
 - **Storage** — tiered compaction, group-commit WAL, blob offloading, optional zstd compression (`compression` feature, default-on).

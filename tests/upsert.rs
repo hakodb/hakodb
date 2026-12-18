@@ -458,3 +458,344 @@ fn the_upsert_answers_the_same_over_the_index_and_the_scan_lane() {
         .collect();
     assert_eq!(indexed_ids, scan_ids, "the same documents");
 }
+
+// --- #690: the batch upsert ---
+
+/// #690: the batch upsert answers the same documents - and the same
+/// outcomes - as the per-row upserts (the differential).
+#[test]
+fn the_batch_upsert_answers_the_same_as_the_per_row_upserts() {
+    let engine = open("batch-differential-engine");
+    let manual = open("batch-differential-manual");
+    for db in [&engine, &manual] {
+        seed(db, "u1", "a@b", "alice");
+        seed(db, "u2", "c@d", "carol");
+    }
+
+    let batch = vec![
+        (
+            "u3".to_string(),
+            fields(&[("email", s("new@b")), ("name", s("dave"))]),
+        ),
+        (
+            "u4".to_string(),
+            fields(&[("email", s("a@b")), ("name", s("alice2"))]),
+        ),
+        (
+            "u5".to_string(),
+            fields(&[("email", s("c@d")), ("name", s("carol2"))]),
+        ),
+    ];
+    let outcomes = engine
+        .upsert_batch("users", "email", batch.clone())
+        .expect("batch upsert");
+    let manual_outcomes: Vec<(String, bool)> = batch
+        .iter()
+        .map(|(id, fields)| {
+            let outcome = manual.upsert("users", "email", id, fields.clone()).expect("upsert");
+            (outcome.doc_id, outcome.inserted)
+        })
+        .collect();
+    let batch_outcomes: Vec<(String, bool)> = outcomes
+        .iter()
+        .map(|outcome| (outcome.doc_id.clone(), outcome.inserted))
+        .collect();
+    assert_eq!(batch_outcomes, manual_outcomes, "the same outcomes");
+    assert_eq!(dump(&engine), dump(&manual), "the same documents");
+}
+
+/// #690: the rows that share a conflict value are decided **together** - a
+/// free value lands in ONE document (the first row's id), a taken value
+/// updates the one document (the last row wins).
+#[test]
+fn the_batch_upsert_merges_the_rows_that_share_a_conflict_value() {
+    let db = open("batch-merge");
+    seed(&db, "existing", "a@b", "alice");
+
+    let outcomes = db
+        .upsert_batch(
+            "users",
+            "email",
+            vec![
+                (
+                    "u1".to_string(),
+                    fields(&[("email", s("free@b")), ("name", s("first"))]),
+                ),
+                (
+                    "u2".to_string(),
+                    fields(&[("email", s("free@b")), ("name", s("second"))]),
+                ),
+                (
+                    "u3".to_string(),
+                    fields(&[("email", s("a@b")), ("name", s("third"))]),
+                ),
+                (
+                    "u4".to_string(),
+                    fields(&[("email", s("a@b")), ("name", s("fourth"))]),
+                ),
+            ],
+        )
+        .expect("batch upsert");
+
+    // The free value: one document, the first row's id.
+    assert_eq!(outcomes[0].doc_id, "u1");
+    assert!(outcomes[0].inserted, "the first row inserts the document");
+    assert_eq!(outcomes[1].doc_id, "u1", "the second row joins it");
+    assert!(!outcomes[1].inserted, "the second row did not insert it");
+    // The taken value: the matched document, the last row wins.
+    assert_eq!(outcomes[2].doc_id, "existing");
+    assert!(!outcomes[2].inserted);
+    assert_eq!(outcomes[3].doc_id, "existing");
+    assert!(!outcomes[3].inserted);
+
+    let doc = db.get("users", "u1").expect("get").expect("the document");
+    assert_eq!(
+        doc.get_path("name").cloned(),
+        Some(s("second")),
+        "the last row wins"
+    );
+    let doc = db
+        .get("users", "existing")
+        .expect("get")
+        .expect("the document");
+    assert_eq!(
+        doc.get_path("name").cloned(),
+        Some(s("fourth")),
+        "the last row wins"
+    );
+    assert_eq!(
+        doc.get_path("city").cloned(),
+        Some(s("paris")),
+        "the unnamed field survives"
+    );
+    let ids: Vec<String> = db
+        .query(Query::new("users"))
+        .expect("query")
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(ids.len(), 2, "one document per conflict value: {ids:?}");
+}
+
+/// #690: the refusals are loud - and the batch is **atomic**: nothing is
+/// written.
+#[test]
+fn the_batch_upsert_refuses_loudly_and_writes_nothing() {
+    let db = open("batch-refuse");
+    seed(&db, "u1", "a@b", "alice");
+    seed(&db, "u2", "a@b", "alice2");
+
+    // The conflict target does not identify a document.
+    let err = db
+        .upsert_batch(
+            "users",
+            "email",
+            vec![("u3".to_string(), fields(&[("email", s("a@b"))]))],
+        )
+        .expect_err("the conflict target does not identify a document");
+    assert!(err.to_string().contains("more than one document"), "{err}");
+
+    // The id is taken while the conflict target does not match.
+    let err = db
+        .upsert_batch(
+            "users",
+            "email",
+            vec![
+                (
+                    "u4".to_string(),
+                    fields(&[("email", s("free@b")), ("name", s("dave"))]),
+                ),
+                ("u1".to_string(), fields(&[("email", s("other@b"))])),
+            ],
+        )
+        .expect_err("the insert would replace the document");
+    assert!(err.to_string().contains("already exists"), "{err}");
+
+    // The conflict field is not among the written fields.
+    let err = db
+        .upsert_batch(
+            "users",
+            "email",
+            vec![("u5".to_string(), fields(&[("name", s("dave"))]))],
+        )
+        .expect_err("the conflict target's value is unknown");
+    assert!(
+        err.to_string().contains("not among the written fields"),
+        "{err}"
+    );
+
+    // Nothing was written: the batch is atomic.
+    let ids: Vec<String> = db
+        .query(Query::new("users"))
+        .expect("query")
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(ids.len(), 2, "the two seeded documents: {ids:?}");
+}
+
+/// #690: the conflict target's value may carry a **different numeric
+/// spelling** than the stored document (`Int(42)` stored, `Float(42.0)`
+/// written) - the compare joins the numeric types, so the row updates the
+/// matched document instead of inserting a duplicate.
+#[test]
+fn the_batch_upsert_matches_the_cross_type_numeric_conflict_target() {
+    let db = open("batch-cross-type");
+    let mut doc = HakoDoc::default();
+    doc.insert("serial", Value::Int(42));
+    db.put("things", "t1", &doc).expect("put");
+
+    let outcomes = db
+        .upsert_batch(
+            "things",
+            "serial",
+            vec![(
+                "t2".to_string(),
+                fields(&[("serial", Value::Float(42.0)), ("name", s("thing"))]),
+            )],
+        )
+        .expect("batch upsert");
+    assert!(!outcomes[0].inserted, "the matched document is updated");
+    assert_eq!(outcomes[0].doc_id, "t1");
+    let ids: Vec<String> = db
+        .query(Query::new("things"))
+        .expect("query")
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(ids.len(), 1, "no duplicate: {ids:?}");
+}
+
+/// #690: the resolution's **index** lane and its **scan** lane must answer
+/// the same - the batch's answer may not depend on whether the conflict
+/// field carries an index.
+#[test]
+fn the_batch_upsert_answers_the_same_over_the_index_and_the_scan_lane() {
+    let batch = vec![
+        (
+            "t2".to_string(),
+            fields(&[("serial", Value::Float(42.0)), ("name", s("thing"))]),
+        ),
+        (
+            "t3".to_string(),
+            fields(&[("serial", Value::Int(7)), ("name", s("other"))]),
+        ),
+    ];
+
+    let indexed = open("batch-indexed");
+    indexed.create_index("things", "serial").expect("index");
+    let mut doc = HakoDoc::default();
+    doc.insert("serial", Value::Int(42));
+    indexed.put("things", "t1", &doc).expect("put");
+    assert!(indexed.await_quiescent(std::time::Duration::from_secs(30)));
+    let over_index = indexed
+        .upsert_batch("things", "serial", batch.clone())
+        .expect("batch upsert");
+
+    let scan = open("batch-scan");
+    let mut doc = HakoDoc::default();
+    doc.insert("serial", Value::Int(42));
+    scan.put("things", "t1", &doc).expect("put");
+    let over_scan = scan
+        .upsert_batch("things", "serial", batch.clone())
+        .expect("batch upsert");
+
+    let indexed_outcomes: Vec<(String, bool)> = over_index
+        .iter()
+        .map(|outcome| (outcome.doc_id.clone(), outcome.inserted))
+        .collect();
+    let scan_outcomes: Vec<(String, bool)> = over_scan
+        .iter()
+        .map(|outcome| (outcome.doc_id.clone(), outcome.inserted))
+        .collect();
+    assert_eq!(indexed_outcomes, scan_outcomes, "the same outcomes");
+    let indexed_ids: Vec<String> = indexed
+        .query(Query::new("things"))
+        .expect("query")
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let scan_ids: Vec<String> = scan
+        .query(Query::new("things"))
+        .expect("query")
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(indexed_ids, scan_ids, "the same documents");
+}
+
+/// #690: the uniqueness gate applies as it does to every write.
+#[test]
+fn the_batch_upsert_runs_under_the_unique_index_gate() {
+    let db = open("batch-unique");
+    db.create_composite_index_ex(
+        "users",
+        vec![(
+            "email".into(),
+            hakodb::index::composite::definition::SortDirection::Asc,
+        )],
+        true,
+        false,
+        None,
+    )
+    .expect("the unique index");
+
+    let outcomes = db
+        .upsert_batch(
+            "users",
+            "email",
+            vec![(
+                "u1".to_string(),
+                fields(&[("email", s("a@b")), ("name", s("alice"))]),
+            )],
+        )
+        .expect("batch upsert");
+    assert!(outcomes[0].inserted);
+
+    // The same tuple again: the matched document re-claims **its own**
+    // tuple - a rewrite, not a new claim.
+    let outcomes = db
+        .upsert_batch(
+            "users",
+            "email",
+            vec![(
+                "u2".to_string(),
+                fields(&[("email", s("a@b")), ("name", s("alice2"))]),
+            )],
+        )
+        .expect("batch upsert");
+    assert!(!outcomes[0].inserted, "the matched document is updated");
+    assert_eq!(outcomes[0].doc_id, "u1");
+
+    // A different document claiming the tuple: the gate refuses. The
+    // conflict field is another one, so the row does not match the
+    // document that holds the tuple - the insert would claim it.
+    let err = db
+        .upsert_batch(
+            "users",
+            "name",
+            vec![(
+                "u3".to_string(),
+                fields(&[("email", s("a@b")), ("name", s("bob"))]),
+            )],
+        )
+        .expect_err("the gate refuses");
+    assert!(matches!(err.kind(), ErrorKind::UniqueViolation), "{err:?}");
+}
+
+/// #690: an empty batch is a no-op.
+#[test]
+fn the_batch_upsert_of_no_rows_writes_nothing() {
+    let db = open("batch-empty");
+    let outcomes = db
+        .upsert_batch("users", "email", Vec::new())
+        .expect("batch upsert");
+    assert!(outcomes.is_empty());
+    let ids: Vec<String> = db
+        .query(Query::new("users"))
+        .expect("query")
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert!(ids.is_empty(), "nothing was written");
+}

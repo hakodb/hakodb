@@ -1342,6 +1342,73 @@ pub struct DropReport {
     pub collections_dropped: Vec<String>,
 }
 
+/// #690: the conflict value's **class** - the bucket the compare's
+/// cross-type rules put it in.
+///
+/// Two values that compare equal always share a class; the class is a
+/// **superset** (the compare confirms the match). The class is the numeric
+/// value for the numbers (the compare joins `Int`/`Float`, the numeric
+/// strings and the bools as 0/1), the string's own bytes for the other
+/// strings, and the value's own encoding for the rest.
+fn conflict_class(value: &Value) -> Vec<u8> {
+    fn numeric(bits: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(9);
+        out.push(0);
+        out.extend_from_slice(&bits.to_le_bytes());
+        out
+    }
+    match value {
+        Value::Int(i) => numeric((*i as f64).to_bits()),
+        Value::Float(f) => numeric(f.to_bits()),
+        Value::Bool(b) => numeric(if *b { 1.0f64 } else { 0.0f64 }.to_bits()),
+        Value::String(s) => {
+            if let Ok(i) = s.parse::<i64>() {
+                return numeric((i as f64).to_bits());
+            }
+            if let Ok(f) = s.parse::<f64>() {
+                if f.is_finite() {
+                    return numeric(f.to_bits());
+                }
+            }
+            if let Some(b) = crate::query::filter::parse_bool_like(s) {
+                return numeric(if b { 1.0f64 } else { 0.0f64 }.to_bits());
+            }
+            let mut out = Vec::with_capacity(s.len() + 1);
+            out.push(1);
+            out.extend_from_slice(s.as_bytes());
+            out
+        }
+        other => {
+            let mut out = Vec::with_capacity(16);
+            out.push(2);
+            out.extend_from_slice(&crate::index::index_key::encode_scalar(other));
+            out
+        }
+    }
+}
+
+/// #690: the merged fields of the rows that land in **one** document: the
+/// rows in order, the last one wins (the field keeps its first position).
+fn merge_row_fields(
+    rows: &[(String, Vec<(String, Value)>)],
+    group: &[usize],
+) -> Vec<(String, Value)> {
+    let mut out: Vec<(String, Value)> = Vec::new();
+    let mut at: HashMap<&str, usize> = HashMap::new();
+    for row in group {
+        for (name, value) in &rows[*row].1 {
+            match at.get(name.as_str()) {
+                Some(position) => out[*position].1 = value.clone(),
+                None => {
+                    at.insert(name.as_str(), out.len());
+                    out.push((name.clone(), value.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
 impl Hako {
     /// The document format is single: every write is `VERSION 5`.
     fn encode_doc_bytes(doc: &crate::document::hako_doc::HakoDoc) -> Vec<u8> {
@@ -5868,6 +5935,226 @@ impl Hako {
                 "the conflict target matches more than one document - the collection needs a unique index on the field".into(),
             )),
         }
+    }
+
+    /// Upsert many documents, resolving every conflict target in one pass.
+    ///
+    /// The rows are `(document id, fields)` pairs; the conflict field must
+    /// be among the fields (its value is the conflict target's value).
+    /// The outcome is one entry per row, in the rows' order.
+    ///
+    /// * the **resolution** is ONE query over the rows' conflict values
+    ///   (the engine's `IN` filter) - not one query per row;
+    /// * the rows that share a conflict value are decided **together**:
+    ///   the same matched document may be updated by several rows (the
+    ///   last one wins, in the rows' order), and the rows that share a
+    ///   **free** conflict value land in **one** document (the first row's
+    ///   id; the last row's fields win - the first row's outcome says
+    ///   `inserted`, the others say they were merged into it);
+    /// * the rows that do not conflict are **inserted** (the engine's put),
+    ///   and the single upsert's rules hold: an id that is already taken
+    ///   while the conflict target does not match is an **error** (never a
+    ///   silent overwrite), and more than one document holding a conflict
+    ///   value is an **error**;
+    /// * the **atomicity** is the engine's: one `write_batch` - every row
+    ///   lands or none does;
+    /// * the **uniqueness gate** applies as it does to every write.
+    ///
+    /// The call needs the collection's **query** access (the resolution),
+    /// its **get** access (the id check) and its **batch** access (the
+    /// write).
+    ///
+    /// The **concurrency** is the engine's honest rule (as for the single
+    /// upsert): the resolution is a read-then-write, so without a unique
+    /// index on the conflict field two concurrent batches of the same key
+    /// can both insert.
+    pub fn upsert_batch(
+        &self,
+        collection: &str,
+        conflict_field: &str,
+        rows: Vec<(String, Vec<(String, Value)>)>,
+    ) -> Result<Vec<UpsertOutcome>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        if conflict_field.contains('.') {
+            return Err(HakoError::InvalidInput(
+                "the conflict target must be a top-level field".into(),
+            ));
+        }
+        // The conflict value per row: the field must be among the written
+        // fields (there is no second value to keep in sync).
+        let mut values: Vec<Value> = Vec::with_capacity(rows.len());
+        for (id, fields) in &rows {
+            let value = fields
+                .iter()
+                .find(|(name, _)| name == conflict_field)
+                .map(|(_, value)| value.clone())
+                .ok_or_else(|| {
+                    HakoError::InvalidInput(format!(
+                        "the conflict target's field is not among the written fields (row {id})"
+                    ))
+                })?;
+            values.push(value);
+        }
+
+        // The resolution: ONE query over the rows' conflict values - not one
+        // query per row. The query path decodes the documents, so a matched
+        // document's own conflict value maps back to the rows that update
+        // it.
+        let query = crate::query::query::Query::new(collection).where_filter(
+            conflict_field,
+            crate::query::filter::Operator::In,
+            Value::Array(values.clone()),
+        );
+        let matched = self.query(query)?;
+
+        // The rows by their conflict class - the candidate rows for a
+        // matched document (the class is a superset; the compare decides).
+        let mut by_class: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        for (index, value) in values.iter().enumerate() {
+            by_class
+                .entry(conflict_class(value))
+                .or_default()
+                .push(index);
+        }
+
+        // The matched documents: the rows that update each one.
+        let mut updates: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut update_at: HashMap<String, usize> = HashMap::new();
+        // The row -> the document that claimed it (a second document would
+        // make the conflict target ambiguous).
+        let mut claimed: HashMap<usize, String> = HashMap::new();
+        for (id, doc) in &matched {
+            let Some(stored) = doc.get(conflict_field) else {
+                continue;
+            };
+            let candidates = by_class
+                .get(&conflict_class(stored))
+                .cloned()
+                .unwrap_or_default();
+            for row in candidates {
+                if !crate::query::filter::compare_values(
+                    stored,
+                    &crate::query::filter::Operator::Eq,
+                    &values[row],
+                ) {
+                    continue;
+                }
+                // The conflict target must identify ONE document.
+                if let Some(other) = claimed.get(&row) {
+                    if other != id {
+                        return Err(HakoError::QueryError(
+                            "the conflict target matches more than one document - the collection needs a unique index on the field".into(),
+                        ));
+                    }
+                }
+                claimed.insert(row, id.clone());
+                match update_at.get(id) {
+                    Some(position) => updates[*position].1.push(row),
+                    None => {
+                        update_at.insert(id.clone(), updates.len());
+                        updates.push((id.clone(), vec![row]));
+                    }
+                }
+            }
+        }
+
+        // The rows that do not conflict: they are inserted, and the rows
+        // that share a conflict value land in ONE document (the first
+        // row's id).
+        let mut inserts: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut insert_at: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        for (index, value) in values.iter().enumerate() {
+            if claimed.contains_key(&index) {
+                continue;
+            }
+            let groups = insert_at.entry(conflict_class(value)).or_default();
+            let mut group = None;
+            for candidate in groups.iter() {
+                let representative = &values[inserts[*candidate].1[0]];
+                if crate::query::filter::compare_values(
+                    representative,
+                    &crate::query::filter::Operator::Eq,
+                    value,
+                ) {
+                    group = Some(*candidate);
+                    break;
+                }
+            }
+            match group {
+                Some(position) => inserts[position].1.push(index),
+                None => {
+                    let position = inserts.len();
+                    inserts.push((rows[index].0.clone(), vec![index]));
+                    groups.push(position);
+                }
+            }
+        }
+
+        // The id rules: an id that is already taken while the conflict
+        // target does not match is an error (the insert would **replace**
+        // that document - a silent overwrite).
+        let mut insert_ids: HashSet<&str> = HashSet::new();
+        for (doc_id, _) in &inserts {
+            if !insert_ids.insert(doc_id.as_str()) {
+                return Err(HakoError::QueryError(
+                    "two rows insert the same document id - the conflict target does not match"
+                        .into(),
+                ));
+            }
+            if self.exists(collection, doc_id)? {
+                return Err(HakoError::QueryError(
+                    "the document's id already exists and the conflict target does not match".into(),
+                ));
+            }
+        }
+
+        // The outcomes: one per row, in the rows' order.
+        let mut outcomes: Vec<Option<UpsertOutcome>> = vec![None; rows.len()];
+        let mut mutations: Vec<BatchMutation> =
+            Vec::with_capacity(updates.len() + inserts.len());
+        // The matched documents: one patch per document (the rows that
+        // share it are merged - the last one wins).
+        for (id, group) in &updates {
+            mutations.push(BatchMutation::Patch {
+                collection: collection.to_string(),
+                doc_id: id.clone(),
+                updates: merge_row_fields(&rows, group),
+            });
+            for row in group {
+                outcomes[*row] = Some(UpsertOutcome {
+                    doc_id: id.clone(),
+                    inserted: false,
+                });
+            }
+        }
+        // The inserts: one put per document.
+        for (doc_id, group) in &inserts {
+            let mut doc = HakoDoc::default();
+            for (name, value) in merge_row_fields(&rows, group) {
+                doc.insert(name, value);
+            }
+            mutations.push(BatchMutation::Put {
+                collection: collection.to_string(),
+                doc_id: doc_id.clone(),
+                doc,
+            });
+            for (position, row) in group.iter().enumerate() {
+                outcomes[*row] = Some(UpsertOutcome {
+                    doc_id: doc_id.clone(),
+                    // The first row of the group inserts the document; the
+                    // others are merged into it.
+                    inserted: position == 0,
+                });
+            }
+        }
+        // ONE atomic batch: every row lands or none does.
+        self.write_batch(mutations)?;
+        Ok(outcomes
+            .into_iter()
+            .map(|outcome| outcome.expect("every row has an outcome"))
+            .collect())
     }
 
     pub fn delete_where(&self, query: crate::query::query::Query) -> Result<usize> {

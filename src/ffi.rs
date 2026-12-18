@@ -4655,6 +4655,113 @@ pub extern "C" fn hk_upsert(
     })
 }
 
+/// Upsert many documents by conflict target: one resolution, one batch.
+///
+/// `rows_json` is a JSON array of `{"id": "<the document's id>", "fields":
+/// {<field>: <value>}}` objects; the conflict field must be among the
+/// written fields (its value is the conflict target's value). Returns a
+/// JSON array of `{"id": "<the document's id>", "inserted": true}` objects
+/// (one per row, in the rows' order), or NULL on error (with
+/// `hk_last_error()` set). Free the returned string with `hk_string_free`.
+#[no_mangle]
+pub extern "C" fn hk_upsert_batch(
+    engine: *mut HK_Engine,
+    collection: *const c_char,
+    conflict_field: *const c_char,
+    rows_json: *const c_char,
+) -> *mut c_char {
+    safety_shield!(std::ptr::null_mut(), {
+        if engine.is_null() || rows_json.is_null() {
+            set_last_error_err("null engine/rows handle");
+            return std::ptr::null_mut();
+        }
+        let collection = match cstr_to_string(collection) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error_err(e);
+                return std::ptr::null_mut();
+            }
+        };
+        let conflict_field = match cstr_to_string(conflict_field) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error_err(e);
+                return std::ptr::null_mut();
+            }
+        };
+        let raw = match parse_json_arg(rows_json, "rows") {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error_err(e);
+                return std::ptr::null_mut();
+            }
+        };
+        let Some(items) = raw.as_array() else {
+            set_last_error_err("rows must be a JSON array");
+            return std::ptr::null_mut();
+        };
+        let mut rows: Vec<(String, Vec<(String, Value)>)> = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(object) = item.as_object() else {
+                set_last_error_err("each row must be a JSON object");
+                return std::ptr::null_mut();
+            };
+            let Some(id) = object.get("id").and_then(|v| v.as_str()) else {
+                set_last_error_err("row.id must be a string");
+                return std::ptr::null_mut();
+            };
+            let Some(fields) = object.get("fields").and_then(|v| v.as_object()) else {
+                set_last_error_err("row.fields must be an object");
+                return std::ptr::null_mut();
+            };
+            let mut row_fields: Vec<(String, Value)> = Vec::with_capacity(fields.len());
+            for (name, value) in fields {
+                match Value::from_json(value.clone()) {
+                    Ok(v) => row_fields.push((name.clone(), v)),
+                    Err(e) => {
+                        set_last_error_err(e);
+                        return std::ptr::null_mut();
+                    }
+                }
+            }
+            rows.push((id.to_string(), row_fields));
+        }
+
+        let engine = unsafe { &*engine };
+        match engine
+            .db
+            .upsert_batch(&collection, &conflict_field, rows)
+        {
+            Ok(outcomes) => {
+                let json = serde_json::Value::Array(
+                    outcomes
+                        .into_iter()
+                        .map(|outcome| {
+                            serde_json::json!({
+                                "id": outcome.doc_id,
+                                "inserted": outcome.inserted,
+                            })
+                        })
+                        .collect(),
+                )
+                .to_string();
+                match CString::new(json) {
+                    Ok(c_str) => {
+                        clear_last_error();
+                        c_str.into_raw()
+                    }
+                    Err(_) => std::ptr::null_mut(),
+                }
+            }
+            Err(e) => {
+                set_last_error_err(e);
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+
 // --- 1. INDEX MANAGEMENT ---
 
 /// Declare several secondary and composite indexes in one pass.
