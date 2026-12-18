@@ -6066,29 +6066,33 @@ impl Hako {
                 union.extend(ids);
                 Some(())
             };
+            // The index's key census for this field (once): a spelling the
+            // index cannot hold contributes nothing, so a bound that
+            // bridges to no held type needs no closure.
+            let sec = indexes
+                .secondary
+                .get(&query.collection)
+                .and_then(|m| m.get(&filter.field));
             for value in values {
                 // #701: the index's keys are **type-tagged** (an `Int(42)`
                 // and a `Float(42.0)` are different keys), but the compare
-                // joins the numeric types - so a bound that **bridges** to
-                // another type must probe every spelling the compare
-                // accepts (the planner's alternatives closure). And the
-                // index's flags must show the closure is **exhaustive** for
-                // this field (the planner's claim gate): otherwise the
+                // joins the numeric types - so a bound that bridges to a
+                // type the index holds must probe every spelling the
+                // compare accepts (the planner's alternatives closure). And
+                // the index's flags must show the closure is **exhaustive**
+                // for this field (the planner's claim gate): otherwise the
                 // lookup answers a **partial** match set and its "no match"
                 // is a wrong answer - a missed update for a mutation, a
                 // **duplicate** for an upsert.
-                if !crate::query::planner::QueryPlanner::claim_exhaustive(
-                    &indexes,
-                    &query.collection,
-                    &filter.field,
-                    &value,
-                ) {
-                    return None;
-                }
-                // A bound that does not bridge needs no closure: its own key
-                // is the whole match set (and the hot path - a plain string
-                // key - pays no allocation).
-                if crate::query::planner::QueryPlanner::bridged_bound(&value) {
+                if crate::query::planner::QueryPlanner::bound_bridges_to_held_keys(sec, &value) {
+                    if !crate::query::planner::QueryPlanner::claim_exhaustive(
+                        &indexes,
+                        &query.collection,
+                        &filter.field,
+                        &value,
+                    ) {
+                        return None;
+                    }
                     for alternative in
                         crate::query::planner::QueryPlanner::numeric_alternatives(&value)
                     {
