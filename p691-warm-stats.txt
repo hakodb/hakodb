@@ -1,0 +1,54 @@
+lane             metric                         new                        base    ratio
+seed             ms            99.234 cv  7.3% n10         97.875 cv  3.1% n10     1.01x
+seed             rate      100800.000 cv  7.7% n10     102150.000 cv  3.1% n10     0.99x
+index_build      ms           241.551 cv 30.5% n10        205.288 cv 34.5% n10     1.18x  <-- new SLOWER
+index_build      rate          20.500 cv 24.4% n10         24.000 cv 19.7% n10     0.85x  <-- new SLOWER
+write            ms             7.761 cv 21.1% n10          6.966 cv 20.8% n10     1.11x  <-- new SLOWER
+write            rate       64950.000 cv 20.9% n10      71800.000 cv 16.8% n10     0.90x  <-- new SLOWER
+batch_write      ms             5.930 cv 25.8% n10          4.846 cv 25.5% n10     1.22x  <-- new SLOWER
+batch_write      rate       86500.000 cv 23.4% n10     103150.000 cv 16.7% n10     0.84x  <-- new SLOWER
+patch            ms             1.211 cv  4.9% n10          1.182 cv 18.5% n10     1.02x
+patch            rate      413100.000 cv  5.2% n10     423000.000 cv 12.7% n10     0.98x
+transaction      ms             3.224 cv  8.0% n10          3.133 cv 13.1% n10     1.03x
+transaction      rate      155150.000 cv  7.3% n10     159600.000 cv  9.4% n10     0.97x
+point_read       ms             0.881 cv 11.0% n10          0.796 cv 15.6% n10     1.11x  <-- new SLOWER
+point_read       rate      569100.000 cv 10.4% n10     627850.000 cv 10.6% n10     0.91x  <-- new SLOWER
+point_read_typed ms             0.436 cv 13.4% n10          0.407 cv 17.4% n10     1.07x  <-- new SLOWER
+point_read_typed rate     1150000.000 cv 11.4% n10    1230000.000 cv 11.1% n10     0.93x  <-- new SLOWER
+indexed_query    ms             0.126 cv  7.2% n10          0.119 cv 22.2% n10     1.05x  <-- new SLOWER
+indexed_query    rate        7950.000 cv  7.0% n10       8350.000 cv 13.3% n10     0.95x
+composite_query  ms             0.129 cv  7.2% n10          0.122 cv 22.3% n10     1.05x  <-- new SLOWER
+composite_query  rate        7800.000 cv  7.2% n10       8200.000 cv 13.2% n10     0.95x
+range_query      ms             0.099 cv 12.8% n10          0.093 cv 19.3% n10     1.05x  <-- new SLOWER
+range_query      rate       10150.000 cv 10.1% n10      10750.000 cv 11.8% n10     0.94x  <-- new SLOWER
+cursor           ms             0.639 cv  5.1% n10          0.622 cv 20.5% n10     1.03x
+cursor           rate       15650.000 cv  4.9% n10      16050.000 cv 12.3% n10     0.98x
+offset           ms             0.659 cv  5.2% n10          0.641 cv 21.8% n10     1.03x
+offset           rate       15200.000 cv  4.8% n10      15550.000 cv 12.8% n10     0.98x
+aggregation      ms             0.138 cv 15.4% n10          0.138 cv  2.2% n10     1.00x
+aggregation      rate        7250.000 cv 11.1% n10       7250.000 cv  2.5% n10     1.00x
+full_scan        ms             1.090 cv 11.3% n10          1.099 cv  5.4% n10     0.99x
+full_scan        rate         918.000 cv  9.3% n10        910.500 cv  5.0% n10     1.01x
+fts_query        ms             1.091 cv  7.6% n10          1.083 cv  3.7% n10     1.01x
+fts_query        rate         916.500 cv  6.8% n10        923.500 cv  3.6% n10     0.99x
+bulk_delete      ms             5.018 cv  6.6% n10          4.825 cv  1.8% n10     1.04x
+bulk_delete      rate      124950.000 cv  6.2% n10     130000.000 cv  1.7% n10     0.96x
+
+checksums:
+  OK seed               ['10000:49995000']
+  OK index_build        ['indexes:built']
+  OK write              ['500:0']
+  OK batch_write        ['500:0']
+  OK patch              ['500:124750']
+  OK transaction        ['500:124750']
+  OK point_read         ['500:2499971']
+  OK point_read_typed   ['500:2499971']
+  OK indexed_query      ['100:25782']
+  OK composite_query    ['100:321100']
+  OK range_query        ['100:304950']
+  OK cursor             ['500:124750']
+  OK offset             ['500:124750']
+  OK aggregation        ['627:2135199']
+  OK full_scan          ['100:123750']
+  OK fts_query          ['100:25782']
+  OK bulk_delete        ['627:0']

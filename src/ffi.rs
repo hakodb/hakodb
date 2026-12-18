@@ -393,6 +393,7 @@ fn hako_doc_from_json(raw: *const c_char) -> Result<HakoDoc, String> {
     }
     Ok(doc)
 }
+
 fn parse_filter_op(name: &str) -> Result<Operator, String> {
     // #612: the shared lookup - the filter grammar and the `array_all`
     // element predicate resolve their operator through the same function,
