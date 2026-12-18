@@ -193,6 +193,7 @@ pub enum Stmt {
     Upsert(Upsert),
     Update(Update),
     Delete(Delete),
+    Batch(Batch),
     Begin,
     Commit,
     Rollback,
@@ -218,6 +219,29 @@ pub enum Projection { All, Items(Vec<SelectItem>) }
 pub struct SelectItem {
     pub expr: Expr,
     pub alias: Option<String>,
+}
+
+// The write statements carry a row list: the single-row form is the
+// one-row case, and the multi-row form is the same statement with one
+// row per object.
+pub struct Insert {
+    pub collection: CollectionPath,
+    pub rows: Vec<WriteRow>,
+}
+
+pub struct Upsert {
+    pub collection: CollectionPath,
+    pub conflict_field: String,
+    pub rows: Vec<WriteRow>,
+}
+
+pub struct WriteRow {
+    pub doc_id: Option<Expr>,       // the multi-row form's `ID` member
+    pub values: Vec<ObjectMember>,
+}
+
+pub struct Batch {
+    pub statements: Vec<Stmt>,
 }
 
 pub enum Expr {

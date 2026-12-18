@@ -351,8 +351,7 @@ fn the_inline_upsert_resolves_the_rows_together() {
 }
 
 #[test]
-fn the_inline_upsert_updates_the_matched_document() {
-    let (db, dir) = fixture("inline-update");
+fn the_inline_upsert_updates_the_matched_document() {    let (db, dir) = fixture("inline-update");
     // The conflict branch: the **matched** document's id is kept, and the
     // written fields are merged into it.
     let rows = db
@@ -376,8 +375,60 @@ fn the_inline_upsert_updates_the_matched_document() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-// ---------------------------------------------------------- the plan parity
+#[test]
+fn the_block_may_write_several_collections() {
+    let (db, dir) = fixture("collections");
+    // The engine's batch takes many collections - the language allows it,
+    // and the atomicity is the engine's.
+    db.hql(
+        "BATCH;
+           INSERT INTO users ID 'u3' VALUES {name: 'carol'};
+           INSERT INTO events ID 'e1' VALUES {kind: 'signup'};
+         END;",
+        &HqlParams::new(),
+    )
+    .expect("hql");
+    assert!(db.get("users", "u3").expect("get").is_some());
+    assert!(db.get("events", "e1").expect("get").is_some());
+    std::fs::remove_dir_all(&dir).ok();
+}
 
+#[test]
+fn the_blocks_upsert_decides_its_rows_together() {
+    let (db, dir) = fixture("block-upsert");
+    // The rows that share a conflict value land in **one** document (the
+    // first row's id) - the engine's batch upsert's rule.
+    let rows = db
+        .hql(
+            "BATCH;
+               UPSERT INTO users CONFLICT email VALUES {ID: 'u3', email: 'e@f', name: 'carol'},
+                                                       {ID: 'u4', email: 'e@f', name: 'carol2'};
+             END;",
+            &HqlParams::new(),
+        )
+        .expect("hql");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, "u3");
+    assert_eq!(
+        column(&rows[0], "upserted"),
+        &Value::String("inserted".into())
+    );
+    assert_eq!(rows[1].id, "u3");
+    assert_eq!(
+        column(&rows[1], "upserted"),
+        &Value::String("updated".into())
+    );
+    assert!(db.get("users", "u4").expect("get").is_none());
+    let stored = db.get("users", "u3").expect("get").expect("the document");
+    assert_eq!(
+        field(&stored, "name"),
+        Some(Value::String("carol2".into())),
+        "the last row's fields win"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---------------------------------------------------------- the plan parity
 #[test]
 fn the_block_lowers_to_its_statements() {
     let lowered = lower_one(
