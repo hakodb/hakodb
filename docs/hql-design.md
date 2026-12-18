@@ -1042,7 +1042,7 @@ that adds no FFI symbol keeps the header byte-identical.
 | **6** | the mutation commands + the transactions | Phase 2's differential tests **and #584** (the `patch_where`/`delete_where` bug - a wrong-result fix ships alone) |
 | **7** | the FFI + hakojs exposure, the docs | Phase 2-6 |
 | **8** | the SQL surface: the aggregate + grouped commands, `HAVING`, the `JOIN` command, `UPSERT`, `DISTINCT` - each item its own issue, its own PR, its own measurement (**the aggregate + grouped commands shipped - #679; the `HAVING` shipped - #683; the `JOIN` command shipped - #685; the `UPSERT` shipped - #687; the `DISTINCT` shipped - #693, on the engine's #675**) | the language-only items need nothing; `DISTINCT`, the subquery and the window functions need their **generic engine issues** first (#675, #676, #677) |
-| **9** | the HQL write batch: the block (`BATCH ... END`) and the inline SQL-style multi-row shape, over the insert/update/delete/upsert lanes - **its own phase** (#688) | the engine's upsert, the engine's batch upsert and the batch that joins a transaction - the **generic engine issues** first (#689, #690, #691) |
+| **9** | the HQL write batch: the block (`BATCH ... END`) and the inline SQL-style multi-row shape, over the insert/update/delete/upsert lanes - **its own phase** (#688) - **shipped** | the engine's upsert, the engine's batch upsert and the batch that joins a transaction - the **generic engine issues** first (#689, #690, #691 - all shipped) |
 | **10** | the performance tuning round: the §8.2 queue, worked as one phase (each item its own issue, its own PR, its own measurement) - **the last phase** | the §8.1 capability studies (done) |
 
 **The release cadence:** every phase ships with a **patch bump** after it
