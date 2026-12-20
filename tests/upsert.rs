@@ -241,6 +241,46 @@ fn the_upsert_does_not_duplicate_while_the_index_backfills() {
     assert_eq!(ids.len(), 1, "no duplicate: {ids:?}");
 }
 
+/// #711: the sequential upsert loop - every call writes, so every call
+/// leaves an index op queued behind the index worker. The resolution must
+/// stay exact: the queued writes are folded into the index answer, so the
+/// match is still found (no duplicate) and the update branch runs.
+#[test]
+fn the_sequential_upsert_finds_the_match_behind_the_queued_writes() {
+    let db = open("sequential");
+    db.create_index("users", "email").expect("index");
+    for i in 0..20 {
+        seed(&db, &format!("u{i}"), &format!("u{i}@b"), "alice");
+    }
+    // The index is ready: the backfill is done.
+    assert!(
+        db.await_quiescent(std::time::Duration::from_secs(10)),
+        "the index must settle"
+    );
+
+    for i in 0..20 {
+        let outcome = db
+            .upsert(
+                "users",
+                "email",
+                &format!("other-{i}"),
+                fields(&[("email", s(&format!("u{i}@b"))), ("name", s("alice2"))]),
+            )
+            .expect("upsert");
+        assert!(!outcome.inserted, "the matched document is updated");
+        assert_eq!(outcome.doc_id, format!("u{i}"), "the matched document's id is kept");
+    }
+
+    // No duplicate: the collection still holds the twenty documents.
+    let ids: Vec<String> = db
+        .query(Query::new("users"))
+        .expect("query")
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(ids.len(), 20, "no duplicate: {ids:?}");
+}
+
 /// The id is already taken while the conflict target does not match: the
 /// insert would **replace** that document - the upsert refuses, loudly.
 #[test]
