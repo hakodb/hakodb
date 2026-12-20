@@ -2,6 +2,49 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.26.6 - The conflict resolution reads the index while the writes are queued
+
+The **patch** release that makes the engine's **upsert** usable in a write
+loop: the conflict lookup used to fall back to a **full collection scan**
+on every call after the first, because the index worker had not applied
+the previous call's write yet.
+
+**The rule**
+
+The index is updated **asynchronously**: a write that is still queued is
+not in the index yet. A reader that trusts the index blindly answers "no
+match" for a document that exists - and the upsert would insert a
+**duplicate** (#704). So the resolution did not trust the index while any
+write was pending: it scanned the collection instead. Exact, but
+O(collection) per call - a sequential loop of 500 upserts over 10k
+documents paid 500 scans.
+
+The engine now keeps the **queued writes** (the index ops the worker has
+not applied yet) per collection and folds them into the index answer:
+the document that moved into the conflict value comes in, the one that
+moved away drops out. The answer stays **exact** without waiting for the
+worker, so the index is the answer again - and the scan remains the
+answer whenever the index cannot serve the field (no secondary index for
+it, a bound the index cannot answer exhaustively, an open-time recovery or
+a backfill in flight).
+
+**No semantics change**: the conflict resolution, the "taken id" error, the
+multiple-match error, `UpsertOutcome` and the write order are as they
+were. **No public API change and no new FFI symbol** - the C header is
+byte-identical.
+
+**The measurement**
+
+* the box's lane A/B (10 phases, both orders interleaved, 10k documents,
+  500 upserts): the `upsert` lane **1650.9 ms -> 34.2 ms** (a **48x**
+  faster median; the paired per-phase ratio **0.021x**, 0 of 10 phases
+  slower). Cold start: **1363.7 ms -> 36.8 ms** (**37x**; paired 0.027x).
+* the `batch_upsert` lane (one resolution, one batch) is unchanged
+  (1.00x) - it never scanned.
+* the other lanes stay inside the null control's band (the null control:
+  the same binary on both sides).
+
+
 ### v0.26.5 - The HQL write batch: the block and the inline multi-row forms
 
 The **patch** release that carries the HQL **Phase 9**: the language's
