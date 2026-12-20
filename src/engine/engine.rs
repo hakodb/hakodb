@@ -1041,6 +1041,10 @@ pub(crate) enum IndexOp {
     },
 }
 
+/// The index ops the worker has not applied yet, in the worker's order
+/// (#711): the overlay the conflict resolution folds into the index answer.
+type PendingIndexOps = VecDeque<Arc<Vec<IndexEntry>>>;
+
 /// Snapshot of background activity behind `Hako::await_quiescent`.
 /// Fresh writes settle through four stages â€” open-time index recovery,
 /// async index updates, blob persistence, periodic maintenance â€” and a
@@ -1167,6 +1171,15 @@ pub struct Hako {
     /// quiescence. Entries stay at zero after drain (bounded by collections)
     /// so a concurrent enqueue can never race a map removal.
     index_inflight_by_collection: Arc<RwLock<HashMap<String, Arc<AtomicUsize>>>>,
+    /// The index ops the worker has not applied yet (#711), per collection.
+    /// The index is updated asynchronously: a write that is still queued is
+    /// not in the index yet. A reader that trusts the index blindly answers
+    /// "no match" for a document that exists - and the upsert would insert a
+    /// **duplicate** (#704). The conflict resolution reads this overlay
+    /// together with the index, so its answer is exact without waiting for
+    /// the worker (the scan fallback stays the answer when the index cannot
+    /// serve the field at all).
+    pending_index_entries: Arc<RwLock<HashMap<String, PendingIndexOps>>>,
     /// ponytail: create_*_index backfill threads in flight (one per index
     /// build over existing docs). Quiescence covers these too â€” an index
     /// that exists-but-is-backfilling otherwise serves partial results
@@ -1525,8 +1538,14 @@ impl Hako {
         let index_inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let index_inflight_by_collection =
             Arc::new(RwLock::new(HashMap::<String, Arc<AtomicUsize>>::new()));
+        // #711: the overlay of the ops the worker has not applied yet. The
+        // worker drops each op from its collection's queue once it is
+        // applied; a reader folds the queue into the index answer.
+        let pending_index_entries =
+            Arc::new(RwLock::new(HashMap::<String, PendingIndexOps>::new()));
         let idx_clone = Arc::clone(&indexes);
         let index_inflight_worker = Arc::clone(&index_inflight);
+        let pending_entries_worker = Arc::clone(&pending_index_entries);
         let storage_persist = Arc::clone(&index_storage);
         // P2: blob-resident embeddings resolve through the owning shard's
         // blob manager (clone is one Arc bump; resolution itself is gated
@@ -1675,6 +1694,22 @@ impl Hako {
                         let _ = persist.flush_log();
                         pending.fetch_sub(1, Ordering::AcqRel);
                         index_inflight_worker.fetch_sub(1, Ordering::Relaxed);
+                        // #711: the op is in the index now - the overlay no
+                        // longer needs it. The queue is per collection and
+                        // FIFO (the channel is FIFO and the worker is
+                        // single), so the front is this op.
+                        if let Ok(mut map) = pending_entries_worker.write() {
+                            if let Some(queue) = map.get_mut(&collection) {
+                                let front_is_this = queue
+                                    .front()
+                                    .is_some_and(|queued| Arc::ptr_eq(queued, &entries));
+                                if front_is_this {
+                                    queue.pop_front();
+                                } else {
+                                    queue.retain(|queued| !Arc::ptr_eq(queued, &entries));
+                                }
+                            }
+                        }
                     }
 
                 }
@@ -1953,6 +1988,7 @@ impl Hako {
             index_tx,
             index_inflight,
             index_inflight_by_collection,
+            pending_index_entries,
             backfill_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             backfill_progress: Arc::new(Mutex::new(HashMap::new())),
             index_touched: Arc::new(Mutex::new(std::collections::HashSet::new())),
@@ -5905,20 +5941,16 @@ impl Hako {
             })?;
 
         // The lookup: the documents whose conflict field holds the value.
-        // The index lane answers the ids without decoding the documents -
-        // but only while the index is **ready**: a backfill in flight would
-        // answer a partial match set, and a stale "no match" here would
-        // insert a **duplicate** (a silent wrong result). The generic path
-        // scans instead.
+        // The index answers it in O(matches) - with the queued writes folded
+        // in, so the answer is exact even while the index worker is behind
+        // (#711). The scan remains the answer when the index cannot serve
+        // the field (or is still incomplete: the open-time recovery, a
+        // backfill).
         let mut query = crate::query::query::Query::new(collection);
-        query = query.where_eq(conflict_field, conflict_value);
-        let ids = if self.index_query_ready(collection) {
-            match self.matching_ids_from_index(&query) {
-                Some(ids) => ids,
-                None => self.query(query)?.into_iter().map(|(id, _)| id).collect(),
-            }
-        } else {
-            self.query(query)?.into_iter().map(|(id, _)| id).collect()
+        query = query.where_eq(conflict_field, conflict_value.clone());
+        let ids = match self.conflict_ids_from_index(collection, conflict_field, &conflict_value) {
+            Some(ids) => ids,
+            None => self.query(query)?.into_iter().map(|(id, _)| id).collect(),
         };
 
         match ids.as_slice() {
@@ -6456,6 +6488,114 @@ impl Hako {
             ids.truncate(limit);
         }
         Some(ids)
+    }
+
+    /// The value the secondary index holds for `field` - the virtual fields
+    /// included ("id" resolves from the key, "_time" from the metadata), the
+    /// same rule the index's own insert/uninsert use.
+    fn indexed_field_value(doc: &HakoDoc, doc_id: &str, field: &str) -> Option<Value> {
+        match field {
+            "id" => Some(Value::String(doc_id.to_string())),
+            "_time" => Some(Value::Int(doc._time)),
+            _ => doc.get(field).cloned(),
+        }
+    }
+
+    /// The ops the index worker has not applied yet, for one collection.
+    /// `None` when the overlay cannot be read (a poisoned lock) - the
+    /// caller must then fall back to the scan.
+    fn pending_index_entries_for(
+        &self,
+        collection: &str,
+    ) -> Option<Vec<Arc<Vec<IndexEntry>>>> {
+        let map = self.pending_index_entries.read().ok()?;
+        Some(
+            map.get(collection)
+                .map(|queue| queue.iter().cloned().collect())
+                .unwrap_or_default(),
+        )
+    }
+
+    /// The ids of the documents whose `field` holds `value` - the index's
+    /// answer with the queued writes folded in (#711).
+    ///
+    /// The index is updated asynchronously: a write that is still queued is
+    /// not in the index yet. The scan answers the question exactly but costs
+    /// O(collection) per call; the index answers it in O(matches) - but only
+    /// once the queued writes are in it. The overlay (the ops the worker has
+    /// not applied yet) bridges that gap: the answer stays **exact** without
+    /// waiting for the worker, so the conflict resolution cannot answer "no
+    /// match" for a document that exists - the duplicate insert of #704.
+    ///
+    /// `None` when the index cannot serve the field at all (no secondary
+    /// index for it, or the bound is not exhaustive) and when the index is
+    /// still incomplete for another reason (the open-time recovery, a
+    /// backfill - neither is an overlay entry). The caller scans then.
+    fn conflict_ids_from_index(
+        &self,
+        collection: &str,
+        field: &str,
+        value: &Value,
+    ) -> Option<Vec<String>> {
+        if !self.indexes_ready.load(Ordering::Acquire)
+            || self.backfill_inflight.load(Ordering::Acquire) != 0
+        {
+            return None;
+        }
+        // The overlay is read FIRST. The worker applies an op to the index
+        // and only THEN drops it from the overlay: a reader that read the
+        // index first and the overlay second could see the op in neither
+        // (the index read before the apply, the overlay read after the
+        // drop) - a stale answer. In this order the op is either in the
+        // overlay (and folded in) or in the index (and already there).
+        let pending = self.pending_index_entries_for(collection)?;
+        let mut query = crate::query::query::Query::new(collection);
+        query = query.where_eq(field, value.clone());
+        let ids = self.matching_ids_from_index(&query)?;
+        if pending.is_empty() {
+            return Some(ids);
+        }
+        // The overlay: the last write for an id wins, exactly like the
+        // worker's own order (#619).
+        let mut matched: HashSet<String> = ids.into_iter().collect();
+        for entries in pending {
+            for entry in entries.iter() {
+                match entry {
+                    IndexEntry::Put(put) => {
+                        let holds = Self::indexed_field_value(&put.doc, &put.id, field)
+                            .is_some_and(|current| {
+                                crate::query::filter::compare_values(
+                                    &current,
+                                    &crate::query::filter::Operator::Eq,
+                                    value,
+                                )
+                            });
+                        if holds {
+                            matched.insert(put.id.clone());
+                        } else {
+                            // The queued write moved the document away from
+                            // the value: the index still lists it.
+                            matched.remove(&put.id);
+                        }
+                    }
+                    IndexEntry::Delete { id, doc } => {
+                        let holds = Self::indexed_field_value(doc, id, field).is_some_and(|current| {
+                            crate::query::filter::compare_values(
+                                &current,
+                                &crate::query::filter::Operator::Eq,
+                                value,
+                            )
+                        });
+                        if holds {
+                            // The queued delete takes the document out of
+                            // the match set; the index still lists it.
+                            matched.remove(id);
+                        }
+                    }
+                }
+            }
+        }
+        Some(matched.into_iter().collect())
     }
 
     pub fn patch_where(&self, query: crate::query::query::Query, updates: Vec<(String, Value)>) -> Result<usize> {
@@ -11545,10 +11685,18 @@ impl Hako {
         };
         pending.fetch_add(1, Ordering::AcqRel);
         self.index_inflight.fetch_add(1, Ordering::AcqRel);
+        // #711: the overlay sees the op BEFORE the worker does - a reader
+        // that resolves a conflict in that window must still see the write.
+        let overlay_entries = Arc::clone(&entries);
+        if let Ok(mut map) = self.pending_index_entries.write() {
+            map.entry(collection.clone())
+                .or_default()
+                .push_back(Arc::clone(&overlay_entries));
+        }
         if self
             .index_tx
             .send(IndexOp::Update {
-                collection,
+                collection: collection.clone(),
                 entries,
                 pending: Arc::clone(&pending),
             })
@@ -11556,6 +11704,13 @@ impl Hako {
         {
             pending.fetch_sub(1, Ordering::AcqRel);
             self.index_inflight.fetch_sub(1, Ordering::AcqRel);
+            // The worker is gone: the op will never be applied, so the
+            // overlay must not keep it (it would grow forever).
+            if let Ok(mut map) = self.pending_index_entries.write() {
+                if let Some(queue) = map.get_mut(&collection) {
+                    queue.retain(|queued| !Arc::ptr_eq(queued, &overlay_entries));
+                }
+            }
             return false;
         }
         true
@@ -13756,5 +13911,209 @@ mod index_lock_scope_tests {
         );
 
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// #711: the conflict resolution's overlay - the index ops the worker has
+/// not applied yet.
+#[cfg(test)]
+mod upsert_overlay_tests {
+    use super::*;
+
+    fn doc_with_key(key: &str) -> HakoDoc {
+        let mut doc = HakoDoc::default();
+        doc.insert("key", Value::String(key.into()));
+        doc
+    }
+
+    /// A queued write must not hide a match: the resolution folds the
+    /// queued ops into the index answer, so the doc that moved away drops
+    /// out and the doc that moved in comes in - the duplicate insert of
+    /// #704 stays impossible, and the index lane is still the answer (the
+    /// queue is not a reason to scan the collection).
+    #[test]
+    fn the_conflict_resolution_sees_the_queued_writes() {
+        let dir = std::env::temp_dir().join(format!("hakodb-overlay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Hako::open(&dir, HakoConfig::default()).expect("open");
+        db.create_index("c", "key").expect("index");
+        db.put_owned("c", "doc-1", doc_with_key("V1")).expect("put");
+        assert!(
+            db.await_quiescent(Duration::from_secs(10)),
+            "the index must settle"
+        );
+
+        // The index holds doc-1 under V1.
+        assert_eq!(
+            db.conflict_ids_from_index("c", "key", &Value::String("V1".into())),
+            Some(vec!["doc-1".to_string()])
+        );
+
+        // A queued write: doc-1's key moved from V1 to V2. The index op is
+        // NOT applied (the worker never sees it) - the overlay must.
+        {
+            let mut map = db.pending_index_entries.write().unwrap();
+            map.entry("c".to_string())
+                .or_default()
+                .push_back(Arc::new(vec![IndexEntry::Put(IndexPut {
+                    id: "doc-1".to_string(),
+                    doc: Arc::new(doc_with_key("V2")),
+                    old: None,
+                })]));
+        }
+        // The old value: the queued write moved the doc away - the index
+        // still lists it, the overlay takes it out.
+        assert_eq!(
+            db.conflict_ids_from_index("c", "key", &Value::String("V1".into())),
+            Some(Vec::new())
+        );
+        // The new value: the queued write is not in the index yet - the
+        // overlay puts it in.
+        assert_eq!(
+            db.conflict_ids_from_index("c", "key", &Value::String("V2".into())),
+            Some(vec!["doc-1".to_string()])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The scan's answer: the committed state, the truth the index lane
+    /// must agree with.
+    fn scan_ids(db: &Hako, col: &str, field: &str, value: &Value) -> Vec<String> {
+        let mut query = crate::query::query::Query::new(col);
+        query = query.where_eq(field, value.clone());
+        let mut ids: Vec<String> = db
+            .query(query)
+            .expect("query")
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// The storage's answer: what the documents actually hold, read one
+    /// by one (the planner's answer may be the index's own - this one
+    /// cannot be).
+    fn stored_ids(
+        db: &Hako,
+        col: &str,
+        ids: &[&str],
+        field: &str,
+        value: &Value,
+    ) -> Vec<String> {
+        let mut out: Vec<String> = ids
+            .iter()
+            .filter(|id| {
+                db.get(col, id)
+                    .ok()
+                    .flatten()
+                    .and_then(|doc| doc.get(field).cloned())
+                    .is_some_and(|held| {
+                        crate::query::filter::compare_values(
+                            &held,
+                            &crate::query::filter::Operator::Eq,
+                            value,
+                        )
+                    })
+            })
+            .map(|id| id.to_string())
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn index_ids(db: &Hako, col: &str, field: &str, value: &Value) -> Vec<String> {
+        let mut ids = db
+            .conflict_ids_from_index(col, field, value)
+            .expect("the index lane");
+        ids.sort();
+        ids
+    }
+
+    /// The queued write the write path hands the worker (the overlay's
+    /// copy). The worker may already have applied the op - the overlay's
+    /// fold is idempotent, so the answer is the same either way.
+    fn queue_put(db: &Hako, col: &str, id: &str, doc: HakoDoc) {
+        let mut map = db.pending_index_entries.write().unwrap();
+        map.entry(col.to_string())
+            .or_default()
+            .push_back(Arc::new(vec![IndexEntry::Put(IndexPut {
+                id: id.to_string(),
+                doc: Arc::new(doc),
+                old: None,
+            })]));
+    }
+
+    fn queue_delete(db: &Hako, col: &str, id: &str, doc: HakoDoc) {
+        let mut map = db.pending_index_entries.write().unwrap();
+        map.entry(col.to_string())
+            .or_default()
+            .push_back(Arc::new(vec![IndexEntry::Delete { id: id.to_string(), doc }]));
+    }
+
+    /// #711: the index lane and the scan must answer the SAME while the
+    /// writes are queued: the queued writes are the difference between the
+    /// two (the index lags the storage), and the overlay is what folds
+    /// them in. A disagreement is a wrong result: a missed update, or the
+    /// duplicate insert of #704.
+    #[test]
+    fn the_index_lane_and_the_scan_agree_under_pending_writes() {
+        let dir = std::env::temp_dir().join(format!("hakodb-overlay-diff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Hako::open(&dir, HakoConfig::default()).expect("open");
+        db.create_index("c", "key").expect("index");
+        db.put_owned("c", "doc-1", doc_with_key("V1")).expect("put");
+        db.put_owned("c", "doc-2", doc_with_key("V2")).expect("put");
+        assert!(
+            db.await_quiescent(Duration::from_secs(10)),
+            "the index must settle"
+        );
+
+        // The three answers must agree: the index lane, the scan (the
+        // planner's answer) and the storage (the truth).
+        let check = |db: &Hako, label: &str| {
+            for value in ["V1", "V2", "V3", "V4"] {
+                let value = Value::String(value.into());
+                let index = index_ids(db, "c", "key", &value);
+                let scan = scan_ids(db, "c", "key", &value);
+                let stored = stored_ids(db, "c", &["doc-1", "doc-2"], "key", &value);
+                assert_eq!(
+                    index, scan,
+                    "the index lane and the scan must agree on {value:?} ({label})"
+                );
+                assert_eq!(
+                    index, stored,
+                    "the index lane and the storage must agree on {value:?} ({label})"
+                );
+            }
+        };
+
+        // The ready state.
+        check(&db, "ready");
+
+        // (1) A queued write that moves doc-1 INTO the value.
+        db.put_owned("c", "doc-1", doc_with_key("V3")).expect("put");
+        queue_put(&db, "c", "doc-1", doc_with_key("V3"));
+        check(&db, "after the move in");
+
+        // (2) A queued write that moves doc-1 OUT of the value.
+        db.put_owned("c", "doc-1", doc_with_key("V4")).expect("put");
+        queue_put(&db, "c", "doc-1", doc_with_key("V4"));
+        check(&db, "after the move out");
+
+        // (3) A queued write that touches another field: the conflict
+        // target does not move.
+        let mut other = doc_with_key("V4");
+        other.insert("name", Value::String("x".into()));
+        db.put_owned("c", "doc-1", other.clone()).expect("put");
+        queue_put(&db, "c", "doc-1", other);
+        check(&db, "after the other-field write");
+
+        // (4) A queued delete: the document leaves the match set.
+        db.delete("c", "doc-1").expect("delete");
+        queue_delete(&db, "c", "doc-1", doc_with_key("V4"));
+        check(&db, "after the delete");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
