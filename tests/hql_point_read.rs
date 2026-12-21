@@ -259,3 +259,67 @@ fn the_cursor_on_a_point_read_is_a_plan_error() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// #710: the narrow point-read shape takes the fast path (no parse, no
+// lowering) - the rows are the same the engine's projected read answers,
+// a write between two reads is visible, and the column order is the
+// SELECT's.
+#[test]
+fn the_narrow_point_read_matches_the_engine_projected_read() {
+    let (db, dir) = fixture("fastpath");
+    let rows = db
+        .hql("SELECT name, age FROM users/u1", &HqlParams::new())
+        .expect("hql");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, "u1");
+    assert_eq!(
+        rows[0].fields,
+        vec![
+            ("name".to_string(), Value::String("alice".into())),
+            ("age".to_string(), Value::Int(30)),
+        ],
+        "the SELECT's column order, the values the engine answers"
+    );
+    // A missing column is absent (the same rule the full path applies).
+    let rows = db
+        .hql("SELECT name, nope FROM users/u1", &HqlParams::new())
+        .expect("hql");
+    assert_eq!(rows[0].fields, vec![("name".to_string(), Value::String("alice".into()))]);
+    // A write between two reads is visible (no stale cache).
+    let mut updated = HakoDoc::default();
+    updated.insert("name", Value::String("alice2".into()));
+    updated.insert("age", Value::Int(31));
+    db.put_owned("users", "u1", updated).expect("put");
+    let rows = db
+        .hql("SELECT name, age FROM users/u1", &HqlParams::new())
+        .expect("hql");
+    assert_eq!(column(&rows[0], "name"), Some(Value::String("alice2".into())));
+    assert_eq!(column(&rows[0], "age"), Some(Value::Int(31)));
+    // Inside a transaction the read still goes through tx.get (the read-set).
+    let mut session = db.hql_session();
+    session.execute("BEGIN", &HqlParams::new()).expect("begin");
+    let rows = session
+        .execute("SELECT * FROM users/u1", &HqlParams::new())
+        .expect("read");
+    assert_eq!(rows.len(), 1);
+    session.execute("COMMIT", &HqlParams::new()).expect("commit");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// #710: a repeated parameterised script hits the parse cache and still
+// binds the parameters fresh on every call.
+#[test]
+fn the_repeated_script_binds_each_parameters() {
+    let (db, dir) = fixture("cacheparams");
+    let script = "SELECT name FROM users WHERE age >= $min";
+    let rows = db
+        .hql(script, &HqlParams::new().with("min", Value::Int(18)))
+        .expect("first");
+    assert_eq!(rows.len(), 2, "both users are 18+");
+    let rows = db
+        .hql(script, &HqlParams::new().with("min", Value::Int(28)))
+        .expect("second");
+    assert_eq!(rows.len(), 1, "only alice is 28+");
+    assert_eq!(column(&rows[0], "name"), Some(Value::String("alice".into())));
+    std::fs::remove_dir_all(&dir).ok();
+}
