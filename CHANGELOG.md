@@ -2,6 +2,52 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.26.8 - The cold-scan fix, the SUM/AVG covering fix, the HQL point-read fast path, themed test binaries
+
+The **patch** release that carries four merged rounds:
+
+**Bug fixes**
+
+* **#718** (PR #722) - the cold scan after a reopen regressed 23-28% in
+  v0.26.7: the batch write path moved the encoded bytes into the inlined
+  pointer instead of cloning them. The two `std::mem::take` arms are
+  restored to `value.clone()`; the rest of the #390 bulk-load gain stays
+  (`seed` 0.70x, `write` 0.79x vs v0.26.6). A cold-scan criterion bench and a
+  regression test now gate the path.
+* **#721** (PR #725) - `SUM`/`AVG` were counted once per operation sharing
+  the same field on the composite covering aggregation path (3x for
+  `[Count, Sum, Min, Max]`). The covering lane builds one target per
+  distinct field; `Sum`/`Avg` fold once per key. A differential covering-vs-
+  sweep regression test covers every op combination.
+
+**Performance**
+
+* **#390** (PR #715) - the bulk-load path: `HakoDoc::insert` uses the
+  engine's field-name intern pool and one upfront backing capacity; the
+  request path skips the projected-sidecar lock while empty, the tombstone
+  probe while empty, the `live_keys` set when nothing is deleted, the
+  watcher lock when no listener is registered, and the second
+  `sorted_keys` search per document (`seed` 0.68-0.78x, `write` 0.79-0.81x,
+  `transaction` 0.84x, `patch` 0.89x).
+* **#711** (PR #713) - the upsert's conflict resolution reads the index
+  while the writes are queued (the pending-op overlay) instead of falling
+  back to a full scan (`upsert` lane **48x** faster warm, **37x** cold).
+
+**HQL layer**
+
+* **#710** (PR #719) - the narrow point read (`SELECT ... FROM c/id`) skips
+  the parse and the lowering and calls `get_projected` directly (HQL point
+  read 5.69 -> 2.13 µs/call); a bounded parse cache serves repeated
+  scripts.
+
+**Tests**
+
+* **#695** (PR #717) - the 137 small integration test files moved verbatim
+  into 16 themed binaries under `tests/suites/<theme>/`: integration test
+  binaries **179 -> 57** (61 total incl. lib + doc), every test kept.
+
+No public API change and no new FFI symbol - the C header is byte-identical.
+
 ### v0.26.7 - The bulk-load path: interned field names, moved encoded bytes, no second search
 
 The **patch** release that makes the engine's **bulk load** (`write_batch`
