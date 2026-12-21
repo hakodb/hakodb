@@ -588,11 +588,16 @@ impl StorageEngine {
     /// Shared map + memory-stats + live-count effect of an index entry
     /// update. The sorted-keys view is maintained by the caller: immediate
     /// in [`Self::update_index_entry`], batched in the deferred path.
-    fn apply_pointer(&mut self, key: &str, new_pointer: Option<&Pointer>) {
-        let mut sidecar = self.projected_sidecar.lock();
-        sidecar.remove(key);
-        if sidecar.is_empty() {
-            self.projected_sidecar_ready.store(false, std::sync::atomic::Ordering::Release);
+    /// Returns whether the previous pointer was live (a view member).
+    fn apply_pointer(&mut self, key: &str, new_pointer: Option<&Pointer>) -> bool {
+        // #390: the sidecar is empty unless a projected read populated it -
+        // skip the lock + hash remove on the common write path.
+        if self.projected_sidecar_ready.load(std::sync::atomic::Ordering::Acquire) {
+            let mut sidecar = self.projected_sidecar.lock();
+            sidecar.remove(key);
+            if sidecar.is_empty() {
+                self.projected_sidecar_ready.store(false, std::sync::atomic::Ordering::Release);
+            }
         }
         let new_is_live = matches!(new_pointer, Some(p) if !matches!(p, Pointer::Deleted { .. }));
         // 1. Perform the map operation once.
@@ -631,8 +636,16 @@ impl StorageEngine {
                 *count = count.saturating_sub(1);
             }
         } else if !old_was_live && new_is_live {
-            *self.collection_counts.entry(self.logical_name.clone()).or_insert(0) += 1;
+            // #390: the map entry exists for every open collection (recover
+            // seeds it, apply_pointer created it) - skip the String clone
+            // the entry API pays on every new document.
+            if let Some(count) = self.collection_counts.get_mut(&self.logical_name) {
+                *count += 1;
+            } else {
+                self.collection_counts.insert(self.logical_name.clone(), 1);
+            }
         }
+        old_was_live
     }
 
     pub(crate) fn update_index_entry(&mut self, key: String, new_pointer: Option<Pointer>) {
@@ -672,13 +685,11 @@ impl StorageEngine {
         pending: &mut Vec<String>,
     ) {
         self.write_version.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        self.apply_pointer(&key, new_pointer.as_ref());
-        // Only keys whose view membership actually changes go to pending;
-        // pure pointer-type swaps (Inlined -> Segment etc.) and ghost deletes
-        // keep their O(log n) no-op. Membership == presence in the view.
-        let in_view = self.sorted_keys.binary_search(&key).is_ok();
+        // #390: the live flag from the map swap is the view membership - no
+        // second binary_search over the sorted view per document.
+        let was_live = self.apply_pointer(&key, new_pointer.as_ref());
         let new_is_live = matches!(new_pointer, Some(ref p) if !matches!(p, Pointer::Deleted { .. }));
-        if new_is_live != in_view {
+        if new_is_live != was_live {
             pending.push(key);
         }
     }

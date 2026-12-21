@@ -98,9 +98,17 @@ impl HakoDoc {
     /// ```
     pub fn insert(&mut self, key: impl Into<String>, value: Value) {
         let key_str = key.into();
-        match self.fields.binary_search_by(|(k, _)| k.as_ref().cmp(&key_str)) {
+        // #390: bulk loads insert a handful of fields per document -
+        // one backing allocation up front beats the 4-8-16 growth chain,
+        // and the shared intern pool means a repeated field name costs a
+        // refcount bump, not a fresh allocation (the same pool `decode`
+        // already uses).
+        if self.fields.capacity() == 0 {
+            self.fields.reserve(16);
+        }
+        match self.fields.binary_search_by(|(k, _)| k.as_ref().cmp(key_str.as_str())) {
             Ok(pos) => self.fields[pos].1 = value,
-            Err(pos) => self.fields.insert(pos, (Arc::from(key_str), value)),
+            Err(pos) => self.fields.insert(pos, (intern_field(&key_str), value)),
         }
     }
 
@@ -1388,6 +1396,27 @@ mod v5_tests {
         for (k, _, _) in view.iter_raw() { raw.push(String::from_utf8(k.to_vec()).unwrap()); }
         raw.sort();
         assert_eq!(raw, keys);
+    }
+
+    /// #390: `insert` keeps the fields sorted and replaces in place; a
+    /// repeated field name resolves to the SAME interned name (no per-doc
+    /// allocation) while distinct docs never share a value.
+    #[test]
+    fn insert_keeps_order_and_interns_field_names() {
+        let mut a = HakoDoc::default();
+        a.insert("score", Value::Int(1));
+        a.insert("key", Value::String("a".into()));
+        a.insert("score", Value::Int(2));
+        let mut b = HakoDoc::default();
+        b.insert("key", Value::String("b".into()));
+        b.insert("score", Value::Int(3));
+        assert_eq!(a.fields.len(), 2);
+        assert_eq!(a.get("score"), Some(&Value::Int(2)));
+        assert_eq!(a.fields[0].0.as_ref(), "key");
+        assert_eq!(b.fields[1].0.as_ref(), "score");
+        assert!(Arc::ptr_eq(&a.fields[0].0, &b.fields[0].0), "shared interned name");
+        assert!(Arc::ptr_eq(&a.fields[1].0, &b.fields[1].0), "shared interned name");
+        assert_ne!(a.get("key"), b.get("key"));
     }
 
     /// The writer emits ONE format: every config, every path, v5.
