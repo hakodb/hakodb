@@ -3142,7 +3142,11 @@ impl Hako {
                 old: None,
             });
             work.keys.push(key_arc.clone());
-            work.deleted.remove(&key_arc);
+            // #390: an empty tombstone set (the common put/patch batch) skips
+            // the hash probe; only a batch that already deleted pays it.
+            if !work.deleted.is_empty() {
+                work.deleted.remove(&key_arc);
+            }
             // ponytail: event path bumps the same Arc instead of a fresh
             // String allocation per mutation.
             work.events.push((col, ChangeEvent {
@@ -3157,15 +3161,21 @@ impl Hako {
         // Versions are keyed by bare doc id, so a delete in one collection
         // must not erase a version for the same id that stays live in
         // another collection in this batch (relocate is the common case).
-        let live_keys: HashSet<Arc<str>> = shard_map
-            .values()
-            .flat_map(|w| {
-                w.keys
-                    .iter()
-                    .filter(|k| !w.deleted.contains(*k))
-                    .cloned()
-            })
-            .collect();
+        // #390: a batch with no deletes never calls clear_versions_by_keys,
+        // so the set is only built when some shard actually has a tombstone.
+        let live_keys: HashSet<Arc<str>> = if shard_map.values().any(|w| !w.deleted.is_empty()) {
+            shard_map
+                .values()
+                .flat_map(|w| {
+                    w.keys
+                        .iter()
+                        .filter(|k| !w.deleted.contains(*k))
+                        .cloned()
+                })
+                .collect()
+        } else {
+            HashSet::new()
+        };
 
         // --- APPLY SHARD CHANGES ---
         for (col_name, mut work) in shard_map {
@@ -3237,7 +3247,7 @@ impl Hako {
                 let mut index_entries: Vec<IndexEntry> = Vec::new();
                 let mut puts_vec = std::mem::take(&mut work.index_puts);
                 let mut index_puts = puts_vec.drain(..);
-                for op in &work.ops {
+                for op in &mut work.ops {
                     if let WalOp::PutInlined { value, .. } = op {
                         if let Some(mut put) = index_puts.next() {
                             // ponytail (#438): capture the previous state
@@ -3253,14 +3263,17 @@ impl Hako {
                             // (the write lane measured the wait). The
                             // worker decides - it holds the lock.
                             put.old = shard.get_shared(&put.id).ok().flatten();
-                            let ptr = Pointer::Inlined(Arc::new(value.clone()));
+                            // #390: the WAL already holds the bytes; move the
+                            // WAL op's buffer into the pointer instead of
+                            // cloning it (one alloc + copy per document).
+                            let ptr = Pointer::Inlined(Arc::new(std::mem::take(value)));
                             shard.update_index_entry_deferred(put.id.clone(), Some(ptr), &mut pending_sorted);
                             index_entries.push(IndexEntry::Put(put));
                         }
                     } else if let WalOp::PatchFields { key, value, .. } = op {
                         shard.update_index_entry_deferred(
                             key.clone(),
-                            Some(Pointer::Inlined(Arc::new(value.clone()))),
+                            Some(Pointer::Inlined(Arc::new(std::mem::take(value)))),
                             &mut pending_sorted,
                         );
                     } else if let WalOp::Delete { key, timestamp } = op {
@@ -3310,7 +3323,7 @@ impl Hako {
                 // The slots are per collection: the doc ids the batch
                 // already holds are the keys — no per-document key
                 // building (#136).
-                self.bump_versions_by_keys(&col_name, work.keys.clone());
+                self.bump_versions_by_keys(&col_name, &work.keys);
                 self.clear_versions_by_keys(&col_name, &work.deleted, &live_keys);
                 WRITE_STATS.versions_ns.fetch_add(t_ver.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
@@ -3629,7 +3642,7 @@ impl Hako {
                 shard.total_pending_blob_bytes.fetch_add(b_bytes, Ordering::Relaxed);
                 // F5 linearization: bump inside the shard lock like all
                 // other write paths.
-                self.bump_versions_by_keys(dst, vec![key_arc.clone()]);
+                self.bump_versions_by_keys(dst, std::slice::from_ref(&key_arc));
             }
             // Indexer gets the put (secondary/FTS/composite would
             // otherwise miss the moved doc until backfill). Same
@@ -3690,7 +3703,7 @@ impl Hako {
             // The delete drops the source collection's slot for that id;
             // the doc is still live at dst, so restore a version for the
             // moved identity.
-            self.bump_versions_by_keys(dst, vec![key_arc.clone()]);
+            self.bump_versions_by_keys(dst, std::slice::from_ref(&key_arc));
             self.trigger_blob_flush.store(true, Ordering::Release);
             report.moved.push(id.clone());
         }
@@ -6914,15 +6927,15 @@ impl Hako {
     }
 
     /// Bump the version slots of `collection`'s documents (#136).
-    pub(crate) fn bump_versions_by_keys(&self, collection: &str, keys: Vec<Arc<str>>) {
+    pub(crate) fn bump_versions_by_keys(&self, collection: &str, keys: &[Arc<str>]) {
         let cid = self.collection_ids.id(collection);
         // Group by bucket first: one lock acquisition per touched bucket
         // instead of one per document. A key's own version stays unique and
         // monotonic; only the order across unrelated keys changes.
         let mut grouped: [Vec<Arc<str>>; 32] = std::array::from_fn(|_| Vec::new());
         for key in keys {
-            let bucket = version_bucket(&key);
-            grouped[bucket].push(key);
+            let bucket = version_bucket(key);
+            grouped[bucket].push(Arc::clone(key));
         }
         for (bucket, keys) in grouped.into_iter().enumerate() {
             if keys.is_empty() {
@@ -7085,7 +7098,16 @@ impl Hako {
 
     /// Same events in the same order, one lock acquisition per batch.
     pub(crate) fn notify_watchers_batch(&self, events: Vec<(String, ChangeEvent)>) {
+        if events.is_empty() {
+            return;
+        }
+        // #390: no subscriber means the per-event collection hash lookups
+        // and the event drops are pure work; the map is empty in the common
+        // un-watched case.
         let mut listeners = self.listeners.lock().unwrap();
+        if listeners.is_empty() {
+            return;
+        }
         for (col, event) in events {
             if let Some(list) = listeners.get_mut(&col) {
                 list.retain(|s| s.send(event.clone()).is_ok());

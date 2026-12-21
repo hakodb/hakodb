@@ -710,6 +710,79 @@ fn bench_hql_batch_vs_statements(c: &mut Criterion) {
     cleanup("hql_batch");
 }
 
+// ---------------------------------------------------------------------------
+// 11. The bulk-load lane (#390): 10 000 documents, 11 fields, 500-row
+//     batches - a document is constructed per row inside the timed loop
+//     (the seed shape), so the construction and the batch write both ride.
+// ---------------------------------------------------------------------------
+
+fn bench_bulk_seed(c: &mut Criterion) {
+    const SEED_N: usize = 10_000;
+    const CHUNK: usize = 500;
+    let db = open_engine("bulk_seed", DurabilityMode::Interval);
+    let mut group = c.benchmark_group("bulk_seed");
+    group.throughput(Throughput::Elements(SEED_N as u64));
+
+    // The row strings are built once (the harness builds its dataset outside
+    // the timed loop); the per-row HakoDoc construction and the batch write
+    // ride inside.
+    struct Row {
+        key: String,
+        tenant: String,
+        category: &'static str,
+        name: String,
+        email: String,
+        description: String,
+    }
+    let rows: Vec<Row> = (0..SEED_N)
+        .map(|i| Row {
+            key: format!("{:010}", i + 1),
+            tenant: format!("t{:02}", i % 24),
+            category: ["alpha", "beta", "gamma", "delta", "epsilon"][i % 5],
+            name: format!("name {} {}", i, i * 7),
+            email: format!("user{}@example.test", i + 1),
+            description: format!("description {} record {}", i, i + 1),
+        })
+        .collect();
+
+    let mut counter = 0usize;
+    group.bench_function("seed_10k", |b| {
+        b.iter(|| {
+            counter += 1;
+            // The seed lane starts from an empty collection (the harness clears
+            // and drops indexes before each timed seed).
+            db.reset_collection("bench").expect("reset");
+            for chunk in rows.chunks(CHUNK) {
+                let mut mutations = Vec::with_capacity(CHUNK);
+                for r in chunk {
+                    let mut doc = HakoDoc::default();
+                    doc.insert("key", Value::String(r.key.clone()));
+                    doc.insert("tenant", Value::String(r.tenant.clone()));
+                    doc.insert("category", Value::String(r.category.to_string()));
+                    doc.insert("name", Value::String(r.name.clone()));
+                    doc.insert("email", Value::String(r.email.clone()));
+                    doc.insert("age", Value::Int(18 + (r.key.len() % 55) as i64));
+                    doc.insert("score", Value::Int(r.key.len() as i64));
+                    doc.insert("active", Value::Bool(true));
+                    doc.insert("created_at", Value::Int(1_735_689_600));
+                    doc.insert("description", Value::String(r.description.clone()));
+                    doc.insert("parent_key", Value::String(r.key.clone()));
+                    mutations.push(BatchMutation::Put {
+                        collection: "bench".into(),
+                        doc_id: r.key.clone(),
+                        doc,
+                    });
+                }
+                db.write_batch(mutations).expect("seed batch");
+            }
+        });
+    });
+
+    group.finish();
+    drop(db);
+    cleanup("bulk_seed");
+}
+
 criterion_group!(
     name = benches;
     config = Criterion::default()
@@ -727,6 +800,7 @@ criterion_group!(
         bench_upsert_batch_vs_rows,
         bench_tx_batch_vs_rows,
         bench_hql_batch_vs_statements,
+        bench_bulk_seed,
 );
 
 criterion_main!(benches);

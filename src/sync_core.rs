@@ -256,7 +256,7 @@ pub async fn apply_replicated_batch(
     }
 
     // 3. PHASE 3: NOTIFY LOCAL SYSTEM.
-    db.bump_versions_by_keys(&collection, affected_keys);
+    db.bump_versions_by_keys(&collection, &affected_keys);
 
     // 4. PHASE 4: hand to the indexer.
     let mut put_idx = 0usize;
