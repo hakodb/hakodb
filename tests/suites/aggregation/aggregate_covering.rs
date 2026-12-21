@@ -235,3 +235,97 @@ fn covering_aggregation_decodes_desc_target() {
     assert!((got["max_score"] - nums.iter().copied().max_by(|a, b| a.partial_cmp(b).unwrap()).unwrap()).abs() < 1e-9);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+// #721: SUM/AVG must be counted ONCE per document when several ops share
+// the same field on the covering path. The covering lane needs secondary
+// indexes on the Eq filter fields (Step A) plus the composite holding the
+// aggregate field - build both, then compare against the document sweep.
+#[test]
+fn the_covering_path_counts_each_op_once_when_ops_share_a_field() {
+    use hakodb::index::composite::definition::SortDirection;
+    let d = dir("multi-same-field");
+    let cfg = HakoConfig {
+        durability_mode: DurabilityMode::Manual,
+        ..Default::default()
+    };
+    let db = Hako::open(&d, cfg).expect("open");
+    let mut batch = Vec::new();
+    for i in 0..600usize {
+        let mut doc = HakoDoc::default();
+        doc.insert("category", Value::String(format!("cat-{}", i % 5)));
+        doc.insert("tenant", Value::String(format!("t{:02}", i % 12)));
+        doc.insert("score", Value::Int((i % 97) as i64));
+        batch.push(BatchMutation::Put {
+            collection: "records".into(),
+            doc_id: format!("r{i:04}"),
+            doc,
+        });
+    }
+    db.write_batch(batch).expect("seed");
+    db.create_index("records", "category").expect("idx category");
+    db.create_index("records", "tenant").expect("idx tenant");
+    db.create_composite_index(
+        "records",
+        vec![
+            ("category".into(), SortDirection::Asc),
+            ("tenant".into(), SortDirection::Asc),
+            ("score".into(), SortDirection::Asc),
+        ],
+    )
+    .expect("composite");
+    while !db.is_indexes_ready() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(db.await_quiescent(std::time::Duration::from_secs(30)));
+
+    let nums = reference_numbers(&db, &base_query());
+    assert!(!nums.is_empty());
+
+    // The document-sweep path is the truth: the same query with no covering
+    // index in play (the sweep is what the slow path folds once per doc).
+    let truth_sum: f64 = nums.iter().sum();
+    let truth_avg = truth_sum / nums.len() as f64;
+    let truth_min = nums.iter().copied().min_by(|a, b| a.partial_cmp(b).unwrap()).unwrap();
+    let truth_max = nums.iter().copied().max_by(|a, b| a.partial_cmp(b).unwrap()).unwrap();
+
+    for ops in [
+        vec![AggregateOp::Count, AggregateOp::Sum("score".into())],
+        vec![
+            AggregateOp::Count,
+            AggregateOp::Min("score".into()),
+            AggregateOp::Max("score".into()),
+        ],
+        vec![
+            AggregateOp::Count,
+            AggregateOp::Sum("score".into()),
+            AggregateOp::Min("score".into()),
+            AggregateOp::Max("score".into()),
+        ],
+        vec![
+            AggregateOp::Count,
+            AggregateOp::Avg("score".into()),
+            AggregateOp::Min("score".into()),
+            AggregateOp::Max("score".into()),
+        ],
+    ] {
+        let got = run_ops(&db, ops.clone());
+        assert_eq!(got.get("count").copied(), Some(nums.len() as f64), "ops={ops:?}");
+        if ops.iter().any(|o| matches!(o, AggregateOp::Sum(_))) {
+            let sum = got.get("sum_score").copied().unwrap_or(f64::NAN);
+            assert!((sum - truth_sum).abs() < 1e-6, "ops={ops:?} sum_score={sum} want={truth_sum}");
+        }
+        if ops.iter().any(|o| matches!(o, AggregateOp::Avg(_))) {
+            let avg = got.get("avg_score").copied().unwrap_or(f64::NAN);
+            assert!((avg - truth_avg).abs() < 1e-6, "ops={ops:?} avg_score={avg} want={truth_avg}");
+        }
+        if ops.iter().any(|o| matches!(o, AggregateOp::Min(_))) {
+            let min = got.get("min_score").copied().unwrap_or(f64::NAN);
+            assert!((min - truth_min).abs() < 1e-9, "ops={ops:?} min_score={min} want={truth_min}");
+        }
+        if ops.iter().any(|o| matches!(o, AggregateOp::Max(_))) {
+            let max = got.get("max_score").copied().unwrap_or(f64::NAN);
+            assert!((max - truth_max).abs() < 1e-9, "ops={ops:?} max_score={max} want={truth_max}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}

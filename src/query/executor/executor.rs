@@ -2518,16 +2518,22 @@ impl ParallelQueryExecutor {
             out: Option<String>,
         }
 
-        let targets: Vec<&str> = ops
-            .iter()
-            .filter_map(|op| match op {
-                AggregateOp::Sum(field)
-                | AggregateOp::Avg(field)
-                | AggregateOp::Min(field)
-                | AggregateOp::Max(field) => Some(field.as_str()),
-                AggregateOp::Count => None,
-            })
-            .collect();
+        // #721: ONE target per distinct field (first-seen order). The fold
+        // below zips targets with planned and decodes the field once per
+        // key per target; leaving duplicate entries made Sum/Avg add the
+        // same value N times for N ops sharing the field.
+        let mut targets: Vec<&str> = Vec::new();
+        for op in ops {
+            if let AggregateOp::Sum(field)
+            | AggregateOp::Avg(field)
+            | AggregateOp::Min(field)
+            | AggregateOp::Max(field) = op
+            {
+                if !targets.contains(&field.as_str()) {
+                    targets.push(field.as_str());
+                }
+            }
+        }
         if targets.is_empty() {
             return None;
         }
