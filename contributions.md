@@ -94,7 +94,7 @@ every shape the fix touches.
 
 | tool | what it is for |
 |---|---|
-| `cargo test --all --locked --no-fail-fast` | the suite (~120 test binaries) — the gate for any change |
+| `cargo test --all --locked --no-fail-fast` | the suite (~73 test binaries) - the gate for any change |
 | `cargo clippy --all-targets --locked` | the zero-warning gate |
 | the generated `hakodb.h` hash | the FFI-surface gate |
 | **`../hakobench`** (the C++ `benchmark.cpp`) | the **public** benchmark: the cross-version/cross-engine reference and the `--gate` regression gate |
@@ -141,6 +141,16 @@ What the A/B harness must do (the tool requirement of §4):
 Until it lands, a contributor's performance PR measures with the public C++
 benchmark (same build, `--docs=10000 --profile=Manual`, both orders, ≥5 runs)
 and states the noise band it measured on the machine.
+
+### The two test gates (#695)
+
+* **the iteration gate**: the binaries your change touches -
+  `cargo test --locked --test <theme> --test <theme>` - seconds, not minutes.
+  Small test files live in themed suites: `tests/<theme>.rs` includes each
+  moved file from `tests/suites/<theme>/<name>.rs` via `#[path]`; add a new
+  small file to the matching theme module list instead of a new top-level
+  file (the FFI files that bind the cdylib stay in `ffi_dylib` / `sync_dylib`).
+* **the full gate**: the whole suite once before the PR - the repo's rule.
 
 ## 6. The checklist before you open the PR
 
