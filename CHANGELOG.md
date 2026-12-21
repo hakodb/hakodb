@@ -2,6 +2,50 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.26.7 - The bulk-load path: interned field names, moved encoded bytes, no second search
+
+The **patch** release that makes the engine's **bulk load** (`write_batch`
+with many documents) cheaper per document - the `seed` lane's gap.
+
+**The profile first.** On the seed shape (10k documents, 20 x 500-row
+batches) the lane split into ~35% document construction (`HakoDoc::default`
++ 11 `insert`) and ~45% the engine write (~3 µs/doc, dominated by `apply`
+under the shard lock and the encode of the write loop).
+
+**The change (generic, no new API, no format or FFI change):**
+
+* `HakoDoc::insert` uses the engine's existing field-name intern pool
+  (the same one `decode` already uses) and reserves one backing buffer up
+  front - no fresh `Arc::from(String)` per field per document, no 4-8-16
+  growth chain;
+* the batch write **moves** the encoded bytes into the inlined pointer
+  instead of cloning them (the WAL already holds its copy), for puts and
+  patches;
+* the deferred index-entry bookkeeping takes liveness from the map swap
+  instead of a second `binary_search` over `sorted_keys` per document;
+* the projected-sidecar invalidation is skipped while the sidecar is empty;
+* a batch with no deletes no longer builds the `live_keys` set or probes an
+  empty tombstone set;
+* the collection-count update avoids the `entry` API's per-document
+  collection-name clone;
+* `notify_watchers_batch` returns before taking the lock when no listener
+  is registered; `bump_versions_by_keys` takes a slice instead of cloning
+  the key vector.
+
+**The measurement** (box, 10 phases, both orders interleaved, 10k
+documents, medians and CVs, warm and cold separate):
+
+* `seed`: **99.0 ms -> 74.8 ms** (paired **0.774x**, 0 of 10 phases
+  slower). Cold start: **96.3 ms -> 70.8 ms** (**0.805x**).
+* `write` **0.843x**, `batch_write` **0.868x**, `patch` **0.909x**,
+  `transaction` **0.914x** - the same move/no-search/no-clone changes.
+* the other lanes are inside the null control's band.
+* checksum parity: all 26 lanes, warm and cold, 10/10 phases each.
+* the probe after: construction 3.57 -> 2.38 µs/doc, write alone 4.80 ->
+  3.79 µs/doc, full seed lane 103.4 -> 57.6 ms.
+
+The permanent artifact is the new `bulk_seed/seed_10k` criterion bench.
+
 ### v0.26.6 - The conflict resolution reads the index while the writes are queued
 
 The **patch** release that makes the engine's **upsert** usable in a write
