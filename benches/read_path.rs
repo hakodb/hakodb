@@ -499,6 +499,65 @@ fn bench_json_emit(c: &mut Criterion) {
     group.finish();
 }
 
+// ---------------------------------------------------------------------------
+// 9. Cold scan (#718): the read immediately after a reopen - the page cache is
+//    cold and the WAL replay has just rebuilt the inlined pointers. The #390
+//    byte move regressed this path 23-28% while every warm lane was green,
+//    so the cold scan has its own bench.
+// ---------------------------------------------------------------------------
+
+fn bench_cold_scan(c: &mut Criterion) {
+    let dir = temp_dir("cold_scan");
+    let mut cfg = HakoConfig::default();
+    cfg.durability_mode = DurabilityMode::Interval;
+    cfg.page_cache_capacity = 4096;
+    cfg.mmap_size = 64 * 1024 * 1024;
+    let db = Hako::open(&dir, cfg.clone()).expect("open");
+    let mut mutations = Vec::with_capacity(N);
+    for i in 0..N {
+        mutations.push(BatchMutation::Put {
+            collection: "bench".into(),
+            doc_id: format!("b_{i}"),
+            doc: make_doc(i),
+        });
+    }
+    db.write_batch(mutations).expect("seed");
+    db.await_quiescent(Duration::from_secs(10));
+    drop(db);
+
+    let mut group = c.benchmark_group("cold_scan");
+    group.throughput(Throughput::Elements(N as u64));
+    // The reopen itself is outside the timer (the #712 report measures it
+    // separately) - the lane is the scan right after the reopen.
+    group.bench_function("residual_page", |b| {
+        b.iter_custom(|iters| {
+            let mut total = Duration::ZERO;
+            for _ in 0..iters {
+                let reopened = Hako::open(&dir, cfg.clone()).expect("reopen");
+                let mut q = Query::new("bench");
+                q.filters.push(hakodb::query::filter::Filter {
+                    field: "description".into(),
+                    op: Operator::Eq,
+                    value: Value::String("hakodb v0.7.1 bench payload 7".into()),
+                });
+                q.order_by.push(OrderBy {
+                    field: "key".into(),
+                    ascending: true,
+                });
+                q.limit = Some(100);
+                let t = std::time::Instant::now();
+                let rows = reopened.query(q).expect("scan");
+                total += t.elapsed();
+                criterion::black_box(rows.len());
+                drop(reopened);
+            }
+            total
+        });
+    });
+    group.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 criterion_group!(
     name = benches;
     config = Criterion::default()
@@ -514,5 +573,6 @@ criterion_group!(
         bench_query_projection,
         bench_query_offset_big,
         bench_json_emit,
+        bench_cold_scan,
 );
 criterion_main!(benches);

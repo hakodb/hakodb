@@ -3250,7 +3250,7 @@ impl Hako {
                 let mut index_entries: Vec<IndexEntry> = Vec::new();
                 let mut puts_vec = std::mem::take(&mut work.index_puts);
                 let mut index_puts = puts_vec.drain(..);
-                for op in &mut work.ops {
+                for op in &work.ops {
                     if let WalOp::PutInlined { value, .. } = op {
                         if let Some(mut put) = index_puts.next() {
                             // ponytail (#438): capture the previous state
@@ -3266,17 +3266,18 @@ impl Hako {
                             // (the write lane measured the wait). The
                             // worker decides - it holds the lock.
                             put.old = shard.get_shared(&put.id).ok().flatten();
-                            // #390: the WAL already holds the bytes; move the
-                            // WAL op's buffer into the pointer instead of
-                            // cloning it (one alloc + copy per document).
-                            let ptr = Pointer::Inlined(Arc::new(std::mem::take(value)));
+                            // #718: the pointer gets its own buffer - moving
+                            // the WAL op's bytes here regressed the cold scan
+                            // paths 23-28% (the #390 gate missed the cold
+                            // scans; see #718).
+                            let ptr = Pointer::Inlined(Arc::new(value.clone()));
                             shard.update_index_entry_deferred(put.id.clone(), Some(ptr), &mut pending_sorted);
                             index_entries.push(IndexEntry::Put(put));
                         }
                     } else if let WalOp::PatchFields { key, value, .. } = op {
                         shard.update_index_entry_deferred(
                             key.clone(),
-                            Some(Pointer::Inlined(Arc::new(std::mem::take(value)))),
+                            Some(Pointer::Inlined(Arc::new(value.clone()))),
                             &mut pending_sorted,
                         );
                     } else if let WalOp::Delete { key, timestamp } = op {

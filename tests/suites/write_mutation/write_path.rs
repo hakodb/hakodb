@@ -261,3 +261,51 @@ fn delete_clears_version_for_absent_tx_reads() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// #718: the pointer the batch write installs owns its document bytes, so the
+// cold scan after a reopen reads the same rows the warm scan does.
+#[test]
+fn the_cold_scan_after_a_batch_write_reads_the_written_rows() {
+    let dir = std::env::temp_dir().join(format!(
+        "fl-test-cold-scan-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut cfg = HakoConfig::default();
+    cfg.durability_mode = DurabilityMode::Interval;
+    {
+        let db = Hako::open(&dir, cfg.clone()).expect("open");
+        let mut mutations = Vec::new();
+        for i in 0..200 {
+            let mut doc = HakoDoc::default();
+            doc.insert("name", Value::String(format!("name {i}")));
+            doc.insert("score", Value::Int(i as i64));
+            mutations.push(BatchMutation::Put {
+                collection: "bench".into(),
+                doc_id: format!("b_{i}"),
+                doc,
+            });
+        }
+        db.write_batch(mutations).expect("write");
+        db.await_quiescent(std::time::Duration::from_secs(10));
+        db.flush().expect("flush");
+        drop(db);
+    }
+    let reopened = Hako::open(&dir, cfg).expect("reopen");
+    let mut q = hakodb::query::query::Query::new("bench");
+    q.filters.push(hakodb::query::filter::Filter {
+        field: "name".into(),
+        op: hakodb::query::filter::Operator::Eq,
+        value: Value::String("name 7".into()),
+    });
+    let rows = reopened.query(q).expect("scan");
+    assert_eq!(rows.len(), 1, "the cold scan finds the written row");
+    assert_eq!(rows[0].0, "b_7");
+    assert_eq!(rows[0].1.get("score"), Some(&Value::Int(7)));
+    // The full point read agrees with the scan.
+    let doc = reopened.get("bench", "b_7").expect("get").expect("doc");
+    assert_eq!(doc.get("name"), Some(&Value::String("name 7".into())));
+    std::fs::remove_dir_all(&dir).ok();
+}
