@@ -1209,6 +1209,8 @@ pub struct Hako {
     /// IO with it â€” quiescence checks read this (see await_quiescent).
     pub(crate) maintenance_running: Arc<std::sync::atomic::AtomicBool>,
     plan_cache: PlanCache,
+    /// #710: the parsed-AST cache (pure text -> statements, no invalidation).
+    pub(crate) hql_parse_cache: crate::hql::HqlParseCache,
     /// ponytail: hot decoded-doc cache. Key is `collection\0doc_id` (ids are
     /// NUL-free by FFI construction). Value is the global doc version at
     /// decode time plus the post-`resolve_doc` document: repeat `get()`s of
@@ -2003,6 +2005,7 @@ impl Hako {
             indexes_ready,
             maintenance_running: maintenance_flag,
             plan_cache: PlanCache::default(),
+            hql_parse_cache: crate::hql::HqlParseCache::default(),
             doc_cache: RwLock::new(HashMap::new()),
             row_cache: RwLock::new(RowCache::default()),
             graph_adj_cache: RwLock::new(HashMap::new()),

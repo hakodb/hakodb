@@ -261,6 +261,54 @@ impl From<HakoError> for HqlError {
     }
 }
 
+/// #710: the parsed-AST cache of one engine.
+///
+/// Parsing is pure: the statements depend on the script text alone (the
+/// parameters bind at lowering, not at parse), so a hit needs no
+/// invalidation and no TTL. Bounded - a full map clears once, like the
+/// other small caches - so a script-churning caller cannot grow it without
+/// limit. A parse error is never cached (the caller gets the error).
+pub(crate) struct HqlParseCache {
+    map: std::sync::Mutex<hashbrown::HashMap<String, std::sync::Arc<Vec<Stmt>>>>,
+}
+
+impl Default for HqlParseCache {
+    fn default() -> Self {
+        Self {
+            map: std::sync::Mutex::new(hashbrown::HashMap::new()),
+        }
+    }
+}
+
+/// The cache's entry bound - one full map clear past it.
+const HQL_PARSE_CACHE_CAP: usize = 256;
+
+impl HqlParseCache {
+    fn get_or_parse(&self, script: &str) -> Result<std::sync::Arc<Vec<Stmt>>, HqlError> {
+        if let Ok(cache) = self.map.lock() {
+            if let Some(statements) = cache.get(script) {
+                return Ok(std::sync::Arc::clone(statements));
+            }
+        }
+        let statements = std::sync::Arc::new(parse(script)?);
+        if let Ok(mut cache) = self.map.lock() {
+            if cache.len() >= HQL_PARSE_CACHE_CAP {
+                cache.clear();
+            }
+            cache.insert(script.to_string(), std::sync::Arc::clone(&statements));
+        }
+        Ok(statements)
+    }
+}
+
+impl Hako {
+    /// #710: the script's statements, from the engine's parse cache on a
+    /// repeated script, from the parser otherwise.
+    pub(crate) fn hql_parse(&self, script: &str) -> Result<std::sync::Arc<Vec<Stmt>>, HqlError> {
+        self.hql_parse_cache.get_or_parse(script)
+    }
+}
+
 /// The bound parameters of an HQL call.
 ///
 /// The named parameters are `$name` and the positional ones are `$1`,
@@ -883,6 +931,141 @@ impl<'a> HqlSession<'a> {
     }
 }
 
+/// The projection of a narrow point read (#710).
+enum FastProjection {
+    /// `SELECT *` - the whole document.
+    All,
+    /// The named columns, in the `SELECT`'s order.
+    Columns(Vec<String>),
+}
+
+/// #710: protect the narrow point-read shape - `SELECT * FROM c/id` or
+/// `SELECT a, b FROM c/id` - from the parse and the lowering.
+///
+/// The shape is the one `lower_select` lowers to a `PointRead` with plain
+/// top-level columns and no clause: the engine call is the same
+/// `get_projected` the full path makes, only the tokenizing, the AST and
+/// the plan are skipped. The recognizer accepts ONLY what the full path
+/// accepts the same way - ASCII identifiers and whitespace, the two
+/// keywords case-insensitive, plain column names (no dotted paths, no
+/// aliases, no expressions), no quoted or nested paths, no WHERE / ORDER
+/// BY / LIMIT / OFFSET / CURSOR / DISTINCT - and returns `None` for
+/// anything else (numeric ids included: they are a parse error, not an
+/// optimization target), so the full parser and lowering answer.
+fn fast_point_read(script: &str) -> Option<(String, String, FastProjection)> {
+    let bytes = script.as_bytes();
+    let mut i = 0usize;
+    let skip_ws = |i: &mut usize| {
+        while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t' | b'\r' | b'\n') {
+            *i += 1;
+        }
+    };
+    let read_ident = |i: &mut usize| -> Option<&str> {
+        let start = *i;
+        let first = *bytes.get(*i)?;
+        if !(first.is_ascii_alphabetic() || first == b'_') {
+            return None;
+        }
+        *i += 1;
+        while *i < bytes.len()
+            && (bytes[*i].is_ascii_alphanumeric() || bytes[*i] == b'_')
+        {
+            *i += 1;
+        }
+        Some(&script[start..*i])
+    };
+    skip_ws(&mut i);
+    let keyword = read_ident(&mut i)?;
+    if !keyword.eq_ignore_ascii_case("SELECT") {
+        return None;
+    }
+    skip_ws(&mut i);
+    let projection = if bytes.get(i) == Some(&b'*') {
+        i += 1;
+        FastProjection::All
+    } else {
+        let mut columns = Vec::new();
+        loop {
+            skip_ws(&mut i);
+            let column = read_ident(&mut i)?;
+            // A column spelled `from` is ambiguous with the keyword - let
+            // the full parser decide.
+            if column.eq_ignore_ascii_case("FROM") {
+                return None;
+            }
+            columns.push(column.to_string());
+            skip_ws(&mut i);
+            if bytes.get(i) == Some(&b',') {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        FastProjection::Columns(columns)
+    };
+    skip_ws(&mut i);
+    let keyword = read_ident(&mut i)?;
+    if !keyword.eq_ignore_ascii_case("FROM") {
+        return None;
+    }
+    skip_ws(&mut i);
+    let collection = read_ident(&mut i)?;
+    skip_ws(&mut i);
+    if bytes.get(i) != Some(&b'/') {
+        return None;
+    }
+    i += 1;
+    skip_ws(&mut i);
+    let doc_id = read_ident(&mut i)?;
+    skip_ws(&mut i);
+    // Only optional trailing semicolons (`;`, `;;` - the parser allows any
+    // number after a statement); anything else (a second statement, a
+    // clause) is the full path's.
+    while bytes.get(i) == Some(&b';') {
+        i += 1;
+        skip_ws(&mut i);
+    }
+    if i != bytes.len() {
+        return None;
+    }
+    Some((collection.to_string(), doc_id.to_string(), projection))
+}
+
+/// #710: the fast point read - the engine's projected point read, the
+/// SELECT's columns in the SELECT's order.
+fn fast_point_read_rows(
+    db: &Hako,
+    collection: &str,
+    doc_id: &str,
+    projection: &FastProjection,
+) -> Result<Vec<HqlRow>, HqlError> {
+    let fields: Vec<String> = match projection {
+        FastProjection::All => Vec::new(),
+        FastProjection::Columns(columns) => columns.clone(),
+    };
+    let Some(row) = db.get_projected(collection, doc_id, &fields)? else {
+        return Ok(Vec::new());
+    };
+    let fields = match projection {
+        FastProjection::All => row,
+        FastProjection::Columns(columns) => {
+            // The same rule as `point_row`: a column the document does not
+            // carry is absent from the row, the SELECT's order is kept.
+            let mut out = Vec::with_capacity(columns.len());
+            for name in columns {
+                if let Some((_, value)) = row.iter().find(|(field, _)| field == name) {
+                    out.push((name.clone(), value.clone()));
+                }
+            }
+            out
+        }
+    };
+    Ok(vec![HqlRow {
+        id: doc_id.to_string(),
+        fields,
+    }])
+}
+
 /// Run an HQL script against the engine, with the session's transaction.
 ///
 /// The free function behind [`HqlSession::execute`] - the FFI's session
@@ -894,9 +1077,18 @@ pub(crate) fn execute_script(
     script: &str,
     params: &HqlParams,
 ) -> Result<Vec<HqlRow>, HqlError> {
-    let statements = parse(script)?;
+    // #710: the narrow point read skips the parse and the lowering - the
+    // engine call underneath is the same `get_projected` the full path
+    // answers with. A transaction never takes the fast path: its read goes
+    // through `tx.get` to feed the read-set.
+    if tx.is_none() {
+        if let Some((collection, doc_id, projection)) = fast_point_read(script) {
+            return fast_point_read_rows(db, &collection, &doc_id, &projection);
+        }
+    }
+    let statements = db.hql_parse(script)?;
     let mut rows = Vec::new();
-    for statement in &statements {
+    for statement in statements.iter() {
         let lowered = lower(statement, params)?;
         match &lowered.command {
             Command::Begin => {
@@ -1016,5 +1208,90 @@ fn count_row(name: &str, count: usize) -> HqlRow {
     HqlRow {
         id: String::new(),
         fields: vec![(name.to_string(), Value::Int(count as i64))],
+    }
+}
+
+#[cfg(test)]
+mod fast_point_read_tests {
+    use super::*;
+
+    fn shape(script: &str) -> Option<(String, String, Vec<String>)> {
+        fast_point_read(script).map(|(collection, doc_id, projection)| {
+            let columns = match projection {
+                FastProjection::All => vec!["*".to_string()],
+                FastProjection::Columns(columns) => columns,
+            };
+            (collection, doc_id, columns)
+        })
+    }
+
+    #[test]
+    fn the_narrow_point_read_shape_is_recognized() {
+        assert_eq!(
+            shape("SELECT * FROM users/u1"),
+            Some(("users".into(), "u1".into(), vec!["*".into()]))
+        );
+        assert_eq!(
+            shape("select name, age from users/u1;"),
+            Some(("users".into(), "u1".into(), vec!["name".into(), "age".into()]))
+        );
+        // Digits in an identifier are ordinary (`p_0000` is a valid id).
+        assert_eq!(
+            shape("SELECT key, score FROM hql_ids/p_0000"),
+            Some(("hql_ids".into(), "p_0000".into(), vec!["key".into(), "score".into()]))
+        );
+        // Any number of trailing semicolons (the parser allows them).
+        assert_eq!(
+            shape("SELECT * FROM c/id ; ;"),
+            Some(("c".into(), "id".into(), vec!["*".into()]))
+        );
+    }
+
+    #[test]
+    fn every_other_shape_goes_to_the_full_parser() {
+        for script in [
+            // a clause
+            "SELECT * FROM users/u1 WHERE age > 20",
+            "SELECT * FROM users/u1 ORDER BY age",
+            "SELECT * FROM users/u1 LIMIT 0",
+            "SELECT * FROM users/u1 LIMIT 1",
+            "SELECT * FROM users/u1 OFFSET 1",
+            "SELECT * FROM users/u1 CURSOR AT (30)",
+            // not the narrow projection
+            "SELECT DISTINCT name FROM users/u1",
+            "SELECT name AS n FROM users/u1",
+            "SELECT age * 2 AS doubleAge FROM users/u1",
+            "SELECT profile.city AS city FROM users/u1",
+            // a nested or quoted path
+            "SELECT * FROM users/u1/orders",
+            "SELECT * FROM \"users\"/u1",
+            // a numeric id is a parse error, not an optimization target
+            "SELECT * FROM records/0000000011",
+            // two statements
+            "SELECT * FROM users/u1; SELECT * FROM users/u2",
+            "BEGIN; SELECT * FROM users/u1; COMMIT",
+            // a collection-only select
+            "SELECT * FROM users",
+            // a column spelled like the keyword
+            "SELECT from FROM users/u1",
+            // a parse error
+            "SELECT * FROM",
+        ] {
+            assert!(shape(script).is_none(), "must go to the full parser: {script}");
+        }
+    }
+
+    #[test]
+    fn the_parse_cache_skips_the_parser_and_keeps_errors_out() {
+        let cache = HqlParseCache::default();
+        let first = cache.get_or_parse("SELECT a FROM c WHERE b = $x").expect("parse");
+        let second = cache.get_or_parse("SELECT a FROM c WHERE b = $x").expect("parse");
+        assert!(std::sync::Arc::ptr_eq(&first, &second), "the second call is a cache hit");
+        // A parse error is answered every time, never cached as a success.
+        assert!(cache.get_or_parse("SELECT FROM").is_err());
+        assert!(cache.get_or_parse("SELECT FROM").is_err());
+        // A different script is a different entry.
+        let other = cache.get_or_parse("SELECT a FROM d").expect("parse");
+        assert!(!std::sync::Arc::ptr_eq(&first, &other));
     }
 }
