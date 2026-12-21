@@ -359,7 +359,8 @@ fn not_groups_pass(
     }
     plan.not_groups
         .iter()
-        .all(|group| not_group_state(view, doc_id, group, blob_ctx) == Tri::False)
+        .enumerate()
+        .all(|(gi, group)| not_group_state(view, doc_id, gi, group, plan, blob_ctx) == Tri::False)
 }
 
 /// The three-valued state of a predicate (or a group) inside a NOT.
@@ -375,13 +376,20 @@ enum Tri {
 fn not_group_state(
     view: &HakoDocView<'_>,
     doc_id: &str,
+    group_index: usize,
     group: &crate::query::filter::FilterGroup,
+    plan: &crate::query::plan::QueryPlan,
     blob_ctx: &mut BlobCtx<'_>,
 ) -> Tri {
     use crate::query::filter::FilterLogic;
     let mut unknown = false;
-    for f in &group.filters {
-        let state = not_filter_state(view, doc_id, f, blob_ctx);
+    for (fi, f) in group.filters.iter().enumerate() {
+        let in_set = if matches!(f.op, Operator::In | Operator::NotIn) {
+            plan.in_buckets().not_group(group_index, fi)
+        } else {
+            None
+        };
+        let state = not_filter_state(view, doc_id, f, in_set, blob_ctx);
         match group.logic {
             FilterLogic::And => match state {
                 // One FALSE decides the AND group.
@@ -414,19 +422,20 @@ fn not_filter_state(
     view: &HakoDocView<'_>,
     doc_id: &str,
     f: &crate::query::filter::Filter,
+    in_set: Option<&crate::query::filter::InSet>,
     blob_ctx: &mut BlobCtx<'_>,
 ) -> Tri {
-    use crate::query::filter::compare_values;
+    use crate::query::filter::compare_with_in_set;
     // The metadata fields are always present.
     if f.field == "id" {
-        return if matches_id_flexible(doc_id, &f.op, &f.value) {
+        return if matches_id_flexible(doc_id, &f.op, &f.value, in_set) {
             Tri::True
         } else {
             Tri::False
         };
     }
     if f.field == "_time" {
-        return if compare_values(&Value::Int(view._time), &f.op, &f.value) {
+        return if compare_with_in_set(&Value::Int(view._time), &f.op, &f.value, in_set) {
             Tri::True
         } else {
             Tri::False
@@ -436,7 +445,7 @@ fn not_filter_state(
     if f.field.contains('.') {
         return match view.get_path(&f.field) {
             Some(v) => {
-                if compare_values(&v, &f.op, &f.value) {
+                if compare_with_in_set(&v, &f.op, &f.value, in_set) {
                     Tri::True
                 } else {
                     Tri::False
@@ -468,7 +477,7 @@ fn not_filter_state(
                 }
             }
             _ => {
-                if compare_raw_bytes(tag, data, &f.op, &f.value, blob_ctx) {
+                if compare_raw_bytes(tag, data, &f.op, &f.value, in_set, blob_ctx) {
                     return Tri::True;
                 }
             }
@@ -639,7 +648,7 @@ fn byte_filter_verdict(
                     }
                     // A miss stays undecided: a later duplicate field may
                     // still match, and the final verdict rejects the row.
-                } else if compare_raw_bytes(tag, data, &f.op, &f.value, blob_ctx) {
+                } else if compare_raw_bytes(tag, data, &f.op, &f.value, None, blob_ctx) {
                     match_bufs.and_matches[i] = true;
                 }
             }
@@ -882,19 +891,43 @@ fn check_metadata_filters(
     // Check ANDs
     for (i, f) in plan.filters.iter().enumerate() {
         if f.field == "id" {
-            if matches_id_flexible(doc_id, &f.op, &f.value) { and_matches[i] = true; }
+            let in_set = if matches!(f.op, Operator::In | Operator::NotIn) {
+                plan.in_buckets().and(i)
+            } else {
+                None
+            };
+            if matches_id_flexible(doc_id, &f.op, &f.value, in_set) { and_matches[i] = true; }
             else { return false; } // Early exit for AND failure
         } else if f.field == "_time" {
-            if crate::query::filter::compare_values(&Value::Int(doc_time), &f.op, &f.value) { and_matches[i] = true; }
+            let in_set = if matches!(f.op, Operator::In | Operator::NotIn) {
+                plan.in_buckets().and(i)
+            } else {
+                None
+            };
+            if crate::query::filter::compare_with_in_set(&Value::Int(doc_time), &f.op, &f.value, in_set) { and_matches[i] = true; }
             else { return false; }
         }
     }
     // Check ORs
     for (gi, group) in plan.or_groups.iter().enumerate() {
-        for f in group {
+        for (fi, f) in group.iter().enumerate() {
             let matched = match f.field.as_str() {
-                "id" => matches_id_flexible(doc_id, &f.op, &f.value),
-                "_time" => crate::query::filter::compare_values(&Value::Int(doc_time), &f.op, &f.value),
+                "id" => {
+                    let in_set = if matches!(f.op, Operator::In | Operator::NotIn) {
+                        plan.in_buckets().or_group(gi, fi)
+                    } else {
+                        None
+                    };
+                    matches_id_flexible(doc_id, &f.op, &f.value, in_set)
+                }
+                "_time" => {
+                    let in_set = if matches!(f.op, Operator::In | Operator::NotIn) {
+                        plan.in_buckets().or_group(gi, fi)
+                    } else {
+                        None
+                    };
+                    crate::query::filter::compare_with_in_set(&Value::Int(doc_time), &f.op, &f.value, in_set)
+                }
                 _ => false,
             };
             if matched { or_group_results[gi] = true; }
@@ -945,7 +978,7 @@ fn apply_filter_logic(key: &str, val: &Value, plan: &crate::query::plan::QueryPl
     // per row and cached across this field's predicates; unresolved
     // (no link/manager/read) falls back to the semantic compare on
     // the link itself (fail-closed arm in compare_values).
-    let mut decide = |op: &Operator, filter: &Value| -> bool {
+    let mut decide = |op: &Operator, filter: &Value, in_set: Option<&crate::query::filter::InSet>| -> bool {
         if let Value::BlobLink { offset, len } = val {
             if let Some(bytes) = blob_ctx.bytes(*offset, *len) {
                 if let Some(verdict) = blob_decide(bytes, op, filter) {
@@ -953,17 +986,30 @@ fn apply_filter_logic(key: &str, val: &Value, plan: &crate::query::plan::QueryPl
                 }
             }
         }
-        crate::query::filter::compare_values(val, op, filter)
+        crate::query::filter::compare_with_in_set(val, op, filter, in_set)
     };
     for (i, f) in plan.filters.iter().enumerate() {
-        if !and_matches[i] && key == f.field
-            && decide(&f.op, &f.value) { and_matches[i] = true; }
+        if !and_matches[i] && key == f.field {
+            let in_set = if matches!(f.op, Operator::In | Operator::NotIn) {
+                plan.in_buckets().and(i)
+            } else {
+                None
+            };
+            if decide(&f.op, &f.value, in_set) { and_matches[i] = true; }
+        }
     }
     for (gi, group) in plan.or_groups.iter().enumerate() {
         if or_group_results[gi] { continue; }
-        for f in group {
-            if key == f.field && decide(&f.op, &f.value) {
-                or_group_results[gi] = true;
+        for (fi, f) in group.iter().enumerate() {
+            if key == f.field {
+                let in_set = if matches!(f.op, Operator::In | Operator::NotIn) {
+                    plan.in_buckets().or_group(gi, fi)
+                } else {
+                    None
+                };
+                if decide(&f.op, &f.value, in_set) {
+                    or_group_results[gi] = true;
+                }
             }
         }
     }
@@ -976,7 +1022,12 @@ fn validate_final_match(plan: &crate::query::plan::QueryPlan, and_matches: &[boo
     and_final && or_final
 }
 
-fn matches_id_flexible(doc_id: &str, op: &Operator, filter_val: &Value) -> bool {
+fn matches_id_flexible(
+    doc_id: &str,
+    op: &Operator,
+    filter_val: &Value,
+    in_set: Option<&crate::query::filter::InSet>,
+) -> bool {
     match filter_val {
         Value::String(s) => match op {
             Operator::Eq => doc_id == s,
@@ -986,14 +1037,15 @@ fn matches_id_flexible(doc_id: &str, op: &Operator, filter_val: &Value) -> bool 
         },
         Value::Array(items) => {
             // Handing "IN" logic: where id in ["6", "9"]
-            if matches!(op, Operator::In) {
-                items.iter().any(|v| {
-                    if let Value::String(s) = v { s == doc_id } else { false }
-                })
-            } else if matches!(op, Operator::NotIn) {
-                !items.iter().any(|v| {
-                    if let Value::String(s) = v { s == doc_id } else { false }
-                })
+            if matches!(op, Operator::In | Operator::NotIn) {
+                let hit = match in_set {
+                    Some(set) => set.contains_id(doc_id, items),
+                    None => items.iter().any(|v| match v {
+                        Value::String(s) => s == doc_id,
+                        _ => false,
+                    }),
+                };
+                if matches!(op, Operator::In) { hit } else { !hit }
             } else {
                 compare_default_filter(doc_id, op, filter_val)
             }
@@ -1054,17 +1106,27 @@ fn apply_dotted_filters(
     for (i, f) in plan.filters.iter().enumerate() {
         if and_matches[i] || !f.field.contains('.') { continue; }
         if let Some(v) = view.get_path(&f.field) {
-            if crate::query::filter::compare_values(&v, &f.op, &f.value) {
+            let in_set = if matches!(f.op, Operator::In | Operator::NotIn) {
+                plan.in_buckets().and(i)
+            } else {
+                None
+            };
+            if crate::query::filter::compare_with_in_set(&v, &f.op, &f.value, in_set) {
                 and_matches[i] = true;
             }
         }
     }
     for (gi, group) in plan.or_groups.iter().enumerate() {
         if or_group_results[gi] { continue; }
-        for f in group {
+        for (fi, f) in group.iter().enumerate() {
             if !f.field.contains('.') { continue; }
             if let Some(v) = view.get_path(&f.field) {
-                if crate::query::filter::compare_values(&v, &f.op, &f.value) {
+                let in_set = if matches!(f.op, Operator::In | Operator::NotIn) {
+                    plan.in_buckets().or_group(gi, fi)
+                } else {
+                    None
+                };
+                if crate::query::filter::compare_with_in_set(&v, &f.op, &f.value, in_set) {
                     or_group_results[gi] = true;
                     break;
                 }
@@ -1103,7 +1165,7 @@ fn elem_match_pass(view: &HakoDocView, plan: &crate::query::plan::QueryPlan) -> 
     if plan.elem_match.is_empty() {
         return true;
     }
-    'clauses: for clause in &plan.elem_match {
+    'clauses: for (ci, clause) in plan.elem_match.iter().enumerate() {
         // #651: an empty sub-filter list is refused at the admission
         // boundary (the query entry points); the belt here matches
         // NOTHING - never "every element vacuously holds all zero
@@ -1115,11 +1177,17 @@ fn elem_match_pass(view: &HakoDocView, plan: &crate::query::plan::QueryPlan) -> 
         let Some(v) = view.get_path(&clause.field) else { return false };
         let Value::Array(items) = v else { return false };
         for elem in items {
-            if clause.filters.iter().all(|f| {
+            if clause.filters.iter().enumerate().all(|(fi, f)| {
                 // Absent element path => the sub-filter fails (absent is
-                // never null â€” F2 rule); the element is just ineligible.
-                value_path(&elem, &f.field)
-                    .is_some_and(|v| crate::query::filter::compare_values(v, &f.op, &f.value))
+                // never null - F2 rule); the element is just ineligible.
+                let in_set = if matches!(f.op, Operator::In | Operator::NotIn) {
+                    plan.in_buckets().elem(ci, fi)
+                } else {
+                    None
+                };
+                value_path(&elem, &f.field).is_some_and(|v| {
+                    crate::query::filter::compare_with_in_set(v, &f.op, &f.value, in_set)
+                })
             }) {
                 continue 'clauses;
             }
@@ -1169,17 +1237,31 @@ fn match_preverified_fields<'a, I, K>(
                     continue;
                 }
                 match_bufs.and_matches[i] = true;
-            } else if compare_raw_bytes(tag, data, &f.op, &f.value, blob_ctx) {
-                // No byte key for this conjunct (issue #418): the semantic
-                // comparator decides it.
-                match_bufs.and_matches[i] = true;
+            } else {
+                let in_set = if matches!(f.op, Operator::In | Operator::NotIn) {
+                    plan.in_buckets().and(i)
+                } else {
+                    None
+                };
+                if compare_raw_bytes(tag, data, &f.op, &f.value, in_set, blob_ctx) {
+                    // No byte key for this conjunct (issue #418): the semantic
+                    // comparator decides it.
+                    match_bufs.and_matches[i] = true;
+                }
             }
         }
         for (gi, group) in plan.or_groups.iter().enumerate() {
             if match_bufs.or_group_results[gi] { continue; }
-            for f in group {
-                if key == f.field.as_bytes() && compare_raw_bytes(tag, data, &f.op, &f.value, blob_ctx) {
-                    match_bufs.or_group_results[gi] = true;
+            for (fi, f) in group.iter().enumerate() {
+                if key == f.field.as_bytes() {
+                    let in_set = if matches!(f.op, Operator::In | Operator::NotIn) {
+                        plan.in_buckets().or_group(gi, fi)
+                    } else {
+                        None
+                    };
+                    if compare_raw_bytes(tag, data, &f.op, &f.value, in_set, blob_ctx) {
+                        match_bufs.or_group_results[gi] = true;
+                    }
                 }
             }
         }
@@ -1266,14 +1348,29 @@ pub(crate) fn matches_filters_view(doc_id: &str, bytes: &[u8], plan: &crate::que
     let Some(view) = HakoDocView::new(bytes) else { return false; };
     for (key, tag, data) in view.iter() {
         for (i, f) in plan.filters.iter().enumerate() {
-            if !and_matches[i] && key == f.field
-                && compare_raw_bytes(tag, data, &f.op, &f.value, blob_ctx) { and_matches[i] = true; }
+            if !and_matches[i] && key == f.field {
+                let in_set = if matches!(f.op, Operator::In | Operator::NotIn) {
+                    plan.in_buckets().and(i)
+                } else {
+                    None
+                };
+                if compare_raw_bytes(tag, data, &f.op, &f.value, in_set, blob_ctx) {
+                    and_matches[i] = true;
+                }
+            }
         }
         for (gi, group) in plan.or_groups.iter().enumerate() {
             if or_group_results[gi] { continue; }
-            for f in group {
-                if key == f.field && compare_raw_bytes(tag, data, &f.op, &f.value, blob_ctx) {
-                    or_group_results[gi] = true;
+            for (fi, f) in group.iter().enumerate() {
+                if key == f.field {
+                    let in_set = if matches!(f.op, Operator::In | Operator::NotIn) {
+                        plan.in_buckets().or_group(gi, fi)
+                    } else {
+                        None
+                    };
+                    if compare_raw_bytes(tag, data, &f.op, &f.value, in_set, blob_ctx) {
+                        or_group_results[gi] = true;
+                    }
                 }
             }
         }
@@ -1349,27 +1446,44 @@ pub(crate) fn matches_filters_view(doc_id: &str, bytes: &[u8], plan: &crate::que
 //     false
 // }
 
-fn compare_raw_bytes(tag: u8, data: &[u8], op: &Operator, b: &Value, blob_ctx: &mut BlobCtx<'_>) -> bool {
+fn compare_raw_bytes(
+    tag: u8,
+    data: &[u8],
+    op: &Operator,
+    b: &Value,
+    in_set: Option<&crate::query::filter::InSet>,
+    blob_ctx: &mut BlobCtx<'_>,
+) -> bool {
+    use crate::query::filter::compare_with_in_set;
     // --- 1. Handle Super Tags (Zero-length headers / Tags with inlined data) ---
-    if tag == 0xC0 { return crate::query::filter::compare_values(&Value::Null, op, b); }
+    if tag == 0xC0 { return compare_with_in_set(&Value::Null, op, b, in_set); }
     // Tag 0xC1: the ServerTimestamp placeholder. It carries no payload, so
     // the generic path below cannot resolve it. Only the null/exists
     // operators can decide it (#502); every other operator keeps its
     // legacy "no verdict" answer here.
     if tag == 0xC1 { return matches!(op, Operator::Exists | Operator::IsNotNull); }
-    if tag == 0xC2 { return crate::query::filter::compare_values(&Value::Bool(true), op, b); }
-    if tag == 0xC3 { return crate::query::filter::compare_values(&Value::Bool(false), op, b); }
+    if tag == 0xC2 { return compare_with_in_set(&Value::Bool(true), op, b, in_set); }
+    if tag == 0xC3 { return compare_with_in_set(&Value::Bool(false), op, b, in_set); }
     
     // Tag 0x10 - 0x1F: Small Integers
     if (tag & 0xF0) == 0x10 { 
-        return crate::query::filter::compare_values(&Value::Int((tag & 0x0F) as i64), op, b); 
+        return compare_with_in_set(&Value::Int((tag & 0x0F) as i64), op, b, in_set);
     }
     
     // Tag 0x40 - 0x47: Small Strings
     if (tag & 0xF8) == 0x40 { 
         let len = (tag & 0x07) as usize;
         if let Ok(s) = std::str::from_utf8(&data[..len]) {
-            return crate::query::filter::compare_values(&Value::String(s.to_string()), op, b);
+            if let Some(set) = in_set {
+                if let Some(found) = set.contains_str(s, b) {
+                    return match op {
+                        Operator::In => found,
+                        Operator::NotIn => !found,
+                        _ => compare_with_in_set(&Value::String(s.to_string()), op, b, Some(set)),
+                    };
+                }
+            }
+            return compare_with_in_set(&Value::String(s.to_string()), op, b, in_set);
         }
         return false;
     }
@@ -1418,7 +1532,7 @@ fn compare_raw_bytes(tag: u8, data: &[u8], op: &Operator, b: &Value, blob_ctx: &
         if let Some(verdict) = blob_compare(&val, op, b, blob_ctx) {
             return verdict;
         }
-        return crate::query::filter::compare_values(&val, op, b);
+        return compare_with_in_set(&val, op, b, in_set);
     }
     
     false

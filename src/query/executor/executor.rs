@@ -5346,6 +5346,7 @@ mod tests {
             raw: false,
             has_cursor_bounds: false,
             cursor_window: None,
+            in_buckets: std::sync::Arc::new(std::sync::OnceLock::new()),
             index_pending: None,
         }
     }

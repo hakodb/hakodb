@@ -578,6 +578,235 @@ pub fn compare_values(a: &Value, op: &Operator, b: &Value) -> bool {
     }
 }
 
+/// #703: the equality-class hash of a value - the bucket the compare's
+/// cross-type equality rules put it in.
+///
+/// Two values that compare equal (`compare_values(..., Operator::Eq, ...)`)
+/// always produce the same hash; the hash is a **superset** (distinct
+/// values may collide), so the compare still decides the match. Used by the
+/// per-query `In`/`NotIn` buckets and by the batch-upsert conflict mapping
+/// (#690) - one function next to the compare so the two cannot drift.
+pub(crate) fn equality_class_hash(value: &Value) -> u64 {
+    match value {
+        Value::Int(i) => numeric_class_hash(*i as f64),
+        Value::Float(f) => numeric_class_hash(*f),
+        Value::Bool(b) => numeric_class_hash(if *b { 1.0 } else { 0.0 }),
+        Value::String(s) => string_class_hash(s),
+        other => {
+            let mut encoded = Vec::new();
+            crate::index::index_key::encode_scalar_into(other, &mut encoded);
+            class_mix(class_mix(CLASS_FNV_OFFSET, &[2]), &encoded)
+        }
+    }
+}
+
+const CLASS_FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const CLASS_FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[inline]
+fn class_mix(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(CLASS_FNV_PRIME);
+    }
+    hash
+}
+
+/// The numeric class: the compare joins `Int`/`Float`/numeric strings/bools
+/// by value; `-0.0` equals `0.0` and every NaN shares one class (the compare
+/// never proves two NaNs equal). The stored class is a superset; compare
+/// decides.
+#[inline]
+fn numeric_class_hash(value: f64) -> u64 {
+    let bits = if value == 0.0 {
+        0.0f64.to_bits()
+    } else if value.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        value.to_bits()
+    };
+    class_mix(class_mix(CLASS_FNV_OFFSET, &[0]), &bits.to_le_bytes())
+}
+
+/// The class of a string: numeric-looking strings join the number class,
+/// `"true"`/`"false"` (trimmed, case-insensitive - the compare's own
+/// `parse_bool_like`) join the boolean class, everything else hashes its
+/// bytes.
+#[inline]
+fn string_class_hash(s: &str) -> u64 {
+    if let Ok(i) = s.parse::<i64>() {
+        return numeric_class_hash(i as f64);
+    }
+    if let Ok(f) = s.parse::<f64>() {
+        return numeric_class_hash(f);
+    }
+    let trimmed = s.trim();
+    if trimmed.eq_ignore_ascii_case("true") {
+        return numeric_class_hash(1.0);
+    }
+    if trimmed.eq_ignore_ascii_case("false") {
+        return numeric_class_hash(0.0);
+    }
+    class_mix(class_mix(CLASS_FNV_OFFSET, &[1]), s.as_bytes())
+}
+
+/// #703: the minimum `In`/`NotIn` list length worth bucketing. Shorter lists
+/// keep the linear walk (the hash probe would cost more than it saves).
+const IN_BUCKET_MIN: usize = 8;
+
+/// #703: one `In`/`NotIn` value list bucketed by equality class. Probes one
+/// bucket per row (O(1) average) instead of walking the whole list; the
+/// compare still confirms each bucket candidate.
+#[derive(Debug)]
+pub(crate) struct InSet {
+    /// equality-class hash -> indices into the filter's allowed array
+    buckets: hashbrown::HashMap<u64, smallvec::SmallVec<[u32; 2]>>,
+}
+
+impl InSet {
+    /// Build the buckets for one allowed list, or `None` when the list is
+    /// short enough that the linear walk is cheaper.
+    pub(crate) fn new(allowed: &[Value]) -> Option<Self> {
+        if allowed.len() < IN_BUCKET_MIN {
+            return None;
+        }
+        let mut buckets: hashbrown::HashMap<u64, smallvec::SmallVec<[u32; 2]>> =
+            hashbrown::HashMap::with_capacity(allowed.len());
+        for (index, item) in allowed.iter().enumerate() {
+            buckets
+                .entry(equality_class_hash(item))
+                .or_default()
+                .push(index as u32);
+        }
+        Some(Self { buckets })
+    }
+
+    /// True when some item of `allowed` compares Eq-equal to `value`.
+    #[inline]
+    pub(crate) fn contains(&self, value: &Value, allowed: &[Value]) -> bool {
+        let Some(candidates) = self.buckets.get(&equality_class_hash(value)) else {
+            return false;
+        };
+        candidates
+            .iter()
+            .any(|&i| compare_values(value, &Operator::Eq, &allowed[i as usize]))
+    }
+
+    /// `In` membership for a stored string without building a `Value` on a
+    /// miss (the short-string raw tag path). `None` when `filter` is not an
+    /// array (the caller keeps the semantic compare).
+    #[inline]
+    pub(crate) fn contains_str(&self, s: &str, filter: &Value) -> Option<bool> {
+        let Value::Array(allowed) = filter else {
+            return None;
+        };
+        let Some(candidates) = self.buckets.get(&string_class_hash(s)) else {
+            return Some(false);
+        };
+        Some(candidates.iter().any(|&i| match &allowed[i as usize] {
+            Value::String(item) => item == s,
+            // The compare can still match a non-string item through the
+            // numeric/bool bridge; confirm with the compare.
+            item => compare_values(&Value::String(s.to_string()), &Operator::Eq, item),
+        }))
+    }
+
+    /// The id lane's `In`: only `Value::String` items match, by exact string
+    /// equality (not the numeric bridge the field compare uses).
+    #[inline]
+    pub(crate) fn contains_id(&self, doc_id: &str, allowed: &[Value]) -> bool {
+        let Some(candidates) = self.buckets.get(&string_class_hash(doc_id)) else {
+            return false;
+        };
+        candidates
+            .iter()
+            .any(|&i| matches!(&allowed[i as usize], Value::String(s) if s == doc_id))
+    }
+
+    /// The operator verdict for a bucketed `In`/`NotIn` filter.
+    #[inline]
+    pub(crate) fn verdict(&self, value: &Value, op: &Operator, allowed: &[Value]) -> Option<bool> {
+        match op {
+            Operator::In => Some(self.contains(value, allowed)),
+            Operator::NotIn => Some(!self.contains(value, allowed)),
+            _ => None,
+        }
+    }
+}
+
+/// `compare_values` with the prebuilt `In`/`NotIn` buckets when present.
+#[inline]
+pub(crate) fn compare_with_in_set(
+    value: &Value,
+    op: &Operator,
+    filter: &Value,
+    in_set: Option<&InSet>,
+) -> bool {
+    if let (Some(set), Value::Array(allowed)) = (in_set, filter) {
+        if let Some(verdict) = set.verdict(value, op, allowed) {
+            return verdict;
+        }
+    }
+    compare_values(value, op, filter)
+}
+
+/// #703: the per-plan equality-class buckets for every `In`/`NotIn` list
+/// (AND filters, OR groups, NOT groups, elemMatch clauses). Built once on the
+/// first matcher hit; `QueryPlan` is cloned with the plan cache key covering
+/// the filter values, so the buckets always correspond to the plan's lists.
+#[derive(Debug, Default)]
+pub(crate) struct InBuckets {
+    and: Vec<Option<InSet>>,
+    or_groups: Vec<Vec<Option<InSet>>>,
+    not_groups: Vec<Vec<Option<InSet>>>,
+    elem: Vec<Vec<Option<InSet>>>,
+}
+
+impl InBuckets {
+    fn slot(filter: &Filter) -> Option<InSet> {
+        if !matches!(filter.op, Operator::In | Operator::NotIn) {
+            return None;
+        }
+        let Value::Array(items) = &filter.value else {
+            return None;
+        };
+        InSet::new(items)
+    }
+
+    fn slots(filters: &[Filter]) -> Vec<Option<InSet>> {
+        filters.iter().map(Self::slot).collect()
+    }
+
+    pub(crate) fn build(plan: &crate::query::plan::QueryPlan) -> Self {
+        Self {
+            and: Self::slots(&plan.filters),
+            or_groups: plan.or_groups.iter().map(|g| Self::slots(g)).collect(),
+            not_groups: plan.not_groups.iter().map(|g| Self::slots(&g.filters)).collect(),
+            elem: plan.elem_match.iter().map(|c| Self::slots(&c.filters)).collect(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn and(&self, index: usize) -> Option<&InSet> {
+        self.and.get(index).and_then(|slot| slot.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn or_group(&self, group: usize, index: usize) -> Option<&InSet> {
+        self.or_groups.get(group).and_then(|g| g.get(index)).and_then(|s| s.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn not_group(&self, group: usize, index: usize) -> Option<&InSet> {
+        self.not_groups.get(group).and_then(|g| g.get(index)).and_then(|s| s.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn elem(&self, clause: usize, index: usize) -> Option<&InSet> {
+        self.elem.get(clause).and_then(|c| c.get(index)).and_then(|s| s.as_ref())
+    }
+}
+
 #[inline]
 pub(crate) fn parse_bool_like(input: &str) -> Option<bool> {
     match input.trim().to_ascii_lowercase().as_str() {
@@ -708,5 +937,129 @@ fn eval_ordering(ord: Ordering, op: &Operator) -> bool {
         | Operator::IsNull
         | Operator::IsNotNull
         | Operator::Exists => false,
+    }
+}
+
+#[cfg(test)]
+mod in_bucket_tests {
+    use super::*;
+
+    /// The stored side's values: one of each cross-type shape the compare
+    /// bridges or rejects.
+    fn samples() -> Vec<Value> {
+        vec![
+            Value::Null,
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Int(0),
+            Value::Int(1),
+            Value::Int(5),
+            Value::Int(9_007_199_254_740_993),
+            Value::Int(-3),
+            Value::Float(0.0),
+            Value::Float(-0.0),
+            Value::Float(1.0),
+            Value::Float(5.0),
+            Value::Float(1.5),
+            Value::Float(f64::INFINITY),
+            Value::Float(f64::NEG_INFINITY),
+            Value::Float(f64::NAN),
+            Value::String("5".into()),
+            Value::String("05".into()),
+            Value::String("5.0".into()),
+            Value::String("+5".into()),
+            Value::String(" 5 ".into()),
+            Value::String("true".into()),
+            Value::String(" TRUE ".into()),
+            Value::String("false".into()),
+            Value::String("FALSE".into()),
+            Value::String("1".into()),
+            Value::String("0".into()),
+            Value::String("alpha".into()),
+            Value::String("".into()),
+            Value::String("NaN".into()),
+            Value::String("inf".into()),
+            Value::String("-inf".into()),
+            Value::String("1e3".into()),
+            Value::Timestamp(5),
+            Value::Binary(vec![1, 2, 3]),
+            Value::Reference { collection: "c".into(), doc_id: "d".into() },
+            Value::BlobLink { offset: 0, len: 3 },
+            Value::ServerTimestamp,
+            Value::Map(vec![]),
+            Value::Array(vec![Value::Int(1)]),
+        ]
+    }
+
+    /// #703 differential: the bucket probe must return exactly what the
+    /// linear `compare_values` `In` arm returns for every (stored, allowed)
+    /// pair of cross-type shapes. The bucket only narrows candidates; the
+    /// compare decides.
+    #[test]
+    fn in_set_matches_the_linear_comparator_for_every_shape() {
+        let samples = samples();
+        for allowed_items in [samples.clone(), samples.iter().rev().cloned().collect()] {
+            let allowed = Value::Array(allowed_items.clone());
+            let set = InSet::new(&allowed_items);
+            for stored in &samples {
+                let linear_in = compare_values(stored, &Operator::In, &allowed);
+                let fast_in = set
+                    .as_ref()
+                    .map(|s| s.contains(stored, &allowed_items))
+                    .unwrap_or(linear_in);
+                assert_eq!(
+                    fast_in, linear_in,
+                    "In mismatch for stored={stored:?} allowed={allowed_items:?}"
+                );
+                let linear_not_in = compare_values(stored, &Operator::NotIn, &allowed);
+                let fast_not_in = set
+                    .as_ref()
+                    .and_then(|s| s.verdict(stored, &Operator::NotIn, &allowed_items))
+                    .unwrap_or(linear_not_in);
+                assert_eq!(fast_not_in, linear_not_in, "NotIn mismatch for stored={stored:?}");
+            }
+        }
+    }
+
+    /// Every pair the compare calls Eq must share a class hash (the bucket
+    /// invariant). Collisions the other way are fine - the compare decides.
+    #[test]
+    fn equal_values_always_share_a_class_hash() {
+        let samples = samples();
+        for a in &samples {
+            for b in &samples {
+                if compare_values(a, &Operator::Eq, b) {
+                    assert_eq!(
+                        equality_class_hash(a),
+                        equality_class_hash(b),
+                        "equal values in different classes: a={a:?} b={b:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The id lane's `In` matches only exact `Value::String` items (not the
+    /// numeric bridge), with or without the buckets.
+    #[test]
+    fn the_id_in_set_preserves_the_exact_string_rule() {
+        let mut items: Vec<Value> = (0..12)
+            .map(|i| Value::String(format!("id-{i:03}")))
+            .collect();
+        items.push(Value::Int(5));
+        items.push(Value::String("5".into()));
+        let set = InSet::new(&items).expect("wide enough");
+        for doc_id in ["id-000", "id-011", "5", "05", "id-999", "id-001", "id-005", "x"] {
+            let linear = items.iter().any(|v| matches!(v, Value::String(s) if s == doc_id));
+            assert_eq!(set.contains_id(doc_id, &items), linear, "id={doc_id}");
+        }
+    }
+
+    #[test]
+    fn short_lists_keep_the_linear_path() {
+        let items: Vec<Value> = (0..IN_BUCKET_MIN - 1).map(|i| Value::Int(i as i64)).collect();
+        assert!(InSet::new(&items).is_none());
+        let items: Vec<Value> = (0..IN_BUCKET_MIN).map(|i| Value::Int(i as i64)).collect();
+        assert!(InSet::new(&items).is_some());
     }
 }

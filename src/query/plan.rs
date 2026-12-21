@@ -159,8 +159,15 @@ pub struct QueryPlan {
     /// `SecondaryIndexRange`, `CompositeIndexRange`) leave it None - the
     /// window must not be applied twice.
     pub cursor_window: Option<crate::query::cursor::CursorWindow>,
+    /// #703: the equality-class buckets for the plan's wide `In`/`NotIn`
+    /// value lists, built once on the first matcher hit. The plan-cache key
+    /// hashes the filter values, so every clone of a cached plan shares the
+    /// same lists; `rebind_cached_plan` only rewrites range bounds.
+    pub(crate) in_buckets: std::sync::Arc<
+        std::sync::OnceLock<crate::query::filter::InBuckets>,
+    >,
     /// #444: the per-collection counter of index updates still in flight
-    /// (the handle, not the value — the scan reads it at scan time).
+    /// (the handle, not the value - the scan reads it at scan time).
     ///
     /// A non-zero counter means an index update for this collection has not
     /// been applied yet, so the tree can still carry a row's PREVIOUS value:
@@ -210,6 +217,15 @@ impl ScanType {
 }
 
 impl QueryPlan {
+    /// #703: the compiled equality-class buckets for the plan's `In`/`NotIn`
+    /// value lists. Built once per plan on the first matcher hit; queries
+    /// without a matcher pass (index-satisfied scans) never pay for them.
+    #[inline]
+    pub(crate) fn in_buckets(&self) -> &crate::query::filter::InBuckets {
+        self.in_buckets
+            .get_or_init(|| crate::query::filter::InBuckets::build(self))
+    }
+
     /// hakodb#71 F6 / hakodb#22 - index-only (covering) projection. The
     /// projected values must be known from the plan itself; the executor
     /// can then answer without reading a single document.

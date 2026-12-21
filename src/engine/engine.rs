@@ -1375,55 +1375,6 @@ pub struct DropReport {
     pub collections_dropped: Vec<String>,
 }
 
-/// #690: the conflict value's **class** - the bucket the compare's
-/// cross-type rules put it in.
-///
-/// Two values that compare equal always share a class; the class is a
-/// **superset** (the compare confirms the match). The class is the numeric
-/// value for the numbers (the compare joins `Int`/`Float`, the numeric
-/// strings and the bools as 0/1), the string's own bytes for the other
-/// strings, and the value's own encoding for the rest.
-fn conflict_class(value: &Value) -> Vec<u8> {
-    // The zero: the compare says -0.0 and 0.0 are **equal** (IEEE), so
-    // both must land in the same bucket - the class is a superset of the
-    // compare's equality.
-    fn numeric(value: f64) -> Vec<u8> {
-        let value = if value == 0.0 { 0.0 } else { value };
-        let mut out = Vec::with_capacity(9);
-        out.push(0);
-        out.extend_from_slice(&value.to_bits().to_le_bytes());
-        out
-    }
-    match value {
-        Value::Int(i) => numeric(*i as f64),
-        Value::Float(f) => numeric(*f),
-        Value::Bool(b) => numeric(if *b { 1.0f64 } else { 0.0f64 }),
-        Value::String(s) => {
-            if let Ok(i) = s.parse::<i64>() {
-                return numeric(i as f64);
-            }
-            if let Ok(f) = s.parse::<f64>() {
-                if f.is_finite() {
-                    return numeric(f);
-                }
-            }
-            if let Some(b) = crate::query::filter::parse_bool_like(s) {
-                return numeric(if b { 1.0f64 } else { 0.0f64 });
-            }
-            let mut out = Vec::with_capacity(s.len() + 1);
-            out.push(1);
-            out.extend_from_slice(s.as_bytes());
-            out
-        }
-        other => {
-            let mut out = Vec::with_capacity(16);
-            out.push(2);
-            out.extend_from_slice(&crate::index::index_key::encode_scalar(other));
-            out
-        }
-    }
-}
-
 /// #690: the merged fields of the rows that land in **one** document: the
 /// rows in order, the last one wins (the field keeps its first position).
 fn merge_row_fields(
@@ -6101,12 +6052,12 @@ impl Hako {
         );
         let matched = self.query(query)?;
 
-        // The rows by their conflict class - the candidate rows for a
-        // matched document (the class is a superset; the compare decides).
-        let mut by_class: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        // The rows by their conflict class (#690/#703: the compare's own
+        // equality class - a superset, the compare decides).
+        let mut by_class: HashMap<u64, Vec<usize>> = HashMap::new();
         for (index, value) in values.iter().enumerate() {
             by_class
-                .entry(conflict_class(value))
+                .entry(crate::query::filter::equality_class_hash(value))
                 .or_default()
                 .push(index);
         }
@@ -6122,7 +6073,7 @@ impl Hako {
                 continue;
             };
             let candidates = by_class
-                .get(&conflict_class(stored))
+                .get(&crate::query::filter::equality_class_hash(stored))
                 .cloned()
                 .unwrap_or_default();
             for row in candidates {
@@ -6156,12 +6107,14 @@ impl Hako {
         // that share a conflict value land in ONE document (the first
         // row's id).
         let mut inserts: Vec<(String, Vec<usize>)> = Vec::new();
-        let mut insert_at: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        let mut insert_at: HashMap<u64, Vec<usize>> = HashMap::new();
         for (index, value) in values.iter().enumerate() {
             if claimed.contains_key(&index) {
                 continue;
             }
-            let groups = insert_at.entry(conflict_class(value)).or_default();
+            let groups = insert_at
+                .entry(crate::query::filter::equality_class_hash(value))
+                .or_default();
             let mut group = None;
             for candidate in groups.iter() {
                 let representative = &values[inserts[*candidate].1[0]];

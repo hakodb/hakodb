@@ -987,6 +987,9 @@ impl QueryPlanner {
             has_cursor_bounds,
             // #482: the scan path applies the window itself.
             cursor_window: Self::cursor_window(query),
+            // #703: built lazily on the first matcher hit (the plan cache
+            // shares the Arc across its clones).
+            in_buckets: std::sync::Arc::new(std::sync::OnceLock::new()),
             // #444: the engine attaches the pending index-op counter; the
             // planner itself knows nothing about the write queue.
             index_pending: None,
