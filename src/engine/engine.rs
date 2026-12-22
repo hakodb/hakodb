@@ -6699,7 +6699,36 @@ impl Hako {
                 _ => return None,
             };
             let mut union: HashSet<Arc<str>> = HashSet::new();
+            // #745: the #701 probe closure is needed only when the field's
+            // key domain can bridge to another spelling. A String field with
+            // no Int/Float/Bool/Blob key has a one-spelling closure for every
+            // String value - skip the per-value closure (its claim lookup and
+            // Value clone) and encode straight into a reused buffer.
+            let plain_string_probes = indexes
+                .secondary
+                .get(&query.collection)
+                .and_then(|m| m.get(&filter.field))
+                .is_some_and(|sec| {
+                    !sec.has_int_key()
+                        && !sec.has_float_key()
+                        && !sec.has_bool_key()
+                        && !sec.has_blob_key()
+                });
+            let mut encoded: Vec<u8> = Vec::new();
             for value in values {
+                if plain_string_probes {
+                    if let Value::String(s) = &value {
+                        encoded.clear();
+                        crate::index::index_key::encode_str_scalar_into(s, &mut encoded);
+                        let ids = indexes.lookup_secondary(
+                            &query.collection,
+                            &filter.field,
+                            &encoded,
+                        )?;
+                        union.extend(ids);
+                        continue;
+                    }
+                }
                 // #701: the index's keys are **type-tagged** (an `Int(42)`
                 // and a `Float(42.0)` are different keys), but the compare
                 // joins the numeric types - so a bound that bridges to a
@@ -6895,7 +6924,27 @@ impl Hako {
         let mut candidates: HashSet<String> = HashSet::new();
         {
             let indexes = self.indexes.read().unwrap();
+            let plain_string_probes = indexes
+                .secondary
+                .get(collection)
+                .and_then(|m| m.get(field))
+                .is_some_and(|sec| {
+                    !sec.has_int_key()
+                        && !sec.has_float_key()
+                        && !sec.has_bool_key()
+                        && !sec.has_blob_key()
+                });
+            let mut encoded: Vec<u8> = Vec::new();
             for value in values {
+                if plain_string_probes {
+                    if let Value::String(s) = value {
+                        encoded.clear();
+                        crate::index::index_key::encode_str_scalar_into(s, &mut encoded);
+                        let found = indexes.lookup_secondary(collection, field, &encoded)?;
+                        candidates.extend(found.iter().map(|id| id.to_string()));
+                        continue;
+                    }
+                }
                 // #701/#526/#561: the probe closure over the value's
                 // numeric alternatives, fail-closed on a non-exhaustive
                 // claim.
