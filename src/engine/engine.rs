@@ -1329,6 +1329,9 @@ pub struct ExplainReport {
     pub estimated_selectivity: Vec<(String, f64)>,
     /// #243: why this scan was chosen.
     pub plan_reason: String,
+    /// #723: the requested index hint and whether the chosen scan rides it.
+    pub index_hint: Option<String>,
+    pub index_hint_honored: bool,
 }
 
 impl std::fmt::Display for ExplainReport {
@@ -1357,6 +1360,13 @@ impl std::fmt::Display for ExplainReport {
         }
         if !self.available_indexes.is_empty() {
             writeln!(f, "available indexes: {}", self.available_indexes.join(", "))?;
+        }
+        if let Some(hint) = &self.index_hint {
+            writeln!(
+                f,
+                "index hint: {hint} ({})",
+                if self.index_hint_honored { "honored" } else { "not honored" }
+            )?;
         }
         Ok(())
     }
@@ -4983,7 +4993,33 @@ impl Hako {
         // #444: the pending index-op counter of this collection (the same
         // handle the locked path attaches).
         plan.index_pending = self.index_pending_counter(&query.collection);
+        // #723: the not-ready window never honors a hint (the index is not
+        // trusted yet); a Require hint errors, a Prefer one falls back.
+        if let Some(hint) = &query.index_hint {
+            plan.index_hint = Some(hint.index.clone());
+            plan.index_hint_required = hint.mode == crate::query::query::HintMode::Require;
+        }
         plan
+    }
+
+    /// #723: refuse a `Require` hint the planner could not honor - the
+    /// query never silently runs a different index. `Prefer` falls back
+    /// (the plan already carries the unhinted choice).
+    fn check_index_hint(
+        query: &Query,
+        plan: &crate::query::plan::QueryPlan,
+    ) -> Result<()> {
+        if plan.index_hint_required && !plan.index_hint_honored {
+            let name = plan.index_hint.as_deref().unwrap_or("<unknown>");
+            return Err(HakoError::QueryError(format!(
+                "index hint `{name}` cannot serve this query: the planner fell back to {} \
+                 (the index does not exist on `{}`, is not trusted for this shape, or \
+                 the index is still backfilling / has pending writes)",
+                plan.scan.describe(),
+                query.collection,
+            )));
+        }
+        Ok(())
     }
 
     /// The per-collection counter of index updates still in flight (#444).
@@ -5222,6 +5258,7 @@ impl Hako {
             }
             None => self.plan_for_index_free(&query, vec_ready),
         };
+        Self::check_index_hint(&query, &plan)?;
         WRITE_STATS.queries.fetch_add(1, Ordering::Relaxed);
         if let Some(label) = plan.scan.index_label() {
             record_index_scan(&label);
@@ -5525,6 +5562,8 @@ impl Hako {
             available_indexes: available,
             estimated_selectivity,
             plan_reason,
+            index_hint: plan.index_hint.clone(),
+            index_hint_honored: plan.index_hint_honored,
         })
     }
 
@@ -5701,6 +5740,7 @@ impl Hako {
         let vec_ready = self.vector_query_ready();
 
         let plan = self.plan_for(&query, &indexes, rows, self.config.query_workers, is_ready, vec_ready);
+        Self::check_index_hint(&query, &plan)?;
 
         let results = self.executor.execute_raw(shard_arc, &indexes, plan.clone())?;
 
@@ -5899,6 +5939,7 @@ impl Hako {
         let vec_ready = self.vector_query_ready();
 
         let plan = self.plan_for(&query, &indexes, rows, self.config.query_workers, is_ready, vec_ready);
+        Self::check_index_hint(&query, &plan)?;
 
         let visited = self.executor.execute_walk(shard_arc, &indexes, plan.clone(), callback)?;
 
@@ -5938,6 +5979,7 @@ impl Hako {
         let vec_ready = self.vector_query_ready();
 
         let plan = self.plan_for(&query, &indexes, rows, self.config.query_workers, is_ready, vec_ready);
+        Self::check_index_hint(&query, &plan)?;
 
         let visited = self.executor.execute_walk_view(shard_arc, &indexes, plan.clone(), callback)?;
 
@@ -6005,6 +6047,7 @@ impl Hako {
         let is_ready = self.index_query_ready(&query.collection);
         let vec_ready = self.vector_query_ready();
         let plan = self.plan_for(&q, &indexes, rows, self.config.query_workers, is_ready, vec_ready);
+        Self::check_index_hint(&query, &plan)?;
 
         // #724: the index-side distinct for a projection of just the distinct
         // field (the HQL/SDK shape): the rows are the index keys, no document
@@ -8033,6 +8076,7 @@ impl Hako {
         let vec_ready = self.vector_query_ready();
         // FIX: Add self.config.query_workers as the 4th argument
         let plan = self.plan_for(&query, &indexes, rows, self.config.query_workers, is_ready, vec_ready);
+        Self::check_index_hint(&query, &plan)?;
 
         let res = self
             .executor

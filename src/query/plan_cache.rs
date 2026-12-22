@@ -58,9 +58,13 @@ impl PlanCache {
         // must reflect THIS instant (full-scan fallback), never a cached
         // index-backed plan from a readier moment; the fallback pollutes
         // no cache key either.
+        let hint = query
+            .index_hint
+            .as_ref()
+            .map(|h| (h.index.as_str(), h.mode));
         if !index_ready {
-            return Arc::new(QueryPlanner::plan(
-                query, indexes, collection_rows, worker_count, false, vector_ready,
+            return Arc::new(QueryPlanner::plan_with_hint(
+                query, indexes, collection_rows, worker_count, false, vector_ready, hint,
             ));
         }
 
@@ -84,7 +88,15 @@ impl PlanCache {
         }
 
         // Slow path: build a fresh plan.
-        let plan = QueryPlanner::plan(query, indexes, collection_rows, worker_count, index_ready, true);
+        let plan = QueryPlanner::plan_with_hint(
+            query,
+            indexes,
+            collection_rows,
+            worker_count,
+            index_ready,
+            true,
+            hint,
+        );
         let arc = Arc::new(plan);
 
         self.map.lock().insert(key, (arc.clone(), now));
@@ -404,6 +416,11 @@ fn hash_query(q: &Query, secondary_range_shape: bool) -> u64 {
     // ponytail: raw changes executor output (bytes vs docs) â€” same
     // keying requirement as defer_blobs.
     q.raw.hash(&mut h);
+    // #723: the hint changes which index the plan rides.
+    if let Some(hint) = &q.index_hint {
+        hint.index.hash(&mut h);
+        (hint.mode as u8).hash(&mut h);
+    }
     // #522: the tail sections get their own markers, too. The projection
     // and the GROUP BY fields used to hash as one flat sequence, so a
     // projected query and a grouped query produced the SAME key: the

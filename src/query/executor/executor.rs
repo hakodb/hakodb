@@ -5348,6 +5348,9 @@ mod tests {
             cursor_window: None,
             in_buckets: std::sync::Arc::new(std::sync::OnceLock::new()),
             index_pending: None,
+            index_hint: None,
+            index_hint_required: false,
+            index_hint_honored: false,
         }
     }
 

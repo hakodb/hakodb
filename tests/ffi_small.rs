@@ -7,6 +7,8 @@ mod ffi_cancel;
 mod ffi_distinct;
 #[path = "suites/ffi_small/ffi_execute_json_parity.rs"]
 mod ffi_execute_json_parity;
+#[path = "suites/ffi_small/ffi_index_hint.rs"]
+mod ffi_index_hint;
 #[path = "suites/ffi_small/ffi_json_views.rs"]
 mod ffi_json_views;
 #[path = "suites/ffi_small/ffi_vector.rs"]

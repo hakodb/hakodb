@@ -2825,6 +2825,29 @@ pub extern "C" fn hk_query_distinct(query: *mut HK_Query, field: *const c_char) 
     0
 }
 
+/// #723: ask the planner for a specific index. `name` is a secondary field
+/// name or a composite's fields joined with `,`; `mode` 0 = prefer (fall
+/// back when the index cannot serve the query), 1 = require (the query
+/// errors instead of silently using another index).
+#[no_mangle]
+pub extern "C" fn hk_query_index_hint(
+    query: *mut HK_Query,
+    name: *const c_char,
+    mode: c_int,
+) -> i32 {
+    if query.is_null() { return set_last_error_err("null query handle"); }
+    let name = match cstr_to_string(name) { Ok(v) => v, Err(e) => return set_last_error_err(e), };
+    let mode = match mode {
+        0 => crate::query::query::HintMode::Prefer,
+        1 => crate::query::query::HintMode::Require,
+        _ => return set_last_error_err("mode must be 0 (prefer) or 1 (require)".to_string()),
+    };
+    let query = unsafe { &mut *query };
+    query.query.index_hint = Some(crate::query::query::IndexHint { index: name, mode });
+    clear_last_error();
+    0
+}
+
 fn hk_query_execute_inner(
     engine: *mut HK_Engine,
     query: *const HK_Query,

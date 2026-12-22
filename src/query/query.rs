@@ -76,6 +76,29 @@ pub struct Query {
     /// re-verify and rayon dispatch; requires index-satisfied filters and
     /// ordering, else `query_raw` errors. Default false.
     pub raw: bool,
+    /// #723: the index hint (diagnostic / escape hatch). `None` = the
+    /// planner's own choice, unchanged. A hint names a secondary field or a
+    /// composite by its fields joined with `,`; `Require` errors when the
+    /// named index cannot legally serve the query, `Prefer` falls back.
+    pub index_hint: Option<IndexHint>,
+}
+
+/// #723: which index a query asks for, and how hard it asks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexHint {
+    /// The secondary field name, or the composite's fields joined with `,`.
+    pub index: String,
+    pub mode: HintMode,
+}
+
+/// #723: how strictly an [`IndexHint`] is enforced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HintMode {
+    /// Use the index when it can serve the query, else fall back to the
+    /// planner's own choice.
+    Prefer,
+    /// Use the index or fail loudly - never silently ignore the hint.
+    Require,
 }
 
 /// Aggregate function applied to the query result.
@@ -166,6 +189,7 @@ impl Query {
             end_before: None,
             defer_blobs: false,
             raw: false,
+            index_hint: None,
         }
     }
 
@@ -330,6 +354,26 @@ impl Query {
     /// ```
     pub fn distinct(mut self, field: &str) -> Self {
         self.distinct.push(field.to_string());
+        self
+    }
+
+    /// #723: prefer the named index (secondary field, or composite fields
+    /// joined with `,`); falls back when it cannot serve the query.
+    pub fn use_index(mut self, index: &str) -> Self {
+        self.index_hint = Some(IndexHint {
+            index: index.to_string(),
+            mode: HintMode::Prefer,
+        });
+        self
+    }
+
+    /// #723: require the named index; the query errors when it cannot
+    /// legally serve the shape (never silently ignored).
+    pub fn require_index(mut self, index: &str) -> Self {
+        self.index_hint = Some(IndexHint {
+            index: index.to_string(),
+            mode: HintMode::Require,
+        });
         self
     }
 
