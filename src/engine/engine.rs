@@ -6041,17 +6041,6 @@ impl Hako {
             values.push(value);
         }
 
-        // The resolution: ONE query over the rows' conflict values - not one
-        // query per row. The query path decodes the documents, so a matched
-        // document's own conflict value maps back to the rows that update
-        // it.
-        let query = crate::query::query::Query::new(collection).where_filter(
-            conflict_field,
-            crate::query::filter::Operator::In,
-            Value::Array(values.clone()),
-        );
-        let matched = self.query(query)?;
-
         // The rows by their conflict class (#690/#703: the compare's own
         // equality class - a superset, the compare decides).
         let mut by_class: HashMap<u64, Vec<usize>> = HashMap::new();
@@ -6062,43 +6051,85 @@ impl Hako {
                 .push(index);
         }
 
+        // #727: the id-only index lane first - one posting-list probe per
+        // conflict value, carrying the matched ids (never the documents)
+        // back; the #711 overlay is folded in so queued writes cannot
+        // answer a stale "no match". `None` means the index cannot answer
+        // a value exhaustively (no index, backfill, a non-exhaustive
+        // spelling claim): the query path below answers instead, exactly
+        // as before.
+        let indexed = self.conflict_ids_for_values_from_index(
+            collection,
+            conflict_field,
+            &values,
+            &by_class,
+        );
+
         // The matched documents: the rows that update each one.
         let mut updates: Vec<(String, Vec<usize>)> = Vec::new();
         let mut update_at: HashMap<String, usize> = HashMap::new();
         // The row -> the document that claimed it (a second document would
         // make the conflict target ambiguous).
         let mut claimed: HashMap<usize, String> = HashMap::new();
-        for (id, doc) in &matched {
-            let Some(stored) = doc.get(conflict_field) else {
-                continue;
-            };
-            let candidates = by_class
-                .get(&crate::query::filter::equality_class_hash(stored))
-                .cloned()
-                .unwrap_or_default();
-            for row in candidates {
-                if !crate::query::filter::compare_values(
-                    stored,
-                    &crate::query::filter::Operator::Eq,
-                    &values[row],
-                ) {
-                    continue;
+        let mut record_claim = |row: usize, id: &str| -> Result<()> {
+            // The conflict target must identify ONE document.
+            if let Some(other) = claimed.get(&row) {
+                if other != id {
+                    return Err(HakoError::QueryError(
+                        "the conflict target matches more than one document - the collection needs a unique index on the field".into(),
+                    ));
                 }
-                // The conflict target must identify ONE document.
-                if let Some(other) = claimed.get(&row) {
-                    if other != id {
+            }
+            claimed.insert(row, id.to_string());
+            match update_at.get(id) {
+                Some(position) => updates[*position].1.push(row),
+                None => {
+                    update_at.insert(id.to_string(), updates.len());
+                    updates.push((id.to_string(), vec![row]));
+                }
+            }
+            Ok(())
+        };
+        if let Some(per_row) = indexed {
+            for (row, ids) in per_row.iter().enumerate() {
+                match ids.as_slice() {
+                    [] => {}
+                    [id] => record_claim(row, id)?,
+                    _ => {
                         return Err(HakoError::QueryError(
                             "the conflict target matches more than one document - the collection needs a unique index on the field".into(),
                         ));
                     }
                 }
-                claimed.insert(row, id.clone());
-                match update_at.get(id) {
-                    Some(position) => updates[*position].1.push(row),
-                    None => {
-                        update_at.insert(id.clone(), updates.len());
-                        updates.push((id.clone(), vec![row]));
+            }
+        } else {
+            // The resolution: ONE query over the rows' conflict values - not
+            // one query per row. The query path decodes the documents, so a
+            // matched document's own conflict value maps back to the rows
+            // that update it.
+            let query = crate::query::query::Query::new(collection).where_filter(
+                conflict_field,
+                crate::query::filter::Operator::In,
+                Value::Array(values.clone()),
+            );
+            let matched = self.query(query)?;
+            for (id, doc) in &matched {
+                let Some(stored) = doc.get(conflict_field) else {
+                    continue;
+                };
+                let candidates = by_class
+                    .get(&crate::query::filter::equality_class_hash(stored))
+                    .cloned()
+                    .unwrap_or_default();
+                for row in candidates {
+                    if !crate::query::filter::compare_values(
+                        stored,
+                        &crate::query::filter::Operator::Eq,
+                        &values[row],
+                    ) {
+                        continue;
                     }
+                    record_claim(row, id)?;
                 }
             }
         }
@@ -6398,24 +6429,6 @@ impl Hako {
                 _ => return None,
             };
             let mut union: HashSet<Arc<str>> = HashSet::new();
-            // One probe: the posting list of one encoded key. `None` means
-            // the index cannot answer (no secondary index for the field) -
-            // the scan answers the shape (#584).
-            let mut probe = |value: &Value| -> Option<()> {
-                let encoded = crate::index::index_key::encode_scalar(value);
-                // An empty posting list is an answer - no document holds the
-                // value.
-                let ids = indexes.lookup_secondary(&query.collection, &filter.field, &encoded)?;
-                union.extend(ids);
-                Some(())
-            };
-            // The index's key census for this field (once): a spelling the
-            // index cannot hold contributes nothing, so a bound that
-            // bridges to no held type needs no closure.
-            let sec = indexes
-                .secondary
-                .get(&query.collection)
-                .and_then(|m| m.get(&filter.field));
             for value in values {
                 // #701: the index's keys are **type-tagged** (an `Int(42)`
                 // and a `Float(42.0)` are different keys), but the compare
@@ -6427,22 +6440,18 @@ impl Hako {
                 // lookup answers a **partial** match set and its "no match"
                 // is a wrong answer - a missed update for a mutation, a
                 // **duplicate** for an upsert.
-                if crate::query::planner::QueryPlanner::bound_bridges_to_held_keys(sec, &value) {
-                    if !crate::query::planner::QueryPlanner::claim_exhaustive(
-                        &indexes,
-                        &query.collection,
-                        &filter.field,
-                        &value,
-                    ) {
-                        return None;
-                    }
-                    for alternative in
-                        crate::query::planner::QueryPlanner::numeric_alternatives(&value)
-                    {
-                        probe(&alternative)?;
-                    }
-                } else {
-                    probe(&value)?;
+                let alternatives = Self::index_probe_values(
+                    &indexes,
+                    &query.collection,
+                    &filter.field,
+                    &value,
+                )?;
+                for alternative in &alternatives {
+                    let encoded = crate::index::index_key::encode_scalar(alternative);
+                    // An empty posting list is an answer - no document holds
+                    // the value.
+                    let ids = indexes.lookup_secondary(&query.collection, &filter.field, &encoded)?;
+                    union.extend(ids);
                 }
             }
             matched = Some(match matched {
@@ -6458,6 +6467,249 @@ impl Hako {
             ids.truncate(limit);
         }
         Some(ids)
+    }
+
+    /// The index keys one filter value probes: the value itself, plus the
+    /// cross-type spellings the semantic compare accepts when the field's
+    /// census says they may be present (#526/#561/#573). `None` when the
+    /// index lane cannot answer the value exhaustively (no secondary index
+    /// for the field, or the planner's claim gate refuses) - the caller
+    /// falls back to the scan.
+    pub(crate) fn index_probe_values(
+        indexes: &crate::index::manager::IndexManager,
+        collection: &str,
+        field: &str,
+        value: &Value,
+    ) -> Option<Vec<Value>> {
+        let sec = indexes
+            .secondary
+            .get(collection)
+            .and_then(|m| m.get(field))?;
+        match value {
+            // The coarse or aliased index encodings (Map/Array tag only,
+            // Null/ServerTimestamp share tag 0, Reference truncates lengths)
+            // cannot name the row's value exactly: the scan answers.
+            Value::Map(_)
+            | Value::Array(_)
+            | Value::Null
+            | Value::ServerTimestamp
+            | Value::Reference { .. } => None,
+            // Bool vs a stored bool-like String ("true"/"false", any case or
+            // padding) has no flag and no finite probe closure: fail closed
+            // when the field holds String keys.
+            Value::Bool(_) => {
+                if sec.has_string_key()
+                    || !crate::query::planner::QueryPlanner::claim_exhaustive(
+                        indexes,
+                        collection,
+                        field,
+                        value,
+                    )
+                {
+                    return None;
+                }
+                Some(vec![value.clone()])
+            }
+            Value::Float(f) if f.is_nan() => None,
+            Value::Int(i) => {
+                let bridges = crate::query::planner::QueryPlanner::bound_bridges_to_held_keys(
+                    Some(sec), value,
+                );
+                if bridges
+                    && !crate::query::planner::QueryPlanner::claim_exhaustive(
+                        indexes,
+                        collection,
+                        field,
+                        value,
+                    )
+                {
+                    return None;
+                }
+                // Past 2^53 the Float key cannot name this Int exactly:
+                // a stored Float rounded to the same f64 compares Eq under
+                // total_cmp, so fail closed when the field holds Float keys.
+                if sec.has_float_key() {
+                    let f = *i as f64;
+                    if f as i64 != *i {
+                        return None;
+                    }
+                }
+                Some(if bridges {
+                    crate::query::planner::QueryPlanner::numeric_alternatives(value)
+                } else {
+                    vec![value.clone()]
+                })
+            }
+            Value::Float(f) => {
+                let bridges = crate::query::planner::QueryPlanner::bound_bridges_to_held_keys(
+                    Some(sec), value,
+                );
+                if bridges
+                    && !crate::query::planner::QueryPlanner::claim_exhaustive(
+                        indexes,
+                        collection,
+                        field,
+                        value,
+                    )
+                {
+                    return None;
+                }
+                // The Float -> Int total_cmp order joins only exactly
+                // representable ints; past 2^53 the Int key cannot be named
+                // by the float's integral value: fail closed.
+                if sec.has_int_key()
+                    && f.fract() == 0.0
+                    && f.abs() >= 9_007_199_254_740_992.0
+                {
+                    return None;
+                }
+                // -0.0 == 0.0 for Float/Float (partial_cmp), while the two
+                // keys differ: probe both signed-zero keys.
+                let mut alts = if bridges {
+                    crate::query::planner::QueryPlanner::numeric_alternatives(value)
+                } else {
+                    vec![value.clone()]
+                };
+                if *f == 0.0 {
+                    let twin = Value::Float(if f.is_sign_negative() { 0.0 } else { -0.0 });
+                    if !alts.contains(&twin) {
+                        alts.push(twin);
+                    }
+                }
+                Some(alts)
+            }
+            _ => {
+                if crate::query::planner::QueryPlanner::bound_bridges_to_held_keys(
+                    Some(sec), value,
+                ) {
+                    if !crate::query::planner::QueryPlanner::claim_exhaustive(
+                        indexes,
+                        collection,
+                        field,
+                        value,
+                    ) {
+                        return None;
+                    }
+                    Some(crate::query::planner::QueryPlanner::numeric_alternatives(value))
+                } else {
+                    Some(vec![value.clone()])
+                }
+            }
+        }
+    }
+
+    /// #727: the per-row conflict ids over the index lane - one posting-list
+    /// probe per row's conflict value (the same claim gates and numeric
+    /// alternatives closure as [`Self::matching_ids_from_index`]) with the
+    /// #711 pending-write overlay folded in once. Carries only the matched
+    /// document ids back; the caller maps them to rows without decoding a
+    /// document. `None` when the index cannot answer a value exhaustively
+    /// (or the query access is denied): the caller falls back to the scan.
+    fn conflict_ids_for_values_from_index(
+        &self,
+        collection: &str,
+        field: &str,
+        values: &[Value],
+        by_class: &HashMap<u64, Vec<usize>>,
+    ) -> Option<Vec<Vec<String>>> {
+        if !self.indexes_ready.load(Ordering::Acquire)
+            || self.backfill_inflight.load(Ordering::Acquire) != 0
+        {
+            return None;
+        }
+        // The overlay is read FIRST (see conflict_ids_from_index): the
+        // worker applies an op to the index before dropping it from the
+        // overlay, so this order never misses a queued write.
+        let pending = self.pending_index_entries_for(collection)?;
+        if !self.allowed(collection, AccessOp::Query) {
+            return None;
+        }
+        // Candidate ids: every posting hit of every row value's probe
+        // closure, plus the queued Put ids (an op not yet in the index):
+        // the storage read below decides the value mapping.
+        let mut candidates: HashSet<String> = HashSet::new();
+        {
+            let indexes = self.indexes.read().unwrap();
+            for value in values {
+                // #701/#526/#561: the probe closure over the value's
+                // numeric alternatives, fail-closed on a non-exhaustive
+                // claim.
+                let alternatives = Self::index_probe_values(&indexes, collection, field, value)?;
+                for alternative in &alternatives {
+                    let encoded = crate::index::index_key::encode_scalar(alternative);
+                    let found = indexes.lookup_secondary(collection, field, &encoded)?;
+                    candidates.extend(found.iter().map(|id| id.to_string()));
+                }
+            }
+        }
+        for entries in &pending {
+            for entry in entries.iter() {
+                if let IndexEntry::Put(put) = entry {
+                    candidates.insert(put.id.clone());
+                }
+            }
+        }
+        // Carry only the conflict field back (never a full document):
+        // read it from the authoritative storage row for each candidate
+        // (the storage write is synchronous, the index and its queued ops
+        // are the lagging view). This also filters the cross-type probe
+        // closure's false candidates and the removed stale postings.
+        let shard = self.try_get_shard_on_disk(collection).ok()??;
+        let storage = shard.safe_read().ok()?;
+        let mut per_row: Vec<HashSet<String>> = vec![HashSet::new(); values.len()];
+        for id in candidates {
+            let Some(bytes) = storage.get_shared(&id).ok()? else {
+                continue;
+            };
+            let view = crate::document::hako_doc::HakoDocView::new(&bytes)?;
+            let mut stored: Option<Value> = None;
+            for (key, tag, data) in view.iter_raw() {
+                if key != field.as_bytes() {
+                    continue;
+                }
+                let value = crate::document::hako_doc::decode_value(tag, data)?;
+                if stored.is_some() {
+                    // Duplicate field occurrences: the scan path has its
+                    // own order rule; let it answer.
+                    return None;
+                }
+                stored = Some(value);
+            }
+            let Some(stored) = stored else {
+                continue;
+            };
+            if matches!(stored, Value::BlobLink { .. }) {
+                // A blob-backed conflict value resolves on the scan lane's
+                // inflate step; fail closed here.
+                return None;
+            }
+            let Some(rows) =
+                by_class.get(&crate::query::filter::equality_class_hash(&stored))
+            else {
+                continue;
+            };
+            for &row in rows {
+                if crate::query::filter::compare_values(
+                    &stored,
+                    &crate::query::filter::Operator::Eq,
+                    &values[row],
+                ) {
+                    per_row[row].insert(id.clone());
+                }
+            }
+        }
+        // The resolution is a query-access read; the scan path records the
+        // same audit entry in query_rows.
+        self.record_audit(AuditEntry {
+            op: AccessOp::Query,
+            collection: collection.into(),
+            doc_id: None,
+            ok: true,
+        });
+        Some(per_row
+            .into_iter()
+            .map(|set| set.into_iter().collect())
+            .collect())
     }
 
     /// The value the secondary index holds for `field` - the virtual fields
@@ -14092,6 +14344,65 @@ mod upsert_overlay_tests {
         db.delete("c", "doc-1").expect("delete");
         queue_delete(&db, "c", "doc-1", doc_with_key("V4"));
         check(&db, "after the delete");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #727: the batch upsert's id-only resolution answers the same per-row
+    /// ids as the single-value index lane, with the queued writes folded in
+    /// (a move-in, a move-out, a queued delete and a brand-new queued doc).
+    #[test]
+    fn the_batch_conflict_resolution_sees_the_queued_writes() {
+        let dir = std::env::temp_dir().join(format!("hakodb-overlay-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Hako::open(&dir, HakoConfig::default()).expect("open");
+        db.create_index("c", "key").expect("index");
+        db.put_owned("c", "doc-1", doc_with_key("V1")).expect("put");
+        db.put_owned("c", "doc-2", doc_with_key("V2")).expect("put");
+        assert!(
+            db.await_quiescent(Duration::from_secs(10)),
+            "the index must settle"
+        );
+
+        // doc-1 moves V1 -> V4, doc-2 is deleted, doc-3 arrives at V3. The
+        // storage write is synchronous; the index op is still queued.
+        db.put_owned("c", "doc-1", doc_with_key("V4")).expect("put");
+        queue_put(&db, "c", "doc-1", doc_with_key("V4"));
+        db.delete("c", "doc-2").expect("delete");
+        queue_delete(&db, "c", "doc-2", doc_with_key("V2"));
+        db.put_owned("c", "doc-3", doc_with_key("V3")).expect("put");
+        queue_put(&db, "c", "doc-3", doc_with_key("V3"));
+
+        let values: Vec<Value> = ["V1", "V2", "V3", "V4", "absent"]
+            .iter()
+            .map(|v| Value::String((*v).into()))
+            .collect();
+        let mut by_class: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (i, value) in values.iter().enumerate() {
+            by_class
+                .entry(crate::query::filter::equality_class_hash(value))
+                .or_default()
+                .push(i);
+        }
+        let resolved: Vec<Vec<String>> = db
+            .conflict_ids_for_values_from_index("c", "key", &values, &by_class)
+            .expect("the index lane")
+            .into_iter()
+            .map(|mut ids| {
+                ids.sort();
+                ids
+            })
+            .collect();
+        assert_eq!(
+            resolved,
+            vec![
+                Vec::<String>::new(),
+                Vec::new(),
+                vec!["doc-3".to_string()],
+                vec!["doc-1".to_string()],
+                Vec::new(),
+            ]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

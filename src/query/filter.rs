@@ -592,12 +592,24 @@ pub(crate) fn equality_class_hash(value: &Value) -> u64 {
         Value::Float(f) => numeric_class_hash(*f),
         Value::Bool(b) => numeric_class_hash(if *b { 1.0 } else { 0.0 }),
         Value::String(s) => string_class_hash(s),
+        Value::Binary(bytes) => binary_class_hash(bytes),
         other => {
             let mut encoded = Vec::new();
             crate::index::index_key::encode_scalar_into(other, &mut encoded);
             class_mix(class_mix(CLASS_FNV_OFFSET, &[2]), &encoded)
         }
     }
+}
+
+/// The class of raw bytes as `Value::Binary`: the storage scalar encoding's
+/// `Binary` tag, length and bytes (same bytes `encode_scalar_into` writes),
+/// hashed without copying the payload.
+#[inline]
+fn binary_class_hash(bytes: &[u8]) -> u64 {
+    let h = class_mix(CLASS_FNV_OFFSET, &[2]);
+    let h = class_mix(h, &[5]);
+    let h = class_mix(h, &(bytes.len() as u32).to_be_bytes());
+    class_mix(h, bytes)
 }
 
 const CLASS_FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -723,18 +735,118 @@ impl InSet {
             .any(|&i| matches!(&allowed[i as usize], Value::String(s) if s == doc_id))
     }
 
-    /// The operator verdict for a bucketed `In`/`NotIn` filter.
+    /// The operator verdict for a bucketed membership filter. The array
+    /// operators test `Value` equality (`items.contains(...)`, the
+    /// compare's `PartialEq` arms) - the class hash is a superset of that
+    /// equality too, and `==` confirms every candidate.
     #[inline]
     pub(crate) fn verdict(&self, value: &Value, op: &Operator, allowed: &[Value]) -> Option<bool> {
         match op {
             Operator::In => Some(self.contains(value, allowed)),
             Operator::NotIn => Some(!self.contains(value, allowed)),
+            Operator::ArrayContainsAny => Some(match value {
+                Value::Array(items) => self.array_contains_any(items, allowed),
+                _ => false,
+            }),
+            Operator::ArrayContainsAll => Some(match value {
+                Value::Array(items) => self.array_contains_all(items, allowed),
+                _ => false,
+            }),
             _ => None,
         }
     }
+
+    /// `ArrayContainsAny` over a stored array: some stored item equals a
+    /// wanted item (`==`, the original `items.contains(qi)` rule). The
+    /// wanted list is bucketed, so each stored item probes one bucket.
+    #[inline]
+    fn array_contains_any(&self, items: &[Value], wanted: &[Value]) -> bool {
+        items.iter().any(|item| {
+            self.buckets
+                .get(&equality_class_hash(item))
+                .is_some_and(|cands| {
+                    cands
+                        .iter()
+                        .any(|&i| item == &wanted[i as usize])
+                })
+        })
+    }
+
+    /// `ArrayContainsAll` over a stored array: every wanted item occurs in
+    /// the stored array (duplicates in the wanted list each need an
+    /// occurrence of the value - the original `wanted.iter().all(...)`).
+    #[inline]
+    fn array_contains_all(&self, items: &[Value], wanted: &[Value]) -> bool {
+        if wanted.is_empty() {
+            return false;
+        }
+        let mut matched = smallvec::SmallVec::<[bool; 64]>::new();
+        matched.resize(wanted.len(), false);
+        let mut remaining = wanted.len();
+        for item in items {
+            let Some(cands) = self.buckets.get(&equality_class_hash(item)) else {
+                continue;
+            };
+            for &i in cands {
+                let idx = i as usize;
+                if !matched[idx] && item == &wanted[idx] {
+                    matched[idx] = true;
+                    remaining -= 1;
+                }
+            }
+            if remaining == 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The blob arm's `In` membership on resolved bytes: only `Binary`
+    /// items (exact bytes) and `String` items (valid UTF-8, exact string)
+    /// can match - the same rule as `blob_compare_bytes`. `None` when the
+    /// filter value is not an array.
+    pub(crate) fn blob_contains(&self, bytes: &[u8], filter: &Value) -> Option<bool> {
+        let Value::Array(allowed) = filter else {
+            return None;
+        };
+        if let Some(cands) = self.buckets.get(&binary_class_hash(bytes)) {
+            for &i in cands {
+                if let Value::Binary(b) = &allowed[i as usize] {
+                    if b.as_slice() == bytes {
+                        return Some(true);
+                    }
+                }
+            }
+        }
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            if let Some(cands) = self.buckets.get(&string_class_hash(s)) {
+                for &i in cands {
+                    if let Value::String(t) = &allowed[i as usize] {
+                        if t == s {
+                            return Some(true);
+                        }
+                    }
+                }
+            }
+        }
+        Some(false)
+    }
 }
 
-/// `compare_values` with the prebuilt `In`/`NotIn` buckets when present.
+/// True for the membership operators whose RHS value list is bucketed by
+/// `InSet` (and the blob arm's `In`/`NotIn` bytes).
+#[inline]
+pub(crate) fn uses_class_buckets(op: &Operator) -> bool {
+    matches!(
+        op,
+        Operator::In
+            | Operator::NotIn
+            | Operator::ArrayContainsAny
+            | Operator::ArrayContainsAll
+    )
+}
+
+/// `compare_values` with the prebuilt membership buckets when present.
 #[inline]
 pub(crate) fn compare_with_in_set(
     value: &Value,
@@ -764,7 +876,7 @@ pub(crate) struct InBuckets {
 
 impl InBuckets {
     fn slot(filter: &Filter) -> Option<InSet> {
-        if !matches!(filter.op, Operator::In | Operator::NotIn) {
+        if !uses_class_buckets(&filter.op) {
             return None;
         }
         let Value::Array(items) = &filter.value else {
@@ -1061,5 +1173,102 @@ mod in_bucket_tests {
         assert!(InSet::new(&items).is_none());
         let items: Vec<Value> = (0..IN_BUCKET_MIN).map(|i| Value::Int(i as i64)).collect();
         assert!(InSet::new(&items).is_some());
+    }
+
+    /// #727 differential: the bucket probe for `ArrayContainsAny` /
+    /// `ArrayContainsAll` must equal the linear compare for every stored
+    /// array shape over the cross-type matrix (PartialEq membership).
+    #[test]
+    fn array_membership_buckets_match_the_linear_comparator() {
+        let samples = samples();
+        let allowed_items = samples.clone();
+        let filter = Value::Array(allowed_items.clone());
+        let set = InSet::new(&allowed_items).expect("wide enough");
+        let mut arrays: Vec<Value> = samples
+            .iter()
+            .map(|v| Value::Array(vec![v.clone()]))
+            .collect();
+        arrays.push(Value::Array(Vec::new()));
+        arrays.push(Value::Array(samples[..10].to_vec()));
+        arrays.push(Value::Array(vec![
+            Value::Int(5),
+            Value::String("5".into()),
+            Value::Bool(true),
+            Value::Float(5.0),
+            Value::Int(1),
+            Value::Float(-0.0),
+            Value::Int(0),
+        ]));
+        arrays.push(Value::Array(vec![
+            Value::Float(f64::NAN),
+            Value::Float(f64::from_bits(f64::NAN.to_bits() | 1)),
+            Value::String("NaN".into()),
+        ]));
+        for stored in &arrays {
+            for op in [Operator::ArrayContainsAny, Operator::ArrayContainsAll] {
+                let linear = compare_values(stored, &op, &filter);
+                let fast = set.verdict(stored, &op, &allowed_items).expect("a verdict");
+                assert_eq!(fast, linear, "{op:?} mismatch for stored={stored:?}");
+            }
+            // A non-array stored value never matches either operator.
+            for scalar in &samples {
+                for op in [Operator::ArrayContainsAny, Operator::ArrayContainsAll] {
+                    if matches!(scalar, Value::Array(_)) {
+                        continue;
+                    }
+                    let linear = compare_values(scalar, &op, &filter);
+                    let fast = set.verdict(scalar, &op, &allowed_items).expect("a verdict");
+                    assert_eq!(fast, linear, "{op:?} mismatch for scalar={scalar:?}");
+                }
+            }
+        }
+        // A short wanted list keeps the linear path (`None` set slot).
+        let short: Vec<Value> = samples[..4].to_vec();
+        assert!(InSet::new(&short).is_none());
+    }
+
+    /// #727 differential: the blob arm's bucketed `In` must equal the linear
+    /// bytes rule (Binary exact bytes, String exact UTF-8 text; anything
+    /// else can never equal the resolved bytes).
+    #[test]
+    fn blob_contains_matches_the_linear_blob_rule() {
+        let allowed = vec![
+            Value::Binary(b"abc".to_vec()),
+            Value::String("abc".into()),
+            Value::String("5".into()),
+            Value::Int(5),
+            Value::Bool(true),
+            Value::String("true".into()),
+            Value::Binary(vec![0xff, 0xfe]),
+            Value::String("x".into()),
+            Value::String("y".into()),
+            Value::Binary(b"long-payload".to_vec()),
+            Value::Null,
+            Value::Map(vec![]),
+        ];
+        let filter = Value::Array(allowed.clone());
+        let set = InSet::new(&allowed).expect("wide enough");
+        let linear = |bytes: &[u8]| {
+            allowed.iter().any(|it| match it {
+                Value::Binary(b) => b.as_slice() == bytes,
+                Value::String(t) => std::str::from_utf8(bytes).ok() == Some(t.as_str()),
+                _ => false,
+            })
+        };
+        for bytes in [
+            &b"abc"[..],
+            &b"5"[..],
+            &b"true"[..],
+            &b"x"[..],
+            &b"zz"[..],
+            &b""[..],
+            &[0xff, 0xfe][..],
+            &[0x80][..],
+            &b"long-payload"[..],
+        ] {
+            let expected = linear(bytes);
+            assert_eq!(set.blob_contains(bytes, &filter), Some(expected), "bytes={bytes:?}");
+        }
+        assert_eq!(set.blob_contains(b"abc", &Value::String("abc".into())), None);
     }
 }

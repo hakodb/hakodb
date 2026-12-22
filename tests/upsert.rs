@@ -871,3 +871,89 @@ fn the_batch_upsert_matches_the_signed_zero_float() {
         .collect();
     assert_eq!(ids, vec!["u1".to_string()], "one document, no duplicate");
 }
+
+/// #727: the batch upsert's id-only resolution answers the same over the
+/// index and the scan lane, for a free batch (inserts), a taken batch
+/// (updates), a cross-type batch (numeric alternatives), and while a queued
+/// write sits behind the index worker (the #711 overlay).
+#[test]
+fn the_batch_upsert_answers_the_same_over_index_and_scan_with_queued_writes() {
+    let batch = vec![
+        (
+            "t2".to_string(),
+            fields(&[("serial", Value::Float(42.0)), ("name", s("thing"))]),
+        ),
+        (
+            "t3".to_string(),
+            fields(&[("serial", Value::Int(7)), ("name", s("other"))]),
+        ),
+    ];
+    let indexed = open("batch-indexed-q");
+    indexed.create_index("things", "serial").expect("index");
+    let mut doc = HakoDoc::default();
+    doc.insert("serial", Value::Int(42));
+    indexed.put("things", "t1", &doc).expect("put");
+    assert!(indexed.await_quiescent(std::time::Duration::from_secs(30)));
+    let ci = indexed
+        .upsert_batch("things", "serial", batch.clone())
+        .expect("batch upsert");
+    let settled = open("batch-scan-q");
+    let mut doc = HakoDoc::default();
+    doc.insert("serial", Value::Int(42));
+    settled.put("things", "t1", &doc).expect("put");
+    let cs = settled
+        .upsert_batch("things", "serial", batch.clone())
+        .expect("batch upsert");
+    let ids: Vec<(String, bool)> = ci.iter().map(|o| (o.doc_id.clone(), o.inserted)).collect();
+    let sc: Vec<(String, bool)> = cs.iter().map(|o| (o.doc_id.clone(), o.inserted)).collect();
+    assert_eq!(ids, sc, "same outcomes over index and scan");
+
+    // The queued-write shape: t1's serial moves to Int(77) and t4 lands at
+    // Float(9.0) right before the batch, so the index worker may still be
+    // behind; the overlay must fold both in.
+    let queued = open("batch-queued-q");
+    queued.create_index("things", "serial").expect("index");
+    let mut doc = HakoDoc::default();
+    doc.insert("serial", Value::Int(42));
+    queued.put("things", "t1", &doc).expect("put");
+    assert!(queued.await_quiescent(std::time::Duration::from_secs(30)));
+    let mut moved = HakoDoc::default();
+    moved.insert("serial", Value::Int(77));
+    queued.put("things", "t1", &moved).expect("put moved");
+    let mut fresh = HakoDoc::default();
+    fresh.insert("serial", Value::Float(9.0));
+    queued.put("things", "t4", &fresh).expect("put fresh");
+    let outcomes = queued
+        .upsert_batch(
+            "things",
+            "serial",
+            vec![
+                (
+                    "t5".to_string(),
+                    fields(&[("serial", Value::Float(9.0)), ("name", s("nine"))]),
+                ),
+                (
+                    "t6".to_string(),
+                    fields(&[("serial", Value::Int(77)), ("name", s("seventy-seven"))]),
+                ),
+                (
+                    "t7".to_string(),
+                    fields(&[("serial", Value::Int(7)), ("name", s("seven"))]),
+                ),
+            ],
+        )
+        .expect("batch upsert");
+    let got: Vec<(String, bool)> = outcomes
+        .iter()
+        .map(|o| (o.doc_id.clone(), o.inserted))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("t4".to_string(), false),
+            ("t1".to_string(), false),
+            ("t7".to_string(), true)
+        ],
+        "the queued docs are found: no duplicate insert"
+    );
+}
