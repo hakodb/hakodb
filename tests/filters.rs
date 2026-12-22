@@ -17,6 +17,8 @@ mod eq_crosstype;
 mod eq_gate_claims;
 #[path = "suites/filters/id_numeric_pattern.rs"]
 mod id_numeric_pattern;
+#[path = "suites/filters/float_total_order.rs"]
+mod float_total_order;
 #[path = "suites/filters/in_bucket_parity.rs"]
 mod in_bucket_parity;
 #[path = "suites/filters/id_numeric_semantics.rs"]

@@ -403,8 +403,16 @@ pub fn compare_values(a: &Value, op: &Operator, b: &Value) -> bool {
     }
 
 
-    // 2. Strict type equality (Fast Path)
-    if matches!(op, Operator::Eq) && a == b { return true; }
+    // 2. Strict type equality (Fast Path). #702: Float uses the total order
+    // (derived PartialEq says -0.0 == 0.0 and NaN != NaN, the old partial
+    // rule), so the Float/Float pair skips the fast path and takes the
+    // total_cmp arm below.
+    if matches!(op, Operator::Eq)
+        && a == b
+        && !matches!((a, b), (Value::Float(_), Value::Float(_)))
+    {
+        return true;
+    }
 
     match (a, b) {
         // String-specific logic for FTS and standard comparisons
@@ -535,13 +543,10 @@ pub fn compare_values(a: &Value, op: &Operator, b: &Value) -> bool {
             .map(|a| eval_ordering(a.cmp(b), op))
             .unwrap_or(false),
 
-        (Value::Float(a), Value::Float(b)) => {
-            if let Some(ord) = a.partial_cmp(b) {
-                eval_ordering(ord, op)
-            } else {
-                false
-            }
-        }
+        // #702: the IEEE total order - the same rule the `Int`/`Float` arms
+        // and the index's key order use: `-0.0 != 0.0`, equal-bit NaNs compare
+        // equal, and the ordering operators see a strict total order.
+        (Value::Float(a), Value::Float(b)) => eval_ordering(a.total_cmp(b), op),
 
         (Value::Null, Value::Null) => eval_ordering(Ordering::Equal, op),
         (Value::Int(a_val), Value::Float(b_val)) => {
@@ -625,9 +630,10 @@ fn class_mix(mut hash: u64, bytes: &[u8]) -> u64 {
 }
 
 /// The numeric class: the compare joins `Int`/`Float`/numeric strings/bools
-/// by value; `-0.0` equals `0.0` and every NaN shares one class (the compare
-/// never proves two NaNs equal). The stored class is a superset; compare
-/// decides.
+/// by value; `-0.0` and `0.0` share one class and every NaN shares one class
+/// (a superset of the total-order equality - #702 compares equal-bit NaNs
+/// equal and the signed zeros apart). The stored class is a superset;
+/// compare decides.
 #[inline]
 fn numeric_class_hash(value: f64) -> u64 {
     let bits = if value == 0.0 {

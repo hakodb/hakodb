@@ -6833,20 +6833,15 @@ impl Hako {
                 {
                     return None;
                 }
-                // -0.0 == 0.0 for Float/Float (partial_cmp), while the two
-                // keys differ: probe both signed-zero keys.
-                let mut alts = if bridges {
+                // #702: the compare is the IEEE total order now - `-0.0` and
+                // `0.0` are different keys, so only the value's own key is
+                // probed (no signed-zero twin: the scan would reject it).
+                let _ = f;
+                Some(if bridges {
                     crate::query::planner::QueryPlanner::numeric_alternatives(value)
                 } else {
                     vec![value.clone()]
-                };
-                if *f == 0.0 {
-                    let twin = Value::Float(if f.is_sign_negative() { 0.0 } else { -0.0 });
-                    if !alts.contains(&twin) {
-                        alts.push(twin);
-                    }
-                }
-                Some(alts)
+                })
             }
             _ => {
                 if crate::query::planner::QueryPlanner::bound_bridges_to_held_keys(
