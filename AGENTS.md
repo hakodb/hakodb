@@ -6,7 +6,7 @@
 
 * **Investigate incrementally, batch what is known:** During debugging or exploration, form a minimal hypothesis and run one targeted check at a time so tool output guides the next step. Once targets are known, batch related edits, fire independent tool calls in parallel, and chain independent read/query steps (`rg`/`git`/`ls`) into one command to answer N questions without spending N turns.
 
-* **Bounded reasoning (anti thinking-loop):** Plan in concise bullets, then execute a tool call in the same turn. Do not re-derive settled steps, enumerate exhaustive edge cases before taking a concrete action, or try to solve a multi-file problem in a single reasoning pass — inspect or edit one target, then let the tool output guide the next step. If no concrete action has followed from the reasoning, the reasoning was too long: cut it and act.
+* **Bounded reasoning (anti thinking-loop):** Long thinking is fine — looping is not. Do not re-derive settled steps, restart the reasoning from scratch each turn, or enumerate exhaustive edge cases instead of taking a concrete action. Keep the reasoning moving toward action: let each check, batch of parallel calls, or batch of related edits produce new evidence for the next step. If the reasoning starts cycling over the same ground without new evidence, cut it and act — or switch strategy per the 2-strike rule below.
 
 * **Act, don't narrate:** Never state what tool you are going to run in plain text without invoking the tool in the same turn.
 
