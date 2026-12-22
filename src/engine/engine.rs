@@ -5227,10 +5227,29 @@ impl Hako {
             record_index_scan(&label);
         }
 
+        // #724: the index-side distinct (one plain indexed field, an
+        // optional Eq filter, no other pass): the survivor ids come from the
+        // index keys, so only the survivors are decoded.
+        let distinct = plan.distinct.clone();
+        if !distinct.is_empty() {
+            if let Some(m) = indexes.as_deref() {
+                if let Some(result) = self.index_distinct_rows_for(&query, m, is_ready, rows) {
+                    let survivors = result?;
+                    let docs = Self::decode_distinct_rows(&shard_arc, survivors)?;
+                    self.record_audit(AuditEntry {
+                        op: AccessOp::Query,
+                        collection: query.collection.clone(),
+                        doc_id: None,
+                        ok: true,
+                    });
+                    return Ok(docs);
+                }
+            }
+        }
+
         // Graph traversal (issue #53): cross-collection BFS can't ride
         // the single-shard executor â€” dedicated path below. Normal scans
         // are untouched (perf: zero hot-path change).
-        let distinct = plan.distinct.clone();
         if matches!(plan.scan, crate::query::plan::ScanType::Traverse { .. }) {
             let results = self.execute_traverse_query(&plan, cancel)?;
             self.record_audit(AuditEntry {
@@ -5278,6 +5297,113 @@ impl Hako {
         } else {
             self.apply_distinct(results, &distinct, query.limit, query.offset)?
         })
+    }
+
+    /// #724: the index-side distinct rows for a query carrying one plain
+    /// distinct field. `None` when the shape keeps the hash de-dup path
+    /// (an unclaimed filter/order shape, a lossless-key violation, an
+    /// incomplete index row set, or a pending/backfilling index).
+    fn index_distinct_rows_for(
+        &self,
+        query: &Query,
+        indexes: &crate::index::manager::IndexManager,
+        is_ready: bool,
+        collection_rows: usize,
+    ) -> Option<Result<Vec<(String, Value)>>> {
+        if !is_ready || query.distinct.len() != 1 {
+            return None;
+        }
+        let distinct = &query.distinct[0];
+        if distinct == "id" || distinct == "_time" || distinct.contains('.') {
+            return None;
+        }
+        if !query.or_groups.is_empty()
+            || !query.not_groups.is_empty()
+            || !query.elem_match.is_empty()
+            || !query.aggregations.is_empty()
+            || !query.group_by.is_empty()
+            || query.start_at.is_some()
+            || query.start_after.is_some()
+            || query.end_at.is_some()
+            || query.end_before.is_some()
+        {
+            return None;
+        }
+        // The index key order is the query's order only for ORDER BY <distinct>
+        // (a no-order query's engine row order is the storage order, which the
+        // posting order does not reproduce).
+        let (ordered, ascending) = match query.order_by.as_slice() {
+            [o] if o.field == *distinct => (true, o.ascending),
+            _ => return None,
+        };
+        let _ = ordered;
+        let d_index = indexes
+            .secondary
+            .get(&query.collection)?
+            .get(distinct.as_str())?;
+        let filter = match query.filters.as_slice() {
+            [] => None,
+            [f] if matches!(f.op, crate::query::filter::Operator::Eq) => Some(f),
+            _ => return None,
+        };
+        // The index holds only documents that carry the field: the walk is
+        // the answer's row set only when every document is in it, or when
+        // the query itself rejects the ones missing it (the filter is on
+        // the distinct field).
+        if filter.is_none_or(|f| f.field != *distinct)
+            && d_index.doc_count() != collection_rows
+        {
+            return None;
+        }
+        let candidates: Option<std::collections::HashSet<String>> = match filter {
+            None => None,
+            Some(f) => {
+                let mut set = std::collections::HashSet::new();
+                for alternative in
+                    Self::index_probe_values(indexes, &query.collection, &f.field, &f.value)?
+                {
+                    let encoded = crate::index::index_key::encode_scalar(&alternative);
+                    let ids =
+                        indexes.lookup_secondary(&query.collection, &f.field, &encoded)?;
+                    set.extend(ids.into_iter().map(|id| id.to_string()));
+                }
+                Some(set)
+            }
+        };
+        crate::query::distinct::index_distinct_rows(
+            d_index,
+            candidates.as_ref(),
+            ordered,
+            ascending,
+            query.limit,
+            query.offset,
+            crate::query::distinct::MAX_DISTINCT_COUNT,
+        )
+    }
+
+    /// #724: decode the index-side distinct's survivor ids (the index is
+    /// quiescent, so the rows exist; blob fields inflate under the same
+    /// lock snapshot shape as the scan paths).
+    fn decode_distinct_rows(
+        shard_arc: &std::sync::Arc<std::sync::RwLock<crate::storage::engine::StorageEngine>>,
+        survivors: Vec<(String, Value)>,
+    ) -> Result<Vec<(String, crate::query::executor::executor::RowRef)>> {
+        let storage = shard_arc
+            .read()
+            .map_err(|_| HakoError::LockPoisoned("distinct shard".into()))?;
+        let blob_manager = storage.blob_manager.clone();
+        let mut out = Vec::with_capacity(survivors.len());
+        for (id, _) in survivors {
+            let Some(bytes) = storage.get_shared(&id)? else { continue };
+            let Some(mut doc) = HakoDoc::decode(&bytes) else { continue };
+            if let Some(bm) = blob_manager.as_ref() {
+                if crate::query::executor::worker::doc_has_links(&doc) {
+                    crate::query::executor::worker::inflate_blobs(&mut doc, bm)?;
+                }
+            }
+            out.push((id, crate::query::executor::executor::RowRef::Owned(doc)));
+        }
+        Ok(out)
     }
 
     /// The distinct de-dup (#675): one row per distinct key - the first
@@ -5594,6 +5720,31 @@ impl Hako {
     /// `query` + `to_json_bytes`. Projections/aggregations and queries the
     /// raw executor cannot satisfy take the decoded path (same semantics).
     pub fn query_json(&self, query: Query) -> Result<Vec<(String, Vec<u8>)>> {
+        // #724: a distinct query's raw lane refuses (no de-dup); the JSON
+        // lane routes it to the projected distinct path (the selected fields,
+        // or the distinct fields when nothing was selected) instead of
+        // materializing whole documents.
+        if !query.distinct.is_empty() && query.aggregations.is_empty() {
+            let fields: Vec<String> = if query.projection.is_empty() {
+                query.distinct.clone()
+            } else {
+                query.projection.clone()
+            };
+            let rows = self.query_projected_with_cancel(query, &fields, None)?;
+            return Ok(rows
+                .into_iter()
+                .map(|(id, fields)| {
+                    let mut map = serde_json::Map::new();
+                    for (k, v) in fields {
+                        map.insert(k, v.to_json());
+                    }
+                    (
+                        id,
+                        serde_json::to_vec(&serde_json::Value::Object(map)).unwrap_or_default(),
+                    )
+                })
+                .collect());
+        }
         if query.projection.is_empty() && query.aggregations.is_empty() {
             match self.query_raw(query.clone()) {
                 Ok(rows) => {
@@ -5631,6 +5782,20 @@ impl Hako {
     /// allocates and then copies: 20 rows used to pay 20 allocs + 20 frees
     /// + 20 memcpys per page for bytes that are written exactly once.
     pub fn query_json_into(&self, query: Query, out: &mut Vec<u8>) -> Result<usize> {
+        // #724: the distinct JSON route (see query_json).
+        if !query.distinct.is_empty() && query.aggregations.is_empty() {
+            let rows = self.query_json(query)?;
+            let count = rows.len();
+            out.push(b'[');
+            for (i, (_id, json)) in rows.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(&json);
+            }
+            out.push(b']');
+            return Ok(count);
+        }
         if query.projection.is_empty() && query.aggregations.is_empty() {
             match self.query_raw(query.clone()) {
                 Ok(rows) => {
@@ -5714,6 +5879,14 @@ impl Hako {
         F: FnMut(&str, &[u8]) -> bool,
     {
         query.raw = true;
+        // #724: the walks lend raw rows - they carry no de-dup, so a distinct
+        // query is refused loudly (same rule as query_raw), never answered
+        // with duplicate rows.
+        if !query.distinct.is_empty() {
+            return Err(HakoError::QueryError(
+                "the walk lanes cannot de-duplicate; use the decoded or projected query".into(),
+            ));
+        }
         if !self.allowed(&query.collection, AccessOp::Query) {
             return Err(self.deny(AccessOp::Query, &query.collection, None));
         }
@@ -5747,6 +5920,12 @@ impl Hako {
         F: FnMut(&str, &crate::document::hako_doc::DocView) -> bool,
     {
         query.raw = true;
+        // #724: refuses distinct for the same reason as `walk`.
+        if !query.distinct.is_empty() {
+            return Err(HakoError::QueryError(
+                "the walk lanes cannot de-duplicate; use the decoded or projected query".into(),
+            ));
+        }
         if !self.allowed(&query.collection, AccessOp::Query) {
             return Err(self.deny(AccessOp::Query, &query.collection, None));
         }
@@ -5826,6 +6005,29 @@ impl Hako {
         let is_ready = self.index_query_ready(&query.collection);
         let vec_ready = self.vector_query_ready();
         let plan = self.plan_for(&q, &indexes, rows, self.config.query_workers, is_ready, vec_ready);
+
+        // #724: the index-side distinct for a projection of just the distinct
+        // field (the HQL/SDK shape): the rows are the index keys, no document
+        // is read.
+        if plan.distinct.len() == 1
+            && q.projection.len() == 1
+            && q.projection[0] == plan.distinct[0]
+        {
+            if let Some(result) = self.index_distinct_rows_for(&q, &indexes, is_ready, rows) {
+                let field = plan.distinct[0].clone();
+                let results = result?
+                    .into_iter()
+                    .map(|(id, value)| (id, vec![(field.clone(), value)]))
+                    .collect();
+                self.record_audit(AuditEntry {
+                    op: AccessOp::Query,
+                    collection: q.collection.clone(),
+                    doc_id: None,
+                    ok: true,
+                });
+                return Ok(results);
+            }
+        }
 
         // SIMPLE CALL: Worker handles blob resolution internally
         let results = self.executor.execute_projected(shard_arc, &indexes, plan.clone(), cancel)?;

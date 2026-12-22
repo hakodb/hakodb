@@ -167,6 +167,82 @@ fn projected_value_of(row: &[(String, Value)], field: &str) -> Option<Value> {
     Some(current)
 }
 
+/// #724: the index-side distinct over ONE secondary-indexed field.
+///
+/// The index's posting map already holds one key per distinct value in the
+/// value order, so when every key is lossless (Bool/Int/Float/String/
+/// Binary/Timestamp) the answer is a walk over the keys: the first posting
+/// id that passes `candidates` is that value's survivor, in the index's key
+/// order (the engine's row order for this path).
+///
+/// `None` when the shape cannot be answered from the index (a coarse or
+/// aliased key tag, or a mixed-type key set with an ORDER BY the tagged key
+/// order cannot satisfy) - the caller keeps the #675 hash de-dup path.
+pub(crate) fn index_distinct_rows(
+    index: &crate::index::secondary_index::SecondaryIndex,
+    candidates: Option<&std::collections::HashSet<String>>,
+    ordered: bool,
+    ascending: bool,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    max_distinct: usize,
+) -> Option<Result<Vec<(String, Value)>, HakoError>> {
+    let map = index.get_map();
+    let mut tag_seen: Option<u8> = None;
+    for key in map.keys() {
+        let tag = *key.as_bytes().first()?;
+        if !(1..=6).contains(&tag) {
+            return None;
+        }
+        match tag_seen {
+            Some(t) if t != tag && ordered => return None,
+            Some(_) => {}
+            None => tag_seen = Some(tag),
+        }
+    }
+    let mut kept: Vec<(String, Value)> = Vec::new();
+    let mut overflow = false;
+    let mut visit = |key: &crate::index::index_key::IndexKey,
+                     ids: &std::collections::BTreeSet<Arc<str>>|
+     -> Option<()> {
+        // Lossless keys: the decode cannot fail for tags 1..=6.
+        let value = crate::index::index_key::decode_scalar(key.as_bytes())?;
+        if let Some(id) = ids
+            .iter()
+            .find(|id| candidates.is_none_or(|c| c.contains(id.as_ref())))
+        {
+            kept.push((id.to_string(), value));
+            if kept.len() > max_distinct {
+                overflow = true;
+            }
+        }
+        Some(())
+    };
+    if !ordered || ascending {
+        for (key, ids) in map.iter() {
+            visit(key, ids)?;
+        }
+    } else {
+        for (key, ids) in map.iter().rev() {
+            visit(key, ids)?;
+        }
+    }
+    if overflow {
+        return Some(Err(too_many_distincts(max_distinct)));
+    }
+    let skip = offset.unwrap_or(0).min(kept.len());
+    let mut page = Vec::new();
+    for row in kept.into_iter().skip(skip) {
+        if let Some(limit) = limit {
+            if page.len() >= limit {
+                break;
+            }
+        }
+        page.push(row);
+    }
+    Some(Ok(page))
+}
+
 /// The de-dup: keep the first row of every distinct key, then cut the
 /// page (the offset skips, the limit cuts - over the DISTINCT rows).
 pub(crate) fn distinct_rows<T, F>(
