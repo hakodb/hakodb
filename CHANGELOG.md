@@ -2,6 +2,40 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.26.9 - The concurrent-PUT wedge fix, batch-upsert index resolution, wide IN/array/blob buckets, index-side DISTINCT
+
+The **patch** release that carries four merged rounds since v0.26.8:
+
+**Bug fixes**
+
+* **#729** (PR #731) - concurrent `put_owned` + `get` permanently wedged the
+  engine: `get_arc` held the shard read guard while `resolve_doc` re-acquired
+  the same shard read lock. On a writer-preferring `RwLock` a queued writer
+  parked the second read behind itself while waiting for the first guard.
+  `get_arc` and `get_projected` now snapshot the blob state and drop the shard
+  guard before resolving. Regression test
+  `tests/suites/write_mutation/concurrent_put_read.rs` fails on the old code
+  (30 s wedge) and passes with the fix.
+
+**Performance**
+
+* **#703** (PR #728) - class-keyed `IN`/`NotIn` buckets built once per query,
+  O(values + rows): a wide-IN sweep drops from 522.85 to 19.09 ms warm (27.4x)
+  and `in_id_wide` from 85.12 to 16.36 ms; `batch_upsert` 150.6 -> 44.2 ms.
+* **#727** (PR #730) - batch upsert conflict resolution walks the index
+  postings (one probe per row, pending-write overlay folded in) instead of one
+  `IN` query over every row; `batch_upsert` 44.1 -> 26.9 ms warm (1.64x),
+  14.9 -> 9.4 ms cold (1.58x). Wide-list `ArrayContainsAny`/`ArrayContainsAll`
+  and blob `In`/`NotIn` use the same class buckets.
+* **#724** (PR #740) - `DISTINCT` over one indexed field answers from the
+  index postings' value order (one row per posting key, no document read on
+  the projected lane), keeping the hash de-dup as the fail-closed fallback.
+  `walk`/`walk_view` now refuse distinct loudly (they lent raw duplicate rows
+  before) and `query_json`/`query_json_into` route distinct through the
+  projected path.
+
+No public API change and no new FFI symbol - the C header is byte-identical.
+
 ### v0.26.8 - The cold-scan fix, the SUM/AVG covering fix, the HQL point-read fast path, themed test binaries
 
 The **patch** release that carries four merged rounds:
