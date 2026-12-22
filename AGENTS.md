@@ -1,42 +1,65 @@
-# Standing session rules
+# Standing Session Rules
 
-## Efficiency
-- Minimize test loops: batch related edits first, run one targeted check while iterating, and the full suite once at the end — not after every small change.
-- Batch writes, reads, and tooling: chain related shell steps into one command, fire independent tool calls in parallel, and keep `gh`/API endpoint calls to a minimum.
-- Answer N questions with one command: chain independent `rg`/`git`/`ls` steps instead of spending N turns.
-- Cache and cite long output: tee builds, tests, clippy, and fetches to a file under `$env:TEMP\opencode`, then filter what reaches the transcript; keep the file path and the command so any dropped detail is one call away.
-- Fetch collections once: get the whole `gh api` list and filter with `ConvertFrom-Json`; avoid one request per item and `--jq` expressions with `\(`/`|` in PowerShell.
-- No sleep-polling: check CI once at a natural boundary or use `gh pr checks --watch`.
-- Filter at the source: end long commands with `Select-String`/`Select-Object -Last N` so full logs never enter the transcript.
-- Never truncate a native command's output with `Select-Object -First N` while it still needs to write: closing the pipe kills the process mid-write (it silently skipped a Cargo.lock write). Redirect to a file first (`Out-File`), then filter the file.
-- Trim redundancy, not evidence: drop repeated reads, success logs, and dead ends; keep exact identifiers, error text, decisions, and their reasons.
-- Leave a trail: when context is summarized or dropped, record the command, file path, or `file:line` that restores it; re-read a file before editing it when the exact text is not in context.
+> **Scope:** `contributions.md` is the source of truth for PR scope, issue naming, measurement discipline, FFI (`hakodb.h`), and release policy. This file defines agent execution efficiency, PowerShell/sandbox overrides, and loop guardrails. **Before any PR or perf claim, read `contributions.md` §1–6 — §4 (measurement) and §6 (PR checklist) are gates, not background.**
 
-## Tracking
-- Start every session by reading the open issues (`gh issue list --state open`) and the tracking issue for the work in hand. Create the issue **before** the first code change, so the chronology of a codebase change is explicit and survives the chat.
-- One tracking issue per effort. Follow-up work gets its own issue, linked from the tracker.
-- Post a comment on the issue for every material finding, twist, extra measurement, or change of direction: the issue is the timeline, the chat is not.
-- When a conclusion changes, comment both the old and the new conclusion with the reason. Never silently overwrite a conclusion.
+## Execution & Efficiency
 
-## Versioning
-- Patch bump by default. Minor bump only for breaking changes (or on explicit user request).
-- Ask the user before cutting a minor release tag — core and satellites alike.
+* **Investigate incrementally, batch what is known:** During debugging or exploration, form a minimal hypothesis and run one targeted check at a time so tool output guides the next step. Once targets are known, batch related edits, fire independent tool calls in parallel, and chain independent read/query steps (`rg`/`git`/`ls`) into one command to answer N questions without spending N turns.
 
-## Release
-- Create and push the release tag before publishing (crates.io, npm, or any other registry). Never publish before the tag exists.
-- Land the version bump on main via PR BEFORE tagging: `v*` tags are permanently locked once pushed (ruleset forbids delete/force-push — v0.20.0 is pinned to a commit whose Cargo.lock differs from main). The bump commit must include Cargo.lock, or every `--locked` consumer fails.
+* **Bounded reasoning (anti thinking-loop):** Plan in concise bullets, then execute a tool call in the same turn. Do not re-derive settled steps, enumerate exhaustive edge cases before taking a concrete action, or try to solve a multi-file problem in a single reasoning pass — inspect or edit one target, then let the tool output guide the next step. If no concrete action has followed from the reasoning, the reasoning was too long: cut it and act.
 
-## Rust
-- Do NOT run `cargo fmt` in this repo: it rewrites line endings and reformats whole files, destroying minimal diffs. Keep edits targeted; rely on the surrounding style.
-- Run `cargo clippy --all-targets` before push; zero warnings. CI does not gate on clippy, so this is the only check.
-- Clear all compiler and clippy warnings before `cargo publish`.
+* **Act, don't narrate:** Never state what tool you are going to run in plain text without invoking the tool in the same turn.
 
-## Tests
-- Skip the websocket-sync test `cloud_sync_rooms::clients_choose_which_server_to_sync_to` by default: `cargo test --no-fail-fast -- --skip clients_choose_which_server_to_sync_to`. It starts local websocket servers and hangs in this sandbox (it ran for 55 min on 2026-12-12 and had to be killed). Run it only when the task is about cloud/socket sync, and say so in the report.
-- `--no-fail-fast` for the full suite: cargo stops at the first failing test binary, so one failure hides every target after it.
+* **2-strike loop breaker:** Never repeat the exact same tool call, file read, or shell command with identical arguments. If an approach or command fails twice without new evidence, stop, summarize the blocker in 2 sentences, and either switch diagnostic strategy or ask the user for clarification.
 
-## Reasoning & Execution Guardrails
-- **Bounded Chain of Thought:** Use concise, bulleted chain-of-thought reasoning to plan before acting, then immediately execute a tool call or output the response. Do not re-derive settled steps or loop through exhaustive edge-case checks before taking a concrete action.
-- **Act, Don't Narrate:** Never state what tool you are going to run in plain text without invoking the tool in the same turn.
-- **2-Strike Loop Breaker:** Never repeat the exact same tool call, file read, or shell command with identical arguments. If an approach or command fails twice without new evidence, stop reasoning about it, summarize the blocker in 2 sentences, and either switch to a different diagnostic approach or ask the user for clarification.
-- **Incremental Verification:** Do not attempt to solve the entire multi-file problem in a single reasoning pass. Form a minimal hypothesis, inspect or edit one target, and use the tool output to guide the next thought step.
+* **Minimize test loops:** Batch related edits first, run the targeted iteration gate while iterating, and run the full suite once at the end — not after every small change.
+
+* **Trim redundancy, not evidence:** Drop repeated reads, success logs, and dead ends; keep exact identifiers, error text, decisions, and their reasons.
+
+* **Leave a trail:** When context is summarized or dropped, record the command, file path, or `file:line` that restores it. Always re-read a file before editing when the exact text is not in context.
+
+* **No sleep-polling:** Check CI once at a natural boundary or use `gh pr checks --watch`.
+
+## Shell & Logs (PowerShell)
+
+* **Golden path for long commands:** Tee builds, tests, clippy, and fetches to a file under `$env:TEMP\opencode` and filter at the source (`Select-String`/`Select-Object -Last N`) so full logs never enter the transcript:
+  `<command> 2>&1 | Tee-Object $env:TEMP\opencode\<name>.log | Select-Object -Last 80`
+  *(Keep the log path and command so any dropped detail is one call away.)*
+
+* **Never truncate a writing command with `Select-Object -First N`:** Closing the pipe kills the process mid-write (which can silently skip writes like `Cargo.lock`). Redirect to a file first (`Out-File`), then filter the file.
+
+* **Fetch collections once:** Keep `gh`/API calls to a minimum. Fetch the full `gh api` list once and filter with `ConvertFrom-Json`; avoid one request per item and avoid `--jq` expressions containing `\(` or `|` in PowerShell.
+
+## Tracking (GitHub Issues)
+
+* Start every session by reading open issues (`gh issue list --state open`) and the tracking issue for the work in hand. Create the tracking issue **before** the first code change (following the title/label convention in `contributions.md` §1) so chronology survives the chat.
+
+* One tracking issue per effort; one PR per issue (`Fixes #NNN`). Follow-up work gets its own issue, linked from the tracker.
+
+* **Batch routine steps, comment on material updates:** Do not post chatty play-by-play comments for routine tool steps. Consolidate and post a comment on the issue whenever there is a material finding, twist, extra measurement, change of direction, or final outcome. When a conclusion changes, record **both** the old and new conclusion with the reason — never silently overwrite.
+
+## Rust, FFI & Tests
+
+* **Do NOT run `cargo fmt`:** It rewrites line endings and reformats whole files, destroying minimal diffs. Keep edits targeted and rely on surrounding style.
+
+* **Iteration gate:** Run only the themed test binaries your change touches:
+  `cargo test --locked --test <theme> --test <theme2>`
+  *(Add new small tests to the matching `tests/<theme>.rs` suite rather than creating a new top-level test file.)*
+
+* **Full gate (sandbox override for `contributions.md` §5–6):**
+  `cargo test --all --locked --no-fail-fast -- --skip clients_choose_which_server_to_sync_to`
+
+  * `--no-fail-fast` prevents a single failing test binary from hiding failures in other targets.
+  * Skip `cloud_sync_rooms::clients_choose_which_server_to_sync_to` by default because it starts local websocket servers and hangs in this sandbox (it ran for 55 min on 2026-12-12 and had to be killed). This skip is an agent-sandbox override, not a weaker contributor gate. Run it only when the task touches cloud/socket sync, and note that in the report.
+
+* **Clippy & warnings:** Run `cargo clippy --all-targets --locked` before push with zero warnings (CI does not gate on clippy, so this is the only check). Clear all compiler and clippy warnings before `cargo publish`.
+
+* **FFI header check:** Verify the generated `hakodb.h` remains byte-identical (hash it for the PR body) unless intentionally adding or renaming an FFI symbol.
+
+## Versioning & Release
+
+* **Versioning:** Patch bump by default. Minor bump only for breaking changes or explicit user request. Ask the user before cutting a minor release tag — core and satellites alike.
+
+* **PR before tag:** Land the version bump (including `Cargo.lock`, so `--locked` consumers don't break) on `main` via PR **before** tagging.
+
+* **Tag before publish:** Create and push the `v*` release tag before publishing to crates.io, npm, or any other registry. `v*` tags are permanently locked once pushed; delete/force-push is forbidden (v0.20.0 is pinned to a commit whose `Cargo.lock` differs from `main`).
