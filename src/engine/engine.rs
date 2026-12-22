@@ -3797,6 +3797,17 @@ impl Hako {
         let res = storage
             .get_shared(doc_id)?
             .and_then(|b| HakoDoc::decode(&b));
+        // #729: snapshot the blob state and drop the shard read guard
+        // BEFORE resolve. Holding it across resolve_doc's own shard read
+        // deadlocks under a writer-preferring RwLock: a queued writer waits
+        // for this guard while the second read waits for the queued writer.
+        let blob_state = res.as_ref().and_then(|doc| {
+            doc.fields
+                .iter()
+                .any(|(_, v)| matches!(v, Value::BlobLink { offset, .. } if *offset != u64::MAX))
+                .then(|| Self::snapshot_blob_state(&storage))
+        });
+        drop(storage);
 
         // AUDIT SUCCESS
         if self.config.enable_audit_log {
@@ -3809,7 +3820,9 @@ impl Hako {
         }
         
         if let Some(mut doc) = res {
-            self.resolve_doc(&mut doc, collection)?;
+            if let Some((blob_manager, queue_snapshot)) = blob_state {
+                self.apply_blob_snapshot(&mut doc, blob_manager, queue_snapshot)?;
+            }
             let doc = Arc::new(doc);
             // ponytail: populate post-resolve. Bounded at 8192 with single
             // arbitrary eviction when full.
@@ -3988,7 +4001,11 @@ impl Hako {
             let Some(mut doc) = view.to_owned_doc() else {
                 return Ok(None);
             };
-            self.resolve_document_blobs(&mut doc, collection)?;
+            // #729: drop the storage guard before resolving; resolve_doc
+            // takes the shard read lock again (see get_arc).
+            let snapshot = Self::snapshot_blob_state(&storage);
+            drop(storage);
+            Self::apply_blob_snapshot(self, &mut doc, snapshot.0, snapshot.1)?;
             return Ok(Some(projected_pairs(doc.project_fields(fields))));
         }
         let Some(doc) = HakoDoc::decode_projected(view.as_bytes(), fields) else {
