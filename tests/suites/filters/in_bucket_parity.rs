@@ -311,3 +311,69 @@ fn a_wide_in_list_over_many_rows_stays_linear() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #727: `ArrayContainsAny` / `ArrayContainsAll` over a wide wanted list go
+/// through the same class-keyed buckets and must answer what the linear
+/// `compare_values` rule answers (PartialEq membership - numeric strings do
+/// not bridge to numbers here).
+#[test]
+fn wide_array_contains_any_and_all_match_the_linear_rule() {
+    let (dir, db) = open("arraywide");
+    let rows: Vec<(String, Value)> = vec![
+        ("a".to_string(), Value::Array(vec![Value::String("alpha".into())])),
+        ("b".to_string(), Value::Array(vec![Value::String("beta".into()), Value::Int(5)])),
+        ("c".to_string(), Value::Array(vec![Value::String("5".into())])),
+        ("d".to_string(), Value::Array(vec![])),
+        ("e".to_string(), Value::Array(vec![Value::String("gamma".into()), Value::String("alpha".into())])),
+        ("f".to_string(), Value::Int(9)),
+        ("g".to_string(), Value::Array(vec![Value::Float(5.0), Value::String("zeta".into())])),
+    ];
+    for (id, tags) in &rows {
+        let mut doc = HakoDoc::default();
+        doc.insert("tags", tags.clone());
+        db.put("recs", id, &doc).expect("put");
+    }
+    let wide = |items: Vec<Value>| -> Vec<Value> {
+        let mut values = items;
+        for i in 0..12 {
+            values.push(Value::String(format!("noise-{i}")));
+        }
+        values
+    };
+    let any_list = wide(vec![
+        Value::String("alpha".into()),
+        Value::Int(5),
+        Value::Float(5.0),
+        Value::String("zeta".into()),
+    ]);
+    let all_list = wide(vec![Value::String("alpha".into()), Value::String("beta".into())]);
+    let expected = |op: Operator, list: &[Value]| -> Vec<String> {
+        let filter = Value::Array(list.to_vec());
+        let mut ids: Vec<String> = rows
+            .iter()
+            .filter(|(_, v)| hakodb::query::filter::compare_values(v, &op, &filter))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(
+        ids(&db, Query::new("recs").where_filter("tags", Operator::ArrayContainsAny, Value::Array(any_list.clone()))),
+        expected(Operator::ArrayContainsAny, &any_list)
+    );
+    assert_eq!(
+        ids(&db, Query::new("recs").where_filter("tags", Operator::ArrayContainsAll, Value::Array(all_list.clone()))),
+        expected(Operator::ArrayContainsAll, &all_list)
+    );
+    assert!(
+        ids(&db, Query::new("recs").where_filter("tags", Operator::ArrayContainsAny, Value::Array(any_list)))
+            .contains(&"a".to_string())
+    );
+    assert!(
+        ids(&db, Query::new("recs").where_filter("tags", Operator::ArrayContainsAll, Value::Array(all_list)))
+            .is_empty(),
+        "one tag per row means two wanted tags match nothing"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -532,3 +532,77 @@ fn blob_resolution_follows_filter_type() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #727: a wide In/NotIn list on a blob field goes through the class-keyed
+/// buckets on the resolved bytes (Binary exact bytes, String exact UTF-8;
+/// a numeric Int item never matches the string spelling). The answer must
+/// equal the inline field's answer for the same bytes/text.
+#[test]
+fn wide_blob_in_list_matches_the_inline_field() {
+    let text: String = "blob-in-".repeat(2048); // > 16 KiB threshold
+    let other: String = "other-blob-".repeat(2048);
+    let seed = |db: &Hako| {
+        for (id, payload) in [("text", &text), ("other", &other)] {
+            let mut d = HakoDoc::default();
+            d.insert("payload", Value::String(payload.clone()));
+            db.put("strings", id, &d).expect("put");
+        }
+        let mut raw = HakoDoc::default();
+        raw.insert("payload", Value::Binary(vec![0xFFu8; 20 * 1024]));
+        db.put("strings", "raw", &raw).expect("put");
+        quiesce(db);
+    };
+    let dir_blob = tmp("blob-in-wide");
+    let blob_db = open_db_threshold(&dir_blob, 16 * 1024);
+    seed(&blob_db);
+    let dir_inline = tmp("inline-in-wide");
+    let inline_db = open_db_threshold(&dir_inline, 1024 * 1024);
+    seed(&inline_db);
+
+    // Pad past the bucket threshold with non-matching items; the Int is
+    // there to prove the numeric bridge does NOT apply to blob bytes.
+    let mut values: Vec<Value> = (0..8)
+        .map(|i| Value::String(format!("noise-{i}")))
+        .collect();
+    values.push(Value::String(text.clone()));
+    values.push(Value::String(other.clone()));
+    values.push(Value::Int(5));
+    values.push(Value::String("5".into()));
+    values.push(Value::Binary(text.as_bytes().to_vec()));
+    values.push(Value::Binary(vec![0xFFu8; 20 * 1024]));
+
+    let in_q = Query::new("strings").where_filter(
+        "payload",
+        Operator::In,
+        Value::Array(values.clone()),
+    );
+    assert_eq!(ids(&blob_db, in_q.clone()), vec!["other", "raw", "text"]);
+    assert_eq!(ids(&inline_db, in_q.clone()), vec!["other", "raw", "text"]);
+
+    let only_text = Query::new("strings").where_filter(
+        "payload",
+        Operator::In,
+        Value::Array({
+            let mut v: Vec<Value> = values[..9].to_vec();
+            v.push(Value::String("5".into()));
+            v
+        }),
+    );
+    assert_eq!(ids(&blob_db, only_text.clone()), vec!["text"]);
+    assert_eq!(ids(&inline_db, only_text.clone()), vec!["text"]);
+
+    let not_in = Query::new("strings").where_filter(
+        "payload",
+        Operator::NotIn,
+        Value::Array({
+            let mut v: Vec<Value> = values[..9].to_vec();
+            v.push(Value::String("5".into()));
+            v
+        }),
+    );
+    assert_eq!(ids(&blob_db, not_in.clone()), vec!["other", "raw"]);
+    assert_eq!(ids(&inline_db, not_in.clone()), vec!["other", "raw"]);
+
+    let _ = std::fs::remove_dir_all(&dir_blob);
+    let _ = std::fs::remove_dir_all(&dir_inline);
+}
