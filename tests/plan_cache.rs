@@ -5,6 +5,8 @@
 mod effective_config;
 #[path = "suites/plan_cache/ensure_indexes.rs"]
 mod ensure_indexes;
+#[path = "suites/plan_cache/index_hint.rs"]
+mod index_hint;
 #[path = "suites/plan_cache/open_exclusive.rs"]
 mod open_exclusive;
 #[path = "suites/plan_cache/p3_ergonomics.rs"]

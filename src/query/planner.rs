@@ -1,6 +1,6 @@
 use super::filter::{Filter, Operator};
 use super::plan::{QueryPlan, ScanType};
-use super::query::Query;
+use super::query::{HintMode, Query};
 use crate::document::value::Value;
 use crate::index::composite::definition::SortDirection;
 use crate::index::composite::key_encoder::OrderKey;
@@ -12,6 +12,24 @@ use crate::index::manager::IndexManager;
 use std::ops::Bound; // Required for range definitions
 
 pub struct QueryPlanner;
+
+/// #723: the resolved index hint - the secondary field, or the composite's
+/// definition id.
+#[derive(Debug, Clone)]
+enum ScanHint {
+    Secondary(String),
+    Composite(u32),
+}
+
+impl ScanHint {
+    fn allows_composite(&self, id: u32) -> bool {
+        matches!(self, ScanHint::Composite(want) if *want == id)
+    }
+
+    fn allows_secondary(&self, field: &str) -> bool {
+        matches!(self, ScanHint::Secondary(want) if want == field)
+    }
+}
 
 use crate::index::composite::definition::CompositeIndexDefinition;
 use crate::index::index_key::IndexKey;
@@ -175,15 +193,132 @@ impl QueryPlanner {
         index_ready: bool,
         vector_ready: bool,
     ) -> QueryPlan {
+        Self::plan_with_hint(query, indexes, collection_rows, worker_count, index_ready, vector_ready, None)
+    }
+
+    /// #723: the plan under an index hint. `hint` restricts every index
+    /// choice to the named index; when the restricted plan does not use that
+    /// index, the unrestricted plan is returned (the caller decides whether
+    /// `Prefer` falls back or `Require` errors; `plan.index_hint_honored`
+    /// tells the truth).
+    pub(crate) fn plan_with_hint(
+        query: &Query,
+        indexes: &IndexManager,
+        collection_rows: usize,
+        worker_count: usize,
+        index_ready: bool,
+        vector_ready: bool,
+        hint: Option<(&str, HintMode)>,
+    ) -> QueryPlan {
+        let Some((index_name, mode)) = hint else {
+            return Self::plan_unhinted(query, indexes, collection_rows, worker_count, index_ready, vector_ready);
+        };
+        if !index_ready {
+            let mut plan = Self::plan_not_ready(query, Some(indexes), vector_ready);
+            plan.index_hint = Some(index_name.to_string());
+            plan.index_hint_required = mode == HintMode::Require;
+            return plan;
+        }
+        let filter = Self::resolve_hint(indexes, &query.collection, index_name);
+        let hinted = filter.and_then(|f| {
+            let plan = Self::plan_inner(
+                query,
+                indexes,
+                collection_rows,
+                worker_count,
+                Some(f),
+            );
+            plan.scan
+                .uses_hint(indexes, index_name)
+                .then_some(plan)
+        });
+        let mut plan = match hinted {
+            Some(mut plan) => {
+                plan.index_hint_honored = true;
+                plan
+            }
+            None => {
+                let mut plan = Self::plan_unhinted(
+                    query,
+                    indexes,
+                    collection_rows,
+                    worker_count,
+                    index_ready,
+                    vector_ready,
+                );
+                if mode == HintMode::Require {
+                    plan.index_hint_required = true;
+                }
+                plan
+            }
+        };
+        plan.index_hint = Some(index_name.to_string());
+        plan
+    }
+
+    fn plan_unhinted(
+        query: &Query,
+        indexes: &IndexManager,
+        collection_rows: usize,
+        worker_count: usize,
+        index_ready: bool,
+        vector_ready: bool,
+    ) -> QueryPlan {
         if !index_ready {
             return Self::plan_not_ready(query, Some(indexes), vector_ready);
         }
+        Self::plan_inner(query, indexes, collection_rows, worker_count, None)
+    }
 
+    /// #723: the named index as a planner filter, or `None` when no such
+    /// index exists on the collection. `index` is a secondary field name, or
+    /// a composite's fields joined with `,` in order.
+    fn resolve_hint(
+        indexes: &IndexManager,
+        collection: &str,
+        index_name: &str,
+    ) -> Option<ScanHint> {
+        if let Some(sec_map) = indexes.secondary.get(collection) {
+            if sec_map.contains_key(index_name) {
+                return Some(ScanHint::Secondary(index_name.to_string()));
+            }
+        }
+        let fields: Vec<&str> = index_name.split(',').map(|s| s.trim()).collect();
+        let found = indexes
+            .indexes_for_collection(collection)
+            .find(|idx| {
+                idx.definition.fields.len() == fields.len()
+                    && idx
+                        .definition
+                        .fields
+                        .iter()
+                        .zip(&fields)
+                        .all(|(f, name)| f.field == *name)
+            })
+            .map(|idx| idx.definition.id);
+        found.map(ScanHint::Composite)
+    }
+
+    fn plan_inner(
+        query: &Query,
+        indexes: &IndexManager,
+        collection_rows: usize,
+        worker_count: usize,
+        hint: Option<ScanHint>,
+    ) -> QueryPlan {
         let work_per_thread = collection_rows / worker_count.max(1);
-        let use_index_heuristic = work_per_thread > 50;
+        let hinted = hint.is_some();
+        // #723: an explicit hint overrides the size heuristic - the caller
+        // asked for that index even on a small collection.
+        let use_index_heuristic = work_per_thread > 50 || hinted;
+        // #723: a hinted query only considers the hinted index. The hint
+        // takes the place of the search families it does not name.
+        let allow_secondary = |field: &str| hint.as_ref().is_none_or(|h| h.allows_secondary(field));
+        let allow_composite = |id: u32| hint.as_ref().is_none_or(|h| h.allows_composite(id));
 
         // 1. PRIORITY 1: Full-Text Search
         // SAFEGUARD: Skip FTS for 'id' and '_time' as they are never tokenized as text.
+        if !hinted {
         for filter in &query.filters {
             if matches!(filter.op, Operator::Match | Operator::MatchPrefix) && filter.field != "_time" {
                 if let Value::String(q_text) = &filter.value {
@@ -307,6 +442,7 @@ impl QueryPlanner {
                 }
             }
         }
+        }
 
         // #526/#542/#548: fail closed at plan level for the ambiguous
         // numeric class. `numeric_alternatives` probes only canonical
@@ -327,6 +463,10 @@ impl QueryPlanner {
         // gating only the claiming paths. The same-type common shape
         // (flags clean) keeps the index untouched.
         if Self::ambiguous_distrusted(indexes, &query.collection, &query.filters, &query.or_groups) {
+            // #723: a hinted query keeps the public heuristic: the trust
+            // gates must not be bypassed. The hint only fails to be honored
+            // (the caller errors on Require) - it never serves the untrusted
+            // scan claim.
             return Self::make_plan(query, ScanType::FullCollection, None, false, false);
         }
 
@@ -348,12 +488,13 @@ impl QueryPlanner {
             && query.filters.len() == 1
             && use_index_heuristic
             && matches!(query.filters[0].op, Operator::Eq)
+            && allow_secondary(&query.filters[0].field)
             && indexes.secondary.get(&query.collection)
                 .is_some_and(|m| m.contains_key(&query.filters[0].field))
             && !matches!(&query.filters[0].value, Value::String(s) if s.parse::<i64>().is_ok());
         if !yield_to_secondary {
         if let Some((eq_scan, satisfied, filters_done)) =
-            Self::try_plan_composite_eq(query, indexes, collection_rows)
+            Self::try_plan_composite_eq(query, indexes, collection_rows, hint.as_ref())
         {
             // ponytail: include offset like every P3/P6 path does â€” bare
             // `limit` under-collected when offset > 0 (scan grabs `limit`,
@@ -378,7 +519,7 @@ impl QueryPlanner {
         // shape of `tenant = ? AND score >= ? ORDER BY score`.
         if use_index_heuristic && query.or_groups.is_empty() {
             if let Some((range_scan, order_ok)) =
-                Self::try_composite_prefix_order(query, indexes, collection_rows)
+                Self::try_composite_prefix_order(query, indexes, collection_rows, hint.as_ref())
             {
                 let filters_done = Self::composite_scan_filters_satisfied(query, &range_scan, indexes);
                 // #554: the candidate budget may only be pushed into the scan
@@ -412,7 +553,11 @@ impl QueryPlanner {
                 && query.end_at.is_none() && query.end_before.is_none()
             {
                 let f = &query.filters[0];
-                if f.op == Operator::Eq && f.field != first_order.field && f.field != "id" {
+                if f.op == Operator::Eq
+                    && f.field != first_order.field
+                    && f.field != "id"
+                    && allow_secondary(&f.field)
+                {
                     // #526: bare Int/Float join numeric Strings here — the
                     // shortcut probes ONE exact key, so a stored Float(5.0)
                     // would hide from an Int(5) filter (and vice versa)
@@ -489,6 +634,9 @@ impl QueryPlanner {
 
             // Check Composite Indices for both Cursors AND pure OrderBy Pagination
             for idx in indexes.indexes_for_collection(&query.collection) {
+                if !allow_composite(idx.definition.id) {
+                    continue;
+                }
                 if !Self::composite_def_usable(&idx.definition, query) {
                     continue;
                 }
@@ -623,7 +771,7 @@ impl QueryPlanner {
             }
 
             // Secondary Index Range Fallback
-            if let Some(sec_map) = indexes.secondary.get(&query.collection) {
+            if let (true, Some(sec_map)) = (allow_secondary(&first_order.field), indexes.secondary.get(&query.collection)) {
                 if let Some(index) = sec_map.get(&first_order.field) {
                     // #476: the secondary index holds only the documents
                     // that CARRY the field. The scan keeps the documents
@@ -743,7 +891,7 @@ impl QueryPlanner {
         // pushdown, per-doc filter re-verify). P6 takes them instead.
         if use_index_heuristic && !yield_to_secondary {
             if let Some(range_scan) =
-                Self::try_plan_composite_range(query, indexes, collection_rows, None)
+                Self::try_plan_composite_range(query, indexes, collection_rows, None, hint.as_ref())
             {
                 let filters_done =
                     Self::composite_scan_filters_satisfied(query, &range_scan, indexes);
@@ -759,7 +907,7 @@ impl QueryPlanner {
 
         // 5. PRIORITY 5: Union/OR/IN Logic
         if !query.or_groups.is_empty() || query.filters.iter().any(|f| matches!(f.op, Operator::In)) {
-            if let Some(union_scan) = Self::try_plan_union(query, indexes, collection_rows) {
+            if let Some(union_scan) = Self::try_plan_union(query, indexes, collection_rows, hint.as_ref()) {
                 return Self::make_plan(
                     query,
                     union_scan,
@@ -783,7 +931,7 @@ impl QueryPlanner {
             // so the build below stays a plain move.
             let mut best: Option<(usize, usize, IndexKey)> = None;
             for (fi, filter) in query.filters.iter().enumerate() {
-                if matches!(filter.op, Operator::Eq) {
+                if matches!(filter.op, Operator::Eq) && allow_secondary(&filter.field) {
                     if let Some(sec_map) = indexes.secondary.get(&query.collection) {
                         if let Some(sec) = sec_map.get(&filter.field) {
                             // Ambiguous-class values (numeric strings AND
@@ -809,6 +957,7 @@ impl QueryPlanner {
                                     indexes,
                                     query,
                                     collection_rows,
+                                    hint.as_ref(),
                                 ) {
                                     // Union (or composite-first single):
                                     // verify downstream, no limit pushdown
@@ -993,8 +1142,15 @@ impl QueryPlanner {
             // #444: the engine attaches the pending index-op counter; the
             // planner itself knows nothing about the write queue.
             index_pending: None,
+            // #723: the hint is attached by plan_with_hint after the plan is
+            // built (the unhinted path always starts with these defaulted).
+            index_hint: None,
+            index_hint_required: false,
+            index_hint_honored: false,
         }
     }
+
+    fn _unused_hint_placeholder() {}
 
     /// Cursor anchor for `order by id`: the anchor value is a doc id, which
     /// is exactly what `sorted_keys` holds. Returns None for non-id-like
@@ -1090,6 +1246,7 @@ impl QueryPlanner {
         query: &Query,
         indexes: &IndexManager,
         collection_rows: usize,
+        hint: Option<&ScanHint>,
     ) -> Option<ScanType> {
         let mut scans = Vec::new();
         for filter in &query.filters {
@@ -1105,6 +1262,7 @@ impl QueryPlanner {
                             indexes,
                             query,
                             collection_rows,
+                            hint,
                         )?;
                         scans.push(scan);
                     }
@@ -1136,6 +1294,7 @@ impl QueryPlanner {
                         indexes,
                         query,
                         collection_rows,
+                        hint,
                     )?);
                 } else {
                     // Complex OR groups (multiple filters in one OR) still fallback to Full Scan
@@ -1567,7 +1726,10 @@ impl QueryPlanner {
         indexes: &IndexManager,
         _query: &Query,
         collection_rows: usize,
+        hint: Option<&ScanHint>,
     ) -> Option<ScanType> {
+        let allow_secondary = |f: &str| hint.is_none_or(|h| h.allows_secondary(f));
+        let allow_composite = |id: u32| hint.is_none_or(|h| h.allows_composite(id));
         // Cross-type alternatives (Int/String/Float closure â€” see
         // numeric_alternatives): the stored side may encode the number
         // differently than the filter does.
@@ -1578,6 +1740,9 @@ impl QueryPlanner {
             let mut found_for_this_type = false;
             // Look for Composite Index first
             for idx in indexes.indexes_for_collection(col) {
+                if !allow_composite(idx.definition.id) {
+                    continue;
+                }
                 if !Self::composite_def_usable(&idx.definition, _query) {
                     continue;
                 }
@@ -1606,7 +1771,7 @@ impl QueryPlanner {
             }
             
             // If no composite scan was added for this alternative, check Secondary Index
-            if !found_for_this_type { // Logic: if we didn't just add a composite scan
+            if !found_for_this_type && allow_secondary(field) { // Logic: if we didn't just add a composite scan
                 if let Some(sec_map) = indexes.secondary.get(col) {
                     if sec_map.contains_key(field) {
                         sub_scans.push(ScanType::SecondaryIndex {
@@ -1735,10 +1900,14 @@ impl QueryPlanner {
         query: &Query,
         indexes: &IndexManager,
         collection_rows: usize,
+        hint: Option<&ScanHint>,
     ) -> Option<(ScanType, bool)> {
         let first_order = query.order_by.first()?;
         if query.filters.len() < 2 || !query.or_groups.is_empty() { return None; }
         for idx in indexes.indexes_for_collection(&query.collection) {
+            if hint.is_some_and(|h| !h.allows_composite(idx.definition.id)) {
+                continue;
+            }
             if !Self::composite_def_usable(&idx.definition, query) { continue; }
             let fields = &idx.definition.fields;
             if fields.len() < 2 { continue; }
@@ -1780,6 +1949,7 @@ impl QueryPlanner {
                 indexes,
                 collection_rows,
                 Some(idx.definition.id),
+                hint,
             ) {
                 return Some((scan, order_ok));
             }
@@ -1885,6 +2055,7 @@ impl QueryPlanner {
         indexes: &IndexManager,
         collection_rows: usize,
         preferred_id: Option<u32>,
+        hint: Option<&ScanHint>,
     ) -> Option<ScanType> {
 
         let is_point_lookup = |f: &crate::query::filter::Filter| {
@@ -1910,7 +2081,9 @@ impl QueryPlanner {
         let range_field = range_filters.first().map(|f| f.field.as_str());
 
         for idx in indexes.indexes_for_collection(&query.collection) {
-            if preferred_id.is_some_and(|id| idx.definition.id != id) {
+            if preferred_id.is_some_and(|id| idx.definition.id != id)
+                || hint.is_some_and(|h| !h.allows_composite(idx.definition.id))
+            {
                 continue;
             }
             if !Self::composite_def_usable(&idx.definition, query) {
@@ -2048,6 +2221,7 @@ impl QueryPlanner {
         query: &Query,
         indexes: &IndexManager,
         collection_rows: usize,
+        hint: Option<&ScanHint>,
     ) -> Option<(ScanType, bool, bool)> {
         let is_point_lookup = |f: &crate::query::filter::Filter| {
             matches!(f.op, Operator::Eq) || 
@@ -2070,6 +2244,9 @@ impl QueryPlanner {
         // 2. Try to find a matching index for each alternative type
         for alt_val in alternatives {
             for idx in indexes.indexes_for_collection(&query.collection) {
+                if hint.is_some_and(|h| !h.allows_composite(idx.definition.id)) {
+                    continue;
+                }
                 if !Self::composite_def_usable(&idx.definition, query) {
                     continue;
                 }

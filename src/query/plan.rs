@@ -175,6 +175,12 @@ pub struct QueryPlan {
     /// common case) means the tree matches the documents, and the scan
     /// trusts it — the index is the whole point of the lane.
     pub index_pending: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    /// #723: the requested index hint (None = no hint). `honored` tells
+    /// whether the chosen scan actually rides that index; `required` means
+    /// the engine must refuse the query when it is not honored.
+    pub index_hint: Option<String>,
+    pub index_hint_required: bool,
+    pub index_hint_honored: bool,
 }
 
 impl ScanType {
@@ -201,6 +207,39 @@ impl ScanType {
             ScanType::VectorKnn { field, .. } => format!("vector_knn({field})"),
             ScanType::Traverse { .. } => "traverse".into(),
             ScanType::CursorIndex { index_id, .. } => format!("cursor_index({index_id})"),
+        }
+    }
+
+    /// #723: does this scan ride the named index? A secondary hint names
+    /// its field; a composite hint names its fields joined with `,`.
+    pub fn uses_hint(
+        &self,
+        indexes: &crate::index::manager::IndexManager,
+        index_name: &str,
+    ) -> bool {
+        match self {
+            ScanType::SecondaryIndex { field, .. } | ScanType::SecondaryIndexRange { field, .. } => {
+                field == index_name
+            }
+            ScanType::CompositeIndex { index_id, .. }
+            | ScanType::CompositeIndexRange { index_id, .. }
+            | ScanType::CursorIndex { index_id, .. } => indexes
+                .composite
+                .get(*index_id)
+                .is_some_and(|idx| {
+                    let joined = idx
+                        .definition
+                        .fields
+                        .iter()
+                        .map(|f| f.field.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    joined == index_name
+                }),
+            ScanType::UnionIndex { scans } => scans
+                .iter()
+                .all(|s| s.uses_hint(indexes, index_name)),
+            _ => false,
         }
     }
 
