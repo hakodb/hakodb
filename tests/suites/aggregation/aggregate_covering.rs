@@ -92,6 +92,7 @@ fn expected(op: &AggregateOp, nums: &[f64]) -> Option<f64> {
         }
         AggregateOp::Min(_) => nums.iter().copied().min_by(|a, b| a.partial_cmp(b).unwrap()),
         AggregateOp::Max(_) => nums.iter().copied().max_by(|a, b| a.partial_cmp(b).unwrap()),
+        AggregateOp::CountDistinct(_) => None,
     }
 }
 
@@ -136,6 +137,7 @@ fn covering_aggregation_matches_scan() {
             AggregateOp::Avg(f) => format!("avg_{f}"),
             AggregateOp::Min(f) => format!("min_{f}"),
             AggregateOp::Max(f) => format!("max_{f}"),
+            AggregateOp::CountDistinct(f) => format!("count_distinct_{f}"),
         };
         match expected(&op, &nums) {
             Some(want) => assert!((got.get(&key).copied().unwrap_or(f64::NAN) - want).abs() < 1e-9,
@@ -172,6 +174,7 @@ fn multi_op_covering_matches_reference() {
                 AggregateOp::Avg(f) => format!("avg_{f}"),
                 AggregateOp::Min(f) => format!("min_{f}"),
                 AggregateOp::Max(f) => format!("max_{f}"),
+                AggregateOp::CountDistinct(f) => format!("count_distinct_{f}"),
             };
             let want = expected(op, &nums).expect("multi-op fixture has values");
             assert!((got.get(&key).copied().unwrap_or(f64::NAN) - want).abs() < 1e-9,

@@ -260,6 +260,76 @@ fn the_grouped_count_works_through_the_ffi() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// #720: `COUNT(DISTINCT field)` through the FFI - the scalar result key and
+/// the grouped variant.
+#[test]
+fn the_count_distinct_works_through_the_ffi() {
+    use hakodb::ffi::*;
+    use std::ffi::{CStr, CString};
+
+    let d = dir("ffi-distinct");
+    let path = CString::new(d.to_string_lossy().as_bytes()).expect("path");
+    let coll = CString::new("records").expect("coll");
+    let engine = hk_engine_open(path.as_ptr());
+    assert!(!engine.is_null(), "the engine must open");
+    for i in 0..6i64 {
+        let id = CString::new(format!("f{i}")).expect("id");
+        let json = CString::new(format!(
+            "{{\"tenant\":\"t{}\",\"category\":\"{}\"}}",
+            i % 3,
+            if i % 2 == 0 { "alpha" } else { "beta" }
+        ))
+        .expect("json");
+        assert_eq!(hk_engine_insert_json(engine, coll.as_ptr(), id.as_ptr(), json.as_ptr()), 0);
+    }
+    let tenant = CString::new("tenant").expect("tenant");
+    assert_eq!(hk_engine_create_simple_index(engine, coll.as_ptr(), tenant.as_ptr()), 0);
+    assert!(hk_engine_await_quiescent(engine, 30_000));
+
+    // Scalar: three tenants.
+    let q = hk_query_new(coll.as_ptr());
+    assert_eq!(hk_query_aggregate_count_distinct(q, tenant.as_ptr()), 0);
+    let out = hk_query_execute_aggregation(engine, q);
+    assert!(
+        !out.is_null(),
+        "the aggregation must run: {}",
+        unsafe { CStr::from_ptr(hk_last_error()) }.to_string_lossy()
+    );
+    let json = unsafe { CStr::from_ptr(out) }.to_str().expect("utf8").to_string();
+    hk_string_free(out);
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("json");
+    assert_eq!(parsed["count_distinct_tenant"], 3.0, "{json}");
+    hk_query_free(q);
+
+    // Grouped by category: rows alternate (i%3 tenant, i%2 category):
+    // alpha = i 0,2,4 -> t0,t2,t1 (3); beta = i 1,3,5 -> t1,t0,t2 (3).
+    let q = hk_query_new(coll.as_ptr());
+    let cat = CString::new("category").expect("category");
+    assert_eq!(hk_query_group_by(q, cat.as_ptr()), 0);
+    assert_eq!(hk_query_aggregate_count_distinct(q, tenant.as_ptr()), 0);
+    let out = hk_query_execute_grouped_aggregation(engine, q);
+    assert!(!out.is_null(), "the grouped aggregation must run");
+    let json = unsafe { CStr::from_ptr(out) }.to_str().expect("utf8").to_string();
+    hk_string_free(out);
+    let rows: serde_json::Value = serde_json::from_str(&json).expect("json");
+    let rows = rows.as_array().expect("an array").clone();
+    assert_eq!(rows.len(), 2, "two categories: {json}");
+    let alpha = rows
+        .iter()
+        .find(|r| r["key"][0]["value"] == "alpha")
+        .expect("alpha");
+    assert_eq!(alpha["values"]["count_distinct_tenant"], 3.0, "{json}");
+    let beta = rows
+        .iter()
+        .find(|r| r["key"][0]["value"] == "beta")
+        .expect("beta");
+    assert_eq!(beta["values"]["count_distinct_tenant"], 3.0, "{json}");
+    hk_query_free(q);
+
+    hk_engine_free(engine);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// #453: the grouped count answers from the posting lists, so it must not
 /// answer while an index update is in flight.
 ///

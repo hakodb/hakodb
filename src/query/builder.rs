@@ -300,6 +300,13 @@ impl<'a> QueryBuilder<'a> {
         Ok(res.get(&format!("max_{}", field)).copied())
     }
 
+    /// #720: the number of distinct values of `field` (`COUNT(DISTINCT field)`).
+    pub fn count_distinct(mut self, field: &str) -> Result<f64> {
+        self.query.aggregations = vec![AggregateOp::CountDistinct(field.to_string())];
+        let res = self.db.execute_aggregation(self.query)?;
+        Ok(res.get(&format!("count_distinct_{}", field)).copied().unwrap_or(0.0))
+    }
+
     /// Group the aggregation by `field` (issue #426). Stage 1: one field
     /// with a secondary index.
     pub fn group_by(mut self, field: &str) -> Self {

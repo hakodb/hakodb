@@ -38,7 +38,7 @@ fn too_many_distincts(max: usize) -> HakoError {
 /// Every shape is covered, and the **type** is part of the key: `Int(1)`
 /// and `Float(1.0)` are different keys (the engine says so instead of
 /// guessing), and a binary never collides with an array of numbers.
-fn encode_value(value: &Value, out: &mut Vec<u8>) {
+pub(crate) fn encode_value(value: &Value, out: &mut Vec<u8>) {
     match value {
         Value::Null => out.push(0),
         Value::Bool(b) => {
