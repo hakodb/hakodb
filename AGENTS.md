@@ -46,6 +46,8 @@
   `cargo test --locked --test <theme> --test <theme2>`
   *(Add new small tests to the matching `tests/<theme>.rs` suite rather than creating a new top-level test file.)*
 
+* **Cross-path & write-path parity gate:** Before any query, index, read or write change, work through the cross-path inventory and the write-path invariants in `contributions.md` §4, and record in the PR which sibling paths / write entry points apply the rule, are deliberately N/A, or need a fix. Re-check warm **and cold** (including cold `full_scan`) for any write-path or storage-layout change (#706, #718, #729).
+
 * **Full gate (sandbox override for `contributions.md` §5–6):**
   `cargo test --all --locked --no-fail-fast -- --skip clients_choose_which_server_to_sync_to`
 

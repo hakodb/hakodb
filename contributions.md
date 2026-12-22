@@ -90,6 +90,93 @@ For a wrong-result fix, the row set is the measurement: **the indexed answer
 must equal the no-index scan answer** (the scan path is the reference), for
 every shape the fix touches.
 
+### Cross-path parity (read, index, and mutation-resolution lanes)
+
+A rule taught to one execution path must be checked against every sibling
+path that can answer the same shape. "One path forgot a rule the others
+apply" is a recurring class of wrong-result bug (#482, #486, #487, #488,
+#494, #496, #497) and of uneven performance (#703, #718, #721, #724, #727,
+#729).
+
+Before opening the PR, list the paths the rule touches and mark each one
+**applies**, **deliberately N/A (reason)**, or **needs a fix here**. At
+minimum, walk this inventory:
+
+* **Read / scan paths:** the fused residual scan (`full_scan`, including its
+  projected variant), projected read (`query_projected`, `get_projected`),
+  raw/JSON read, TopN and traverse, point read (`get`, `get_view`), and
+  `walk_view`.
+* **Index paths:** secondary/composite range, covering/index-only reads,
+  posting-list id resolution (`matching_ids_from_index`), distinct and
+  grouping, and the index-readiness / pending-op overlay gates.
+* **Mutation-resolution paths:** single `upsert`, `upsert_batch`,
+  `patch_where`, `delete_where` / `delete_where_hard`, and transaction
+  patches.
+* **The rule itself:** cursor window, `offset`/`limit` over *matches*, early
+  stop, dotted paths, projection, `ORDER BY`, `distinct`, filter operator
+  semantics (including wide `In`/`NotIn`, array and blob variants, and
+  class-keyed equality), fail-closed index claims, pending-write overlay, and
+  warm vs cold behavior.
+
+`full_scan` is always in scope, even when the fix targets an indexed path:
+the scan is the reference answer for the indexed path, and a write-path or
+storage-layout change can alter its **cold** cost without touching the
+executor (#718). A rule present on one path but absent on a sibling that can
+answer the same shape is a bug unless the PR explains why the shape cannot
+occur there. When two paths implement the same rule, add one differential
+test that runs both on the same shape and asserts identical row sets and
+order. Prefer moving the rule into a shared helper over copying it; if the
+helper cannot be shared, say so in the PR body (see the single candidate
+stream in #712).
+
+### Write-path parity invariants
+
+Every write entry point - `put`, `put_owned`, `patch`, `patch_where`,
+`delete`, `delete_where` / `delete_where_hard`, `write_batch`, `upsert`,
+`upsert_batch`, serializable transaction commit, and every HQL lowering
+onto them - must honour the same invariants. A fast path never opts out of
+one of them; if it cannot, it fails closed to the generic path.
+
+Before opening a PR that touches any write path, check each invariant and
+record **applies / deliberately N/A (reason) / fixed** in the PR body:
+
+* **Admission gates:** read-only mode, access gate, and any other admission
+  check apply to *every* write entry, including internal helpers and
+  transaction commit (`commit_serializable` -> `write_batch_internal` must
+  not bypass them, #706).
+* **Durability:** `Always`, `Interval`, `Manual` and `OnCommit` are honoured
+  on every path. No fast path may skip `maybe_sync` / group commit. A change
+  to the commit or WAL path is measured across the durability modes, not
+  only the default.
+* **Read-your-writes / pending overlay:** queued index ops are folded into
+  conflict resolution and index-only reads consistently across single
+  `upsert`, `upsert_batch`, `patch_where` and `delete_where` (#711, #727,
+  #730), always agreeing with the no-index scan answer (#704, #701).
+* **Conflict and identity errors:** taken-id, multiple-match, missing
+  conflict field, cross-type numeric equality and unique-index enforcement
+  produce the same error and the same `UpsertOutcome` from the Rust API, the
+  FFI and the query surface.
+* **Atomicity:** `write_batch`, `upsert_batch`, transaction commit and HQL
+  `BATCH` are all-or-nothing; a partial failure leaves no document, index
+  or WAL residue (verify after reopen).
+* **Cold persistence:** after close/reopen (WAL replay, checkpoint,
+  inlined/segment pointer), every write path yields the same document
+  bytes, index postings, live counts and checksum as the live state. Any
+  write-path or storage-layout change re-checks **cold read lanes, including
+  `full_scan`** (#718) - warm write numbers alone are not a gate.
+* **Secondary state:** secondary/composite/FTS/vector indexes,
+  `sorted_keys` liveness, `collection_counts`, projected-sidecar
+  invalidation, version counters, watchers and tombstone bookkeeping stay
+  in lockstep with the primary map; a shortcut that cannot uphold one of
+  them fails closed (#390/#715).
+* **Lock order:** no write or read path holds a shard guard while resolving
+  blobs or re-acquiring the same shard guard (#729/#731: check `get`,
+  `get_arc`, `get_projected`, `resolve_doc`).
+
+Measurement gate for a write-path change: ≥10 phases per side, both orders
+interleaved, median and CV, warm and cold separate, checksum parity on
+every write and read lane, null control, and a cold `full_scan` re-check.
+
 ## 5. The tools you can use
 
 | tool | what it is for |
@@ -163,6 +250,20 @@ and states the noise band it measured on the machine.
 - [ ] the regression test **fails on the old code** (both outputs in the body);
 - [ ] the measurement follows §4, or the PR explains why no measurement applies;
 - [ ] every unbalanced lane is documented;
+- [ ] for any query, index, read or mutation-resolution change, the
+      cross-path parity inventory (§4) is in the PR body — applies /
+      deliberately N/A with reason / fixed — explicitly covering
+      `full_scan`, projected/raw/point reads, index-only paths and
+      mutation-resolution paths;
+- [ ] for any write-path change, the write-path parity invariants (§4) are
+      checked for every write entry point (admission gates, durability,
+      pending overlay, conflict errors, atomicity, cold persistence,
+      secondary state, lock order), with N/A reasons;
+- [ ] warm **and cold** re-checked for every write-path or storage-layout
+      change, including cold `full_scan` (#718) — cold read lanes are
+      re-checked after any such change (#706, #718, #729);
+- [ ] where two paths implement the same rule, a differential test asserts
+      identical answers (indexed vs scan, or sibling path vs sibling path);
 - [ ] the change is usable through the FFI and through hakojs;
 - [ ] no unrelated cleanup rode along.
 
