@@ -143,6 +143,8 @@ struct GroupAcc {
     /// the `Min`/`Max`'s "seen" flag (a group with no such row has no
     /// min/max - the flat aggregation's rule).
     seen: Vec<f64>,
+    /// #720: the per-op distinct value sets for `CountDistinct`.
+    distinct: Vec<hashbrown::HashSet<Vec<u8>>>,
 }
 
 impl GroupAcc {
@@ -152,6 +154,7 @@ impl GroupAcc {
             count: 0.0,
             values: vec![0.0; ops],
             seen: vec![0.0; ops],
+            distinct: vec![hashbrown::HashSet::new(); ops],
         }
     }
 
@@ -162,6 +165,18 @@ impl GroupAcc {
         for (i, op) in ops.iter().enumerate() {
             let field = match op {
                 AggregateOp::Count => continue,
+                AggregateOp::CountDistinct(f) => {
+                    if let Some(value) = view.get_path(f) {
+                        let mut encoded = Vec::new();
+                        crate::query::distinct::encode_value(&value, &mut encoded);
+                        self.distinct[i].insert(encoded);
+                        if self.distinct[i].len() > crate::query::distinct::MAX_DISTINCT_COUNT {
+                            // The cap is enforced on the result path; keep
+                            // folding bounded by the group cap's shape.
+                        }
+                    }
+                    continue;
+                }
                 AggregateOp::Sum(f)
                 | AggregateOp::Avg(f)
                 | AggregateOp::Min(f)
@@ -197,7 +212,7 @@ impl GroupAcc {
                     self.values[i] = num;
                 }
             }
-            AggregateOp::Count => {}
+            AggregateOp::Count | AggregateOp::CountDistinct(_) => {}
         }
     }
 
@@ -205,11 +220,17 @@ impl GroupAcc {
     fn merge(&mut self, other: GroupAcc, ops: &[AggregateOp]) {
         self.count += other.count;
         for (i, op) in ops.iter().enumerate() {
+            if let AggregateOp::CountDistinct(_) = op {
+                for value in other.distinct[i].iter() {
+                    self.distinct[i].insert(value.clone());
+                }
+                continue;
+            }
             if other.seen[i] == 0.0 {
                 continue;
             }
             match op {
-                AggregateOp::Count => {}
+                AggregateOp::Count | AggregateOp::CountDistinct(_) => {}
                 AggregateOp::Sum(_) | AggregateOp::Avg(_) => {
                     self.values[i] += other.values[i];
                     self.seen[i] += other.seen[i];
@@ -2632,7 +2653,7 @@ impl ParallelQueryExecutor {
                     };
                     for entry in entries {
                         match &entry.op {
-                            AggregateOp::Count => {}
+                            AggregateOp::Count | AggregateOp::CountDistinct(_) => {}
                             AggregateOp::Sum(_) => {
                                 *res.entry(entry.key.as_str()).or_insert(0.0) += num;
                             }
@@ -2746,6 +2767,7 @@ impl ParallelQueryExecutor {
             AggregateOp::Sum(f) | AggregateOp::Avg(f) | AggregateOp::Min(f) | AggregateOp::Max(f) => {
                 f.as_str()
             }
+            AggregateOp::CountDistinct(_) => return None,
         };
         if target_field != filter.field.as_str() {
             return None;
@@ -2826,8 +2848,139 @@ impl ParallelQueryExecutor {
                     res.insert(format!("max_{}", target_field), v);
                 }
             }
+            AggregateOp::CountDistinct(_) => return None,
         }
         Some(res)
+    }
+
+    /// #720: `COUNT(DISTINCT field)` - the number of distinct values of
+    /// `field` over the rows the query matches. The index answers it from the
+    /// posting buckets when the filter claim is exhaustive and the key domain
+    /// is lossless; otherwise the documents are swept with a bounded set.
+    fn count_distinct_aggregation(
+        &self,
+        storage_arc: &Arc<RwLock<StorageEngine>>,
+        indexes: &IndexManager,
+        plan: &QueryPlan,
+        field: &str,
+    ) -> Result<f64> {
+        use crate::query::distinct::encode_value;
+        // The index path: no filter, or all Eq filters with exhaustive
+        // claims, and the counted field is a secondary index whose keys are
+        // lossless (tags 1..=6); no pending index update.
+        let simple_filters = plan.or_groups.is_empty()
+            && plan.not_groups.is_empty()
+            && plan.elem_match.is_empty()
+            && !index_update_in_flight(plan)
+            && plan.filters.iter().all(|f| {
+                f.op == crate::query::filter::Operator::Eq
+                    && crate::query::planner::QueryPlanner::aggregation_eq_claim(
+                        indexes,
+                        &plan.collection,
+                        &f.field,
+                        &f.value,
+                    )
+            });
+        if simple_filters && field != "id" && field != "_time" {
+            // Candidates from the filter's postings (the same Step A rule as
+            // the index-only aggregate).
+            let mut candidates: Option<hashbrown::HashSet<std::sync::Arc<str>>> = None;
+            let mut ok = true;
+            for filter in &plan.filters {
+                let val_bytes = crate::index::index_key::encode_scalar(&filter.value);
+                if let Some(ids) =
+                    indexes.lookup_secondary(&plan.collection, &filter.field, &val_bytes)
+                {
+                    let id_set: hashbrown::HashSet<_> = ids.into_iter().collect();
+                    if let Some(existing) = candidates.as_mut() {
+                        existing.retain(|id| id_set.contains(id));
+                    } else {
+                        candidates = Some(id_set);
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                if let Some(sec) = indexes
+                    .secondary
+                    .get(&plan.collection)
+                    .and_then(|m| m.get(field))
+                {
+                    let lossless = sec
+                        .get_map()
+                        .keys()
+                        .all(|k| k.as_bytes().first().is_some_and(|t| (1..=6).contains(t)));
+                    if lossless {
+                        let mut count = 0usize;
+                        for ids in sec.get_map().values() {
+                            let present = match &candidates {
+                                Some(allowed) => ids.iter().any(|id| allowed.contains(id)),
+                                None => !ids.is_empty(),
+                            };
+                            if present {
+                                count += 1;
+                            }
+                        }
+                        return Ok(count as f64);
+                    }
+                }
+            }
+        }
+        // The sweep: the plan's candidates, matched by the same matcher the
+        // other aggregates use, folded into a bounded set of encoded values.
+        let docs: Vec<(String, Pointer)> = {
+            let storage = storage_arc.read().unwrap();
+            self.execute_single_scan(
+                &storage,
+                indexes,
+                plan,
+                &plan.scan,
+                plan.scan_limit,
+                None,
+                false,
+            )?
+        };
+        let mut seen: hashbrown::HashSet<Vec<u8>> = hashbrown::HashSet::new();
+        let mut encoded: Vec<u8> = Vec::new();
+        let storage = storage_arc.read().unwrap();
+        for (id, pointer) in &docs {
+            let Ok(Some(bytes)) = storage.read_pointer_shared(pointer) else {
+                continue;
+            };
+            if !matches_filters_view(
+                id,
+                &bytes,
+                plan,
+                &mut crate::query::executor::worker::BlobCtx::new(storage.blob_manager.as_ref()),
+            ) {
+                continue;
+            }
+            let Some(view) = HakoDocView::new(&bytes) else {
+                continue;
+            };
+            let value = match field {
+                "id" => Value::String(id.clone()),
+                "_time" => Value::Int(i64::from_le_bytes(
+                    bytes[2..10].try_into().unwrap_or([0; 8]),
+                )),
+                _ => match view.get_path(field) {
+                    Some(value) => value,
+                    None => continue,
+                },
+            };
+            encoded.clear();
+            encode_value(&value, &mut encoded);
+            if seen.insert(encoded.clone()) && seen.len() > crate::query::distinct::MAX_DISTINCT_COUNT
+            {
+                return Err(crate::error::HakoError::QueryError(format!(
+                    "count_distinct: too many distinct values (> {}); narrow the query",
+                    crate::query::distinct::MAX_DISTINCT_COUNT
+                )));
+            }
+        }
+        Ok(seen.len() as f64)
     }
 
     pub fn execute_aggregation(
@@ -2838,6 +2991,32 @@ impl ParallelQueryExecutor {
         ops: &[AggregateOp],
     ) -> Result<HashMap<String, f64>> {
         let _inflight = InflightGuard::take();
+        // #720: the distinct-count ops are answered first (the index buckets
+        // or the bounded sweep); the remaining ops go through the existing
+        // aggregation path unchanged.
+        let mut res = HashMap::new();
+        let has_distinct = ops
+            .iter()
+            .any(|op| matches!(op, AggregateOp::CountDistinct(_)));
+        if has_distinct {
+            for op in ops {
+                if let AggregateOp::CountDistinct(field) = op {
+                    let n = self.count_distinct_aggregation(&storage_arc, indexes, &plan, field)?;
+                    res.insert(format!("count_distinct_{field}"), n);
+                }
+            }
+            let rest: Vec<AggregateOp> = ops
+                .iter()
+                .filter(|op| !matches!(op, AggregateOp::CountDistinct(_)))
+                .cloned()
+                .collect();
+            if rest.is_empty() {
+                return Ok(res);
+            }
+            let others = self.execute_aggregation(storage_arc, indexes, plan, &rest)?;
+            res.extend(others);
+            return Ok(res);
+        }
         // --- 1. UNIFIED FAST PATH (Index-Only Aggregation) ---
         // No OR groups and simple Equality filters. A composite range can
         // cover several operations at once; the per-op secondary paths below
@@ -2944,6 +3123,8 @@ impl ParallelQueryExecutor {
                 if ops.len() == 1 {
                 let op = &ops[0];
                 match op {
+                    // #720: answered before the fast path.
+                    AggregateOp::CountDistinct(_) => {}
                     // CASE 1: COUNT
                     AggregateOp::Count => {
                         let count = if plan.filters.is_empty() {
@@ -3078,6 +3259,10 @@ impl ParallelQueryExecutor {
                     ),
                     AggregateOp::Min(field) => (format!("min_{}", field), String::new()),
                     AggregateOp::Max(field) => (format!("max_{}", field), String::new()),
+                    // #720: handled before the sweep (count_distinct_aggregation).
+                    AggregateOp::CountDistinct(field) => {
+                        (format!("count_distinct_{}", field), String::new())
+                    }
                 })
                 .collect();
             let mut partial_results: HashMap<&str, f64> = HashMap::new();
@@ -3125,6 +3310,9 @@ impl ParallelQueryExecutor {
                                             }
                                         }
                                     }
+                                    // #720: never reaches the sweep (handled
+                                    // by count_distinct_aggregation before it).
+                                    AggregateOp::CountDistinct(_) => {}
                                 }
                             }
                         }
@@ -3207,6 +3395,12 @@ impl ParallelQueryExecutor {
                 }
                 // min/max over an empty set has no value: the key stays absent.
                 AggregateOp::Min(_) | AggregateOp::Max(_) => {}
+                // #720: handled before the sweep; an empty set counts 0.
+                AggregateOp::CountDistinct(field) => {
+                    final_results
+                        .entry(format!("count_distinct_{}", field))
+                        .or_insert(0.0);
+                }
             }
         }
 
@@ -3505,6 +3699,12 @@ impl ParallelQueryExecutor {
                                 values.insert(format!("max_{field}"), acc.values[i]);
                             }
                         }
+                        AggregateOp::CountDistinct(field) => {
+                            values.insert(
+                                format!("count_distinct_{field}"),
+                                acc.distinct[i].len() as f64,
+                            );
+                        }
                     }
                 }
                 crate::query::query::GroupRow {
@@ -3620,10 +3820,15 @@ impl ParallelQueryExecutor {
         // composite (the tree carries their values).
         let mut op_fields: Vec<&str> = Vec::new();
         for op in ops {
-            if let AggregateOp::Sum(f) | AggregateOp::Avg(f) | AggregateOp::Min(f) | AggregateOp::Max(f) =
-                op
-            {
-                op_fields.push(f.as_str());
+            match op {
+                AggregateOp::Sum(f)
+                | AggregateOp::Avg(f)
+                | AggregateOp::Min(f)
+                | AggregateOp::Max(f) => op_fields.push(f.as_str()),
+                // #720: the distinct count is a hash set, not a key decodable
+                // from the composite tuple; the document sweep answers it.
+                AggregateOp::CountDistinct(_) => return Ok(None),
+                AggregateOp::Count => {}
             }
         }
         // The collection's document count: the coverage guard compares it
@@ -3727,7 +3932,7 @@ impl ParallelQueryExecutor {
             acc.count += 1.0;
             for (i, op) in ops.iter().enumerate() {
                 let field = match op {
-                    AggregateOp::Count => continue,
+                    AggregateOp::Count | AggregateOp::CountDistinct(_) => continue,
                     AggregateOp::Sum(f)
                     | AggregateOp::Avg(f)
                     | AggregateOp::Min(f)

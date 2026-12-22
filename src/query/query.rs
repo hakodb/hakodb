@@ -114,6 +114,8 @@ pub enum AggregateOp {
     Min(String),
     /// Largest numeric value of `field`; absent key when no doc has one.
     Max(String),
+    /// #720: number of distinct values of `field` (`COUNT(DISTINCT field)`).
+    CountDistinct(String),
 }
 
 impl AggregateOp {
@@ -130,6 +132,7 @@ impl AggregateOp {
             AggregateOp::Avg(field) => format!("avg_{field}"),
             AggregateOp::Min(field) => format!("min_{field}"),
             AggregateOp::Max(field) => format!("max_{field}"),
+            AggregateOp::CountDistinct(field) => format!("count_distinct_{field}"),
         }
     }
 
@@ -140,7 +143,8 @@ impl AggregateOp {
             AggregateOp::Sum(field)
             | AggregateOp::Avg(field)
             | AggregateOp::Min(field)
-            | AggregateOp::Max(field) => Some(field.as_str()),
+            | AggregateOp::Max(field)
+            | AggregateOp::CountDistinct(field) => Some(field.as_str()),
         }
     }
 }

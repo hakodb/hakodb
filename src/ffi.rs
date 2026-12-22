@@ -4191,6 +4191,26 @@ pub extern "C" fn hk_query_aggregate_max(query: *mut HK_Query, field: *const c_c
     0
 }
 
+/// #720: `COUNT(DISTINCT field)` - the number of distinct values of `field`
+/// over the matched rows. The result map carries `count_distinct_<field>`.
+#[no_mangle]
+pub extern "C" fn hk_query_aggregate_count_distinct(
+    query: *mut HK_Query,
+    field: *const c_char,
+) -> i32 {
+    if query.is_null() {
+        return set_last_error_err("null query handle");
+    }
+    let field = match cstr_to_string(field) {
+        Ok(s) => s,
+        Err(e) => return set_last_error_err(e),
+    };
+    let q = unsafe { &mut *query };
+    q.query.aggregations.push(AggregateOp::CountDistinct(field));
+    clear_last_error();
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn hk_query_execute_aggregation(
     engine: *mut HK_Engine,
