@@ -28,6 +28,10 @@ measurement has rules.
   extra measurement, the change of direction. When a conclusion changes, comment
   **both** the old and the new conclusion with the reason — never silently
   overwrite a conclusion.
+* **Design checkpoint:** for a multi-path change, post the claimed shape, the
+  fail-closed fallback for everything else, the files and the test/measurement
+  plan as a short issue comment **before** deep implementation — the cross-path
+  inventory belongs to the PR, not to the design phase.
 * **One PR per issue**, squash-merged, with `Fixes #NNN` in the body so the
   issue closes with the merge.
 

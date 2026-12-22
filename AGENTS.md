@@ -12,11 +12,24 @@
 
 * **2-strike loop breaker:** Never repeat the exact same tool call, file read, or shell command with identical arguments. If an approach or command fails twice without new evidence, stop, summarize the blocker in 2 sentences, and either switch diagnostic strategy or ask the user for clarification.
 
+* **Read budget (hard cap):** No function or contiguous region is read more than **2 times** in a session (the read budget is per region, not per file; a search hit or `rg` line does not count as a read). The cap is deliberately tight because a third read of the same function never produces new evidence — it only burns context that was already truncated. When a region is touched again after the cap, re-establish it from the issue notes, or from a bounded window (`offset` + `limit` <= 80 lines) of the exact text to be edited. Never re-read a whole file to recover one function.
+
+* **Per-issue notes file:** Keep one running notes file per effort at `C:\Dev\tmp\notes-<issue>.md`: every decision, `file:line` reference, measurement result and rejected option, in one line each. This is the durable memory across context summaries — write to it at each decision, not when context runs low. Re-read a file before editing only for the exact text being replaced; if the notes carry it, use them.
+
+* **Design checkpoint (before deep implementation):** For any change touching more than one execution path (query, index, read, write), post a <=20-line design comment on the issue **after at most 2 exploration batches**: claimed shape, explicit fallback for everything not claimed, files to touch, tests, measurement plan. Do not settle edge cases in the head before that comment exists; anything covered by a fail-closed fallback is not an edge case to solve — it is a fallback test. The cross-path / write-path inventory is filled at PR time, not as design research.
+
+* **Stop signals (break the loop):** Stop and act on the first one that fires, not after the reasoning finishes:
+  - a third read of the same region without an edit in between;
+  - two consecutive assistant turns with no workspace change and no note/issue comment;
+  - enumerating edge cases that an existing fail-closed fallback already covers;
+  - ~10 tool calls since the last edit or issue comment.
+  The action is always one of: append one line to the notes file (or issue comment), make the smallest edit, or run the targeted check. If neither an edit nor a check is possible, ask the user.
+
 * **Minimize test loops:** Batch related edits first, run the targeted iteration gate while iterating, and run the full suite once at the end — not after every small change.
 
 * **Trim redundancy, not evidence:** Drop repeated reads, success logs, and dead ends; keep exact identifiers, error text, decisions, and their reasons.
 
-* **Leave a trail:** When context is summarized or dropped, record the command, file path, or `file:line` that restores it. Always re-read a file before editing when the exact text is not in context.
+* **Leave a trail:** When context is summarized or dropped, record the command, file path, or `file:line` that restores it. Always re-read a file before editing when the exact text is not in context — but prefer the notes file or a bounded window over a full re-read.
 
 * **No sleep-polling:** Check CI once at a natural boundary or use `gh pr checks --watch`.
 
@@ -29,6 +42,8 @@
 * **Never truncate a writing command with `Select-Object -First N`:** Closing the pipe kills the process mid-write (which can silently skip writes like `Cargo.lock`). Redirect to a file first (`Out-File`), then filter the file.
 
 * **Fetch collections once:** Keep `gh`/API calls to a minimum. Fetch the full `gh api` list once and filter with `ConvertFrom-Json`; avoid one request per item and avoid `--jq` expressions containing `\(` or `|` in PowerShell.
+
+* **No unfiltered directory listings:** Never print a recursive listing of a build/output directory (`target`, `node_modules`, logs) into the transcript — it floods context and triggers summarization. If a count is needed, compute it into one number in the shell.
 
 ## Tracking (GitHub Issues)
 
