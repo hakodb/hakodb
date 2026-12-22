@@ -2863,19 +2863,6 @@ impl Hako {
     /// here. Use [`IndexSchema`] with [`Self::ensure_indexes`]
     /// for a declarative boot schema.
     pub fn write_batch(&self, mutations: Vec<BatchMutation>) -> Result<Vec<String>> {
-        // Read-only enforcement: one guard at the admission gate covers
-        // put/put_owned/delete/patch/delete_where/tx (all route here).
-        // Replicated ingest bypasses write_batch by design (see field).
-        if self.read_only.load(Ordering::Relaxed) {
-            self.record_audit(AuditEntry { op: AccessOp::Batch, collection: "<sharded>".into(), doc_id: None, ok: false });
-            return Err(HakoError::Corrupt("ReadOnly".into()));
-        }
-        // 1. Security Check
-        if !mutations.iter().all(|m| self.allowed(self.get_col(m), AccessOp::Batch)) {
-            self.record_audit(AuditEntry { op: AccessOp::Batch, collection: "<sharded>".into(), doc_id: None, ok: false });
-            return Err(HakoError::Corrupt("Security Denied".into()));
-        }
-
         let res = self.write_batch_internal(mutations);
 
         // 2. Async Audit
@@ -2883,7 +2870,28 @@ impl Hako {
         res
     }
 
+    /// The admission gate every write path passes (#706): the read-only
+    /// flag and the access rules. `write_batch` used to carry it alone, so
+    /// `commit_serializable` bypassed both; the check lives here now, ahead
+    /// of the WAL append / mutation preparation.
+    fn write_admission_gate(&self, mutations: &[BatchMutation]) -> Result<()> {
+        // Read-only enforcement. Replicated ingest bypasses the gate by
+        // design (see the read_only field).
+        if self.read_only.load(Ordering::Relaxed) {
+            return Err(HakoError::Corrupt("ReadOnly".into()));
+        }
+        if !mutations.is_empty()
+            && !mutations
+                .iter()
+                .all(|m| self.allowed(self.get_col(m), AccessOp::Batch))
+        {
+            return Err(HakoError::Corrupt("Security Denied".into()));
+        }
+        Ok(())
+    }
+
     fn write_batch_internal(&self, mutations: Vec<BatchMutation>) -> Result<Vec<String>> {
+        self.write_admission_gate(&mutations)?;
         let t_total = Instant::now();
         WRITE_STATS.batches.fetch_add(1, Ordering::Relaxed);
         WRITE_STATS.mutations.fetch_add(mutations.len() as u64, Ordering::Relaxed);

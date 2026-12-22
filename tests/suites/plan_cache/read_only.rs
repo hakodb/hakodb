@@ -55,10 +55,48 @@ fn read_only_blocks_local_writes_not_reads() {
         Some(&Value::String("before".into()))
     );
 
+    // #706: the serializable transaction's commit is a local write too -
+    // it must be refused while read-only (it used to bypass the gate).
+    let mut tx = db.begin_serializable_transaction();
+    tx.put("c", "k9", kv("tx"));
+    assert!(
+        tx.commit(&db).is_err(),
+        "a read-only engine must refuse a transaction commit"
+    );
+    assert!(db.get("c", "k9").unwrap().is_none(), "no doc landed");
+
     // Reversible.
     db.set_read_only(false);
     db.put_owned("c", "k1", kv("after")).unwrap();
     assert!(db.get("c", "k1").unwrap().is_some());
+    let mut tx = db.begin_serializable_transaction();
+    tx.put("c", "k9", kv("tx"));
+    assert!(tx.commit(&db).is_ok(), "writable again");
+    assert!(db.get("c", "k9").unwrap().is_some());
+}
+
+/// #706: the access rules gate the transaction's commit the same way they
+/// gate `write_batch` (a denied collection rejects the whole commit).
+#[test]
+fn the_transaction_commit_honors_the_access_rules() {
+    let dir = tmp("access");
+    let db = open_db(&dir);
+    db.set_security_rules(vec![hakodb::engine::SecurityRule {
+        collection_prefix: "secret".into(),
+        op: hakodb::engine::AccessOp::Batch,
+        allow: false,
+    }]);
+
+    let mut tx = db.begin_serializable_transaction();
+    tx.put("secret", "s1", kv("x"));
+    let err = tx
+        .commit(&db)
+        .expect_err("a denied collection must refuse the commit");
+    assert!(
+        err.to_string().contains("Denied") || err.to_string().contains("Security"),
+        "the error names the denial: {err}"
+    );
+    assert!(db.get_raw_bytes("secret", "s1").unwrap().is_none(), "no doc landed");
 }
 
 #[test]
