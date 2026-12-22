@@ -349,6 +349,165 @@ fn the_projected_lane_answers_the_same_distinct_rows() {
 }
 
 /// The projected lane answers the same distinct rows as the decoded lane -
+/// #724: the index-side distinct answers what the scan path answers, for
+/// ordered/filtered shapes whose keys are lossless.
+#[test]
+fn the_index_distinct_answers_the_scan_answer() {
+    let cfg = HakoConfig { durability_mode: DurabilityMode::Manual, ..Default::default() };
+    let db = Hako::open(dir("index-724"), cfg).expect("open");
+    let seed = |id: &str, dept: Option<&str>, score: i64| {
+        let mut d = HakoDoc::default();
+        if let Some(dept) = dept {
+            d.insert("dept", Value::String(dept.into()));
+        }
+        d.insert("score", Value::Int(score));
+        db.put("users", id, &d).expect("put");
+    };
+    seed("u1", Some("eng"), 1);
+    seed("u2", Some("eng"), 2);
+    seed("u3", Some("sales"), 1);
+    seed("u4", Some("ops"), 3);
+    seed("u5", Some("eng"), 2);
+    db.create_index("users", "dept").expect("index dept");
+    db.create_index("users", "score").expect("index score");
+    assert!(db.await_quiescent(std::time::Duration::from_secs(30)));
+
+    let q = Query::new("users")
+        .select("dept")
+        .distinct("dept")
+        .order_by("dept", true);
+    let indexed = db
+        .query_projected(q.clone(), &["dept".to_string()])
+        .expect("projected");
+    assert_eq!(
+        indexed.iter().map(|(_, r)| r[0].1.clone()).collect::<Vec<_>>(),
+        vec![
+            Value::String("eng".into()),
+            Value::String("ops".into()),
+            Value::String("sales".into())
+        ]
+    );
+
+    // A row without the distinct field puts it outside the index's row set:
+    // the hash de-dup still answers the missing group.
+    let mut no_dept = HakoDoc::default();
+    no_dept.insert("score", Value::Int(9));
+    db.put("users", "u6", &no_dept).expect("u6");
+    assert!(db.await_quiescent(std::time::Duration::from_secs(30)));
+    let with_missing = db
+        .query_projected(q.clone(), &["dept".to_string()])
+        .expect("missing fallback");
+    assert_eq!(with_missing.len(), 4, "eng, ops, sales and the missing one");
+    db.delete("users", "u6").expect("delete u6");
+    assert!(db.await_quiescent(std::time::Duration::from_secs(30)));
+
+    // DESC walks the index backwards.
+    let desc = db
+        .query_projected(
+            Query::new("users").select("dept").distinct("dept").order_by("dept", false),
+            &["dept".to_string()],
+        )
+        .expect("desc");
+    assert_eq!(
+        desc.iter().map(|(_, r)| r[0].1.clone()).collect::<Vec<_>>(),
+        vec![
+            Value::String("sales".into()),
+            Value::String("ops".into()),
+            Value::String("eng".into())
+        ]
+    );
+
+    // The filter on a distinct indexed field keeps the index lane (no doc read
+    // for the projected shape) and the scan lane agrees.
+    let eq = Query::new("users")
+        .where_eq("score", Value::Int(1))
+        .select("dept")
+        .distinct("dept")
+        .order_by("dept", true);
+    let indexed_eq = db
+        .query_projected(eq.clone(), &["dept".to_string()])
+        .expect("eq projected");
+    assert_eq!(
+        indexed_eq.iter().map(|(_, r)| r[0].1.clone()).collect::<Vec<_>>(),
+        vec![Value::String("eng".into()), Value::String("sales".into())]
+    );
+    // u5 has score 2, so it is not in the score=1 rows either way (score=2,
+    // dept=eng): the filter narrowed it out above.
+    let all_eq = db
+        .query_projected(eq, &["dept".to_string()])
+        .expect("eq projected again");
+    assert_eq!(all_eq.len(), 2);
+
+    // LIMIT/OFFSET count distinct rows.
+    let paged = db
+        .query_projected(
+            Query::new("users")
+                .select("dept")
+                .distinct("dept")
+                .order_by("dept", true)
+                .offset(1)
+                .limit(1),
+            &["dept".to_string()],
+        )
+        .expect("paged");
+    assert_eq!(paged.len(), 1);
+    assert_eq!(paged[0].1[0].1, Value::String("ops".into()));
+
+    // The decoded lane decodes only the survivors and answers the same order.
+    let decoded = db
+        .query(
+            Query::new("users")
+                .select("dept")
+                .distinct("dept")
+                .order_by("dept", true),
+        )
+        .expect("decoded");
+    assert_eq!(decoded.len(), 3);
+    assert_eq!(decoded[0].1.get("dept"), Some(&Value::String("eng".into())));
+
+    // The walks refuse distinct loudly (they cannot de-duplicate).
+    let walk_err = db.walk(Query::new("users").select("dept").distinct("dept"), &mut |_, _| true);
+    assert!(walk_err.is_err(), "walk refuses distinct");
+    let view_err = db.walk_view(
+        Query::new("users").select("dept").distinct("dept"),
+        &mut |_, _| true,
+    );
+    assert!(view_err.is_err(), "walk_view refuses distinct");
+
+    // query_json routes distinct through the projected path: same rows/order
+    // and no duplicate rows.
+    let json = db
+        .query_json(
+            Query::new("users")
+                .select("dept")
+                .distinct("dept")
+                .order_by("dept", true),
+        )
+        .expect("json");
+    let parsed: Vec<serde_json::Value> = json
+        .into_iter()
+        .map(|(_, bytes)| serde_json::from_slice(&bytes).expect("json row"))
+        .collect();
+    assert_eq!(parsed.len(), 3, "no duplicate rows over JSON");
+    assert_eq!(parsed[0].get("dept").and_then(|v| v.as_str()), Some("eng"));
+
+    // A field with a Map value holds a bare-tag key: the index path declines
+    // and the hash de-dup still answers both map values.
+    let mut m1 = HakoDoc::default();
+    m1.insert("k", Value::Map(vec![(std::sync::Arc::from("a"), Value::Int(1))]));
+    db.put("maps", "m1", &m1).expect("m1");
+    let mut m2 = HakoDoc::default();
+    m2.insert("k", Value::Map(vec![(std::sync::Arc::from("a"), Value::Int(2))]));
+    db.put("maps", "m2", &m2).expect("m2");
+    db.create_index("maps", "k").expect("index maps");
+    assert!(db.await_quiescent(std::time::Duration::from_secs(30)));
+    let map_rows = db
+        .query(Query::new("maps").select("k").distinct("k").order_by("k", true))
+        .expect("map distinct");
+    assert_eq!(map_rows.len(), 2, "the bare-tag keys fall back to the scan");
+}
+
+/// The projected lane answers the same distinct rows as the decoded lane -
 /// also for a **dotted** field: the projected row carries the pruned map
 /// (`profile` -> `{score}`), so the key must descend into it.
 #[test]
