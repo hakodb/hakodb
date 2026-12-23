@@ -192,6 +192,19 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Hybrid(self.hybrid()?));
         }
         // #754: the schema DDL. `SET SCHEMA`, `CLEAR SCHEMA`, `SHOW SCHEMA`.
+        // #755: the index DDL - `CREATE` / `DROP [<lane>] INDEX ...` and
+        // `SHOW INDEXES <collection>`.
+        if self.at_keyword("CREATE") || self.at_keyword("DROP") {
+            let create = self.eat_keyword("CREATE");
+            if !create {
+                self.pos += 1;
+            }
+            return self.index_ddl(create);
+        }
+        if self.at_keyword("SHOW") && self.at_keyword_ahead(1, "INDEXES") {
+            self.pos += 2;
+            return Ok(Stmt::ShowIndexes(self.schema_collection()?));
+        }
         if (self.at_keyword("SET") || self.at_keyword("CLEAR") || self.at_keyword("SHOW"))
             && self.at_keyword_ahead(1, "SCHEMA")
         {
@@ -207,6 +220,130 @@ impl<'a> Parser<'a> {
         Err(self.error(
             "unknown command - the commands are `SELECT`, `TRAVERSE`, `MATCH`, `NEAR` and `HYBRID`",
         ))
+    }
+
+    /// #755: `[<lane>] INDEX <target> [modifiers]` after `CREATE` / `DROP`.
+    fn index_ddl(&mut self, create: bool) -> Result<Stmt, HqlError> {
+        let lane = if self.eat_keyword("COMPOSITE") {
+            IndexLane::Composite
+        } else if self.eat_keyword("FTS") {
+            IndexLane::Fts
+        } else if self.eat_keyword("VECTOR") {
+            IndexLane::Vector
+        } else if self.eat_keyword("TRAVERSE") {
+            IndexLane::Traverse
+        } else {
+            IndexLane::Secondary
+        };
+        self.expect_keyword("INDEX")?;
+        // The target: a single-field lane is `collection.field`, the
+        // composite is `collection (field ASC|DESC, ...)`, traverse is the
+        // collection path. The collection is one identifier (quoted names
+        // work) so a dotted field is unambiguous.
+        let collection = self.identifier()?;
+        let field = if lane == IndexLane::Traverse || lane == IndexLane::Composite {
+            None
+        } else {
+            if !self.eat_sym(".") {
+                return Err(self.error(
+                    "a single-field index is addressed as `collection.field`",
+                ));
+            }
+            Some(self.path()?)
+        };
+        let mut fields = Vec::new();
+        let mut unique = false;
+        let mut sparse = false;
+        let mut vector = None;
+        if lane == IndexLane::Composite {
+            self.expect_sym("(")?;
+            loop {
+                let name = self.path()?;
+                if name.contains('.') {
+                    return Err(self.error(
+                        "a composite index field is a top-level name - dotted paths are not supported yet",
+                    ));
+                }
+                if fields.iter().any(|(existing, _)| existing == &name) {
+                    return Err(self.error(&format!("duplicate composite field `{name}`")));
+                }
+                let ascending = if self.eat_keyword("DESC") {
+                    false
+                } else {
+                    self.eat_keyword("ASC");
+                    true
+                };
+                fields.push((name, ascending));
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.expect_sym(")")?;
+            if fields.is_empty() {
+                return Err(self.error("a composite index needs at least one field"));
+            }
+        }
+        // The modifiers: UNIQUE / SPARSE (composite only), or the VECTOR
+        // clause (vector lane only, create only).
+        loop {
+            if !unique && self.eat_keyword("UNIQUE") {
+                if lane != IndexLane::Composite {
+                    return Err(self.error(
+                        "`UNIQUE` is only supported on a composite index",
+                    ));
+                }
+                unique = true;
+                continue;
+            }
+            if !sparse && self.eat_keyword("SPARSE") {
+                if lane != IndexLane::Composite {
+                    return Err(self.error(
+                        "`SPARSE` is only supported on a composite index",
+                    ));
+                }
+                sparse = true;
+                continue;
+            }
+            if vector.is_none() && self.eat_keyword("VECTOR") {
+                if lane != IndexLane::Vector || !create {
+                    return Err(self.error(
+                        "`VECTOR <dim> <metric> {params}` belongs to `CREATE VECTOR INDEX`",
+                    ));
+                }
+                let dim = self.integer()? as u32;
+                let metric = self.identifier()?.to_lowercase();
+                let params = self.object_members()?;
+                vector = Some(VectorIndexDecl { dim, metric, params });
+                continue;
+            }
+            break;
+        }
+        if lane == IndexLane::Vector && create && vector.is_none() {
+            return Err(self.error("a vector index needs `VECTOR <dim> <metric> {params}`"));
+        }
+        if sparse && !unique {
+            return Err(self.error("`SPARSE` needs `UNIQUE`"));
+        }
+        let decl = IndexDecl {
+            collection,
+            lane,
+            field,
+            fields,
+            unique,
+            sparse,
+            vector,
+        };
+        if create {
+            Ok(Stmt::CreateIndex(decl))
+        } else {
+            Ok(Stmt::DropIndex(decl))
+        }
+    }
+
+    /// #755: an object literal's members - `{name: expr, ...}` (the same
+    /// shape the `VALUES` object uses).
+    fn object_members(&mut self) -> Result<Vec<ObjectMember>, HqlError> {
+        self.object_literal()
     }
 
     /// #754: the collection of a schema DDL statement - a collection path

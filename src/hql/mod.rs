@@ -45,6 +45,10 @@
 //! SET SCHEMA <collection> FIELDS { <field>: <kind> [REQUIRED] [DEFAULT <literal>], ... }
 //! CLEAR SCHEMA <collection>
 //! SHOW SCHEMA <collection>
+//! CREATE [COMPOSITE|FTS|VECTOR|TRAVERSE] INDEX <collection>.<field> | <collection> (<f> ASC|DESC, ...) [UNIQUE] [SPARSE]
+//!   | <collection>.emb VECTOR <dim> COSINE|L2|INNER_PRODUCT {m: ..., ef_search: ...}
+//! DROP [COMPOSITE|FTS|VECTOR|TRAVERSE] INDEX <same address>
+//! SHOW INDEXES <collection>
 //! ```
 //!
 //! # The rules
@@ -170,6 +174,17 @@
 //!   `default` when set; zero rows when schemaless). `SET`/`CLEAR` answer
 //!   `{collection, fields}`; the DDL applies immediately (not transactional)
 //!   and a `BATCH` block refuses it.
+//! * the **index DDL is the engine's index lanes** (#755): bare `INDEX` is
+//!   the secondary lane, `COMPOSITE`/`FTS`/`VECTOR`/`TRAVERSE` name the
+//!   other lanes; single-field lanes are addressed `collection.field` (the
+//!   same name a hint takes), a composite by its field list with explicit
+//!   `ASC`/`DESC`, traverse by the collection path. `UNIQUE`/`SPARSE` are
+//!   composite-only (`SPARSE` needs `UNIQUE`); a vector index carries
+//!   `VECTOR <dim> <metric> {m, ef_construction, ef_search, binary_stage1}`.
+//!   `CREATE`/`DROP` answer one row describing the index; `SHOW INDEXES`
+//!   answers one row per index (zero when none). Dropping a missing index is
+//!   a plan error; re-creating an identical one is a no-op; the DDL applies
+//!   immediately (not transactional) and a `BATCH` block refuses it.
 //!
 //! # The example
 //!
@@ -207,15 +222,15 @@ use lower::{last_segment, plan_error};
 
 pub use ast::{
     AggregateItem, ArithOp, Assignment, Batch, BoolExpr, CollectionPath, CompareOp, CursorBound,
-    Delete, Direction, Expr, Hybrid, Insert, Match, Near, ObjectMember, OrderItem, Predicate,
-    Projection, SchemaDeclaration, SchemaFieldDecl, Select, SelectItem, Stmt, Traverse, Update,
-    Upsert, VectorQuery, WriteRow,
+    Delete, Direction, Expr, Hybrid, IndexDecl, IndexLane, Insert, Match, Near, ObjectMember,
+    OrderItem, Predicate, Projection, SchemaDeclaration, SchemaFieldDecl, Select, SelectItem, Stmt,
+    Traverse, Update, Upsert, VectorIndexDecl, VectorQuery, WriteRow,
 };
 pub use eval::HavingPlan;
 pub use lower::{
     lower, AggregateColumn, AggregatePlan, BatchPlan, Column, Command, DeletePlan, HybridPlan,
-    InsertPlan, JoinPlan, Lowered, MatchPlan, NearPlan, PointRead, ProjectionPlan, SchemaOp,
-    SchemaPlan, UpdatePlan, UpsertPlan, WriteRowPlan,
+    IndexDdlOp, IndexDdlPlan, InsertPlan, JoinPlan, Lowered, MatchPlan, NearPlan, PointRead,
+    ProjectionPlan, SchemaOp, SchemaPlan, UpdatePlan, UpsertPlan, WriteRowPlan,
 };
 pub use parser::parse;
 
@@ -1157,6 +1172,9 @@ pub(crate) fn execute_script(
             Command::Schema(plan) => {
                 rows.extend(schema_ddl_rows(db, plan)?);
             }
+            Command::IndexDdl(plan) => {
+                rows.extend(index_ddl_rows(db, plan, params)?);
+            }
             _ => rows.extend(db.hql_rows(&lowered, params, tx.as_mut())?),
         }
     }
@@ -1214,6 +1232,284 @@ fn schema_ddl_rows(db: &Hako, plan: &SchemaPlan) -> Result<Vec<HqlRow>, HqlError
                     }
                 })
                 .collect())
+        }
+    }
+}
+
+/// #755: the rows of an index DDL statement - the engine's own calls.
+fn index_ddl_rows(
+    db: &Hako,
+    plan: &IndexDdlPlan,
+    _params: &HqlParams,
+) -> Result<Vec<HqlRow>, HqlError> {
+    use crate::hql::ast::{IndexDecl, IndexLane};
+    fn field_text(decl: &IndexDecl) -> String {
+        match decl.lane {
+            IndexLane::Composite => decl
+                .fields
+                .iter()
+                .map(|(f, asc)| format!("{f} {}", if *asc { "ASC" } else { "DESC" }))
+                .collect::<Vec<_>>()
+                .join(", "),
+            IndexLane::Traverse => decl.collection.clone(),
+            _ => decl.field.clone().unwrap_or_default(),
+        }
+    }
+    match &plan.op {
+        IndexDdlOp::Create(decl) => {
+            match decl.lane {
+                IndexLane::Secondary => db.create_index(&decl.collection, decl.field.as_deref().unwrap())?,
+                IndexLane::Fts => db.create_fts_index(&decl.collection, decl.field.as_deref().unwrap())?,
+                IndexLane::Traverse => db.create_traverse_index(&decl.collection)?,
+                IndexLane::Composite => {
+                    let fields: Vec<(String, crate::index::composite::definition::SortDirection)> = decl
+                        .fields
+                        .iter()
+                        .map(|(f, asc)| {
+                            (
+                                f.clone(),
+                                if *asc {
+                                    crate::index::composite::definition::SortDirection::Asc
+                                } else {
+                                    crate::index::composite::definition::SortDirection::Desc
+                                },
+                            )
+                        })
+                        .collect();
+                    // Re-creating an identical signature is a no-op.
+                    let existing = db.list_indexes(Some(&decl.collection)).composite.into_iter().find(|i| {
+                        i.unique == decl.unique
+                            && i.sparse == decl.sparse
+                            && i.fields.len() == fields.len()
+                            && i.fields.iter().zip(&fields).all(|(a, (f, dir))| {
+                                a.field == *f
+                                    && a.direction
+                                        == match dir {
+                                            crate::index::composite::definition::SortDirection::Asc => "asc",
+                                            crate::index::composite::definition::SortDirection::Desc => "desc",
+                                        }
+                            })
+                    });
+                    if existing.is_none() {
+                        db.create_composite_index_ex(
+                            &decl.collection,
+                            fields,
+                            decl.unique,
+                            decl.sparse,
+                            None,
+                        )?;
+                    }
+                }
+                IndexLane::Vector => {
+                    let vector = decl.vector.as_ref().expect("lowering requires the VECTOR clause");
+                    let metric = match vector.metric.as_str() {
+                        "cosine" => crate::index::vector::Metric::Cosine,
+                        "l2" => crate::index::vector::Metric::L2,
+                        "inner_product" => crate::index::vector::Metric::InnerProduct,
+                        other => {
+                            return Err(plan_error(&format!("unknown vector metric `{other}`")))
+                        }
+                    };
+                    let mut hnsw = crate::index::vector::HnswParams::default();
+                    for member in &vector.params {
+                        // The params were evaluated and validated at lowering;
+                        // read the literal back here.
+                        match (&member.value, member.name.as_str()) {
+                            (Expr::Literal(Value::Bool(v)), "binary_stage1") => {
+                                hnsw.binary_stage1 = *v;
+                            }
+                            (Expr::Literal(Value::Int(n)), name) if *n >= 0 => {
+                                let int = *n as usize;
+                                match name {
+                                    "m" => hnsw.m = Some(int),
+                                    "ef_construction" => hnsw.ef_construction = Some(int),
+                                    "ef_search" => hnsw.ef_search = Some(int),
+                                    _ => {}
+                                }
+                            }
+                            _ => {
+                                return Err(plan_error(&format!(
+                                    "the vector parameter `{}` is a constant literal",
+                                    member.name
+                                )))
+                            }
+                        }
+                    }
+                    db.create_vector_index_with_params(
+                        &decl.collection,
+                        decl.field.as_deref().unwrap(),
+                        vector.dim,
+                        metric,
+                        hnsw,
+                    )?;
+                }
+            }
+            let mut fields_vec = vec![
+                ("collection".to_string(), Value::String(decl.collection.clone())),
+                ("lane".to_string(), Value::String(decl.lane.name().to_string())),
+            ];
+            if decl.lane == IndexLane::Composite {
+                let info = db
+                    .list_indexes(Some(&decl.collection))
+                    .composite
+                    .into_iter()
+                    .find(|i| {
+                        i.unique == decl.unique
+                            && i.sparse == decl.sparse
+                            && i.fields.len() == decl.fields.len()
+                            && i.fields.iter().zip(&decl.fields).all(|(a, (f, asc))| {
+                                a.field == *f
+                                    && a.direction == if *asc { "asc" } else { "desc" }
+                            })
+                    });
+                if let Some(info) = info {
+                    fields_vec.push(("id".to_string(), Value::Int(info.id as i64)));
+                }
+                fields_vec.push(("fields".to_string(), Value::String(field_text(decl))));
+                fields_vec.push(("unique".to_string(), Value::Bool(decl.unique)));
+                fields_vec.push(("sparse".to_string(), Value::Bool(decl.sparse)));
+            } else {
+                fields_vec.push(("fields".to_string(), Value::String(field_text(decl))));
+            }
+            Ok(vec![HqlRow { id: String::new(), fields: fields_vec }])
+        }
+        IndexDdlOp::Drop(decl) => {
+            let list = db.list_indexes(Some(&decl.collection));
+            let missing = |what: &str| {
+                plan_error(&format!(
+                    "no {what} index `{}` on `{}`",
+                    field_text(decl),
+                    decl.collection
+                ))
+            };
+            match decl.lane {
+                IndexLane::Secondary => {
+                    let field = decl.field.as_deref().unwrap();
+                    if !list.secondary.get(&decl.collection).is_some_and(|f| f.iter().any(|x| x == field)) {
+                        return Err(missing("secondary"));
+                    }
+                    db.drop_index(&decl.collection, field)?;
+                }
+                IndexLane::Fts => {
+                    let field = decl.field.as_deref().unwrap();
+                    if !list.fts.get(&decl.collection).is_some_and(|f| f.iter().any(|x| x == field)) {
+                        return Err(missing("fts"));
+                    }
+                    db.drop_fts_index(&decl.collection, field)?;
+                }
+                IndexLane::Vector => {
+                    let field = decl.field.as_deref().unwrap();
+                    if !list.vector.get(&decl.collection).is_some_and(|v| v.iter().any(|x| x.field == field)) {
+                        return Err(missing("vector"));
+                    }
+                    db.drop_vector_index(&decl.collection, field)?;
+                }
+                IndexLane::Traverse => {
+                    if !list.traverse.iter().any(|c| c == &decl.collection) {
+                        return Err(missing("traverse"));
+                    }
+                    db.drop_traverse_index(&decl.collection)?;
+                }
+                IndexLane::Composite => {
+                    let info = db
+                        .list_indexes(Some(&decl.collection))
+                        .composite
+                        .into_iter()
+                        .find(|i| {
+                            i.unique == decl.unique
+                                && i.sparse == decl.sparse
+                                && i.fields.len() == decl.fields.len()
+                                && i.fields.iter().zip(&decl.fields).all(|(a, (f, asc))| {
+                                    a.field == *f
+                                        && a.direction == if *asc { "asc" } else { "desc" }
+                                })
+                        })
+                        .ok_or_else(|| missing("composite"))?;
+                    db.drop_composite_index(&decl.collection, info.id)?;
+                }
+            }
+            Ok(vec![HqlRow {
+                id: String::new(),
+                fields: vec![
+                    ("collection".to_string(), Value::String(decl.collection.clone())),
+                    ("lane".to_string(), Value::String(decl.lane.name().to_string())),
+                    ("fields".to_string(), Value::String(field_text(decl))),
+                ],
+            }])
+        }
+        IndexDdlOp::Show => {
+            let list = db.list_indexes(Some(&plan.collection));
+            let mut rows = Vec::new();
+            for field in list.secondary.get(&plan.collection).into_iter().flatten() {
+                rows.push(HqlRow {
+                    id: String::new(),
+                    fields: vec![
+                        ("lane".to_string(), Value::String("secondary".into())),
+                        ("fields".to_string(), Value::String(field.clone())),
+                        ("unique".to_string(), Value::Bool(false)),
+                        ("sparse".to_string(), Value::Bool(false)),
+                    ],
+                });
+            }
+            for field in list.fts.get(&plan.collection).into_iter().flatten() {
+                rows.push(HqlRow {
+                    id: String::new(),
+                    fields: vec![
+                        ("lane".to_string(), Value::String("fts".into())),
+                        ("fields".to_string(), Value::String(field.clone())),
+                        ("unique".to_string(), Value::Bool(false)),
+                        ("sparse".to_string(), Value::Bool(false)),
+                    ],
+                });
+            }
+            for info in &list.composite {
+                if info.collection != plan.collection {
+                    continue;
+                }
+                let text = info
+                    .fields
+                    .iter()
+                    .map(|f| format!("{} {}", f.field, f.direction.to_uppercase()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                rows.push(HqlRow {
+                    id: String::new(),
+                    fields: vec![
+                        ("lane".to_string(), Value::String("composite".into())),
+                        ("fields".to_string(), Value::String(text)),
+                        ("unique".to_string(), Value::Bool(info.unique)),
+                        ("sparse".to_string(), Value::Bool(info.sparse)),
+                        ("id".to_string(), Value::Int(info.id as i64)),
+                    ],
+                });
+            }
+            for info in list.vector.get(&plan.collection).into_iter().flatten() {
+                rows.push(HqlRow {
+                    id: String::new(),
+                    fields: vec![
+                        ("lane".to_string(), Value::String("vector".into())),
+                        ("fields".to_string(), Value::String(info.field.clone())),
+                        ("unique".to_string(), Value::Bool(false)),
+                        ("sparse".to_string(), Value::Bool(false)),
+                        ("params".to_string(), Value::String(format!(
+                            "dim={} metric={} m={:?} ef_construction={:?} ef_search={:?} binary_stage1={}",
+                            info.dim, info.metric, info.m, info.ef_construction, info.ef_search, info.binary_stage1
+                        ))),
+                    ],
+                });
+            }
+            if list.traverse.iter().any(|c| c == &plan.collection) {
+                rows.push(HqlRow {
+                    id: String::new(),
+                    fields: vec![
+                        ("lane".to_string(), Value::String("traverse".into())),
+                        ("fields".to_string(), Value::String(plan.collection.clone())),
+                        ("unique".to_string(), Value::Bool(false)),
+                        ("sparse".to_string(), Value::Bool(false)),
+                    ],
+                });
+            }
+            Ok(rows)
         }
     }
 }

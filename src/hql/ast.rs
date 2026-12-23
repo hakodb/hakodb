@@ -43,7 +43,76 @@ pub enum Stmt {
     ClearSchema(String),
     /// #754: `SHOW SCHEMA` - one row per declared field.
     ShowSchema(String),
+    /// #755: `CREATE [<lane>] INDEX ...` - declares one index.
+    CreateIndex(IndexDecl),
+    /// #755: `DROP [<lane>] INDEX ...` - drops one index by its address.
+    DropIndex(IndexDecl),
+    /// #755: `SHOW INDEXES <collection>` - one row per index on the collection.
+    ShowIndexes(String),
 }
+
+/// #755: the engine's index lanes - a bare `INDEX` is `Secondary`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexLane {
+    /// The simple secondary lane.
+    Secondary,
+    /// The composite lane.
+    Composite,
+    /// The full-text lane.
+    Fts,
+    /// The vector (HNSW) lane.
+    Vector,
+    /// The traverse (tracked collection) lane.
+    Traverse,
+}
+
+impl IndexLane {
+    /// The lane name as `SHOW INDEXES` reports it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            IndexLane::Secondary => "secondary",
+            IndexLane::Composite => "composite",
+            IndexLane::Fts => "fts",
+            IndexLane::Vector => "vector",
+            IndexLane::Traverse => "traverse",
+        }
+    }
+}
+
+/// #755: one index declaration (`CREATE` / `DROP INDEX`). Single-field
+/// lanes carry `field`; composite carries `fields` (with directions);
+/// vector carries its `vector` params; traverse carries none.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexDecl {
+    /// The collection the index lives on.
+    pub collection: String,
+    /// The index lane.
+    pub lane: IndexLane,
+    /// The field for a single-field lane.
+    pub field: Option<String>,
+    /// The composite's fields with their ascending flags.
+    pub fields: Vec<(String, bool)>,
+    /// The composite's unique flag.
+    pub unique: bool,
+    /// The composite's sparse flag.
+    pub sparse: bool,
+    /// The vector lane's clause.
+    pub vector: Option<VectorIndexDecl>,
+}
+
+/// #755: the vector lane's `VECTOR <dim> <metric> {params}` clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorIndexDecl {
+    /// The embedding dimension.
+    pub dim: u32,
+    /// The metric word (`cosine`, `l2`, `inner_product`), as the engine's
+    /// `Metric` vocabulary.
+    pub metric: String,
+    /// The HNSW parameter object's members (`m`, `ef_construction`,
+    /// `ef_search`, `binary_stage1`).
+    pub params: Vec<ObjectMember>,
+}
+
 
 /// #754: a `SET SCHEMA <collection> FIELDS { ... }` declaration - one
 /// entry per field: its kind, `REQUIRED`, and an optional default
