@@ -2,6 +2,44 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.26.11 - HQL DDL/EXPLAIN/expressions, index-DDL parity, raw-Between composite fix, faster batch overwrites
+
+The **patch** release that carries the rounds merged since v0.26.10:
+
+**Bug fixes**
+
+* **#681** (PR #751) - the flat aggregation read a nested field as a top-level
+  field (`SUM(profile.score)` answered 0) while the grouped fold read it
+  through `get_path`; the flat path now consults `get_path` for dotted fields
+  and HQL lowers the nested aggregate.
+* **#748** (PR #752) - a raw `Operator::Between` filter plans like the
+  `Gte`+`Lte` pair: secondary/composite range bounds, satisfied-by-index and
+  limit pushdown.
+* **#758** (PR #764) - a raw `Between` on a composite Eq-prefix range field
+  returned every row of the prefix while reporting `satisfied_by_index: true`;
+  the Between filter now joins the matched composite bounds.
+* **#749** (PR #761) - batch overwrites re-indexed every field/family per
+  row and the Patch prepare path took `indexes.read()` behind the index
+  worker: the worker updates only changed keys (encoded-key comparison, log
+  deltas only for changed composites) and the Patch path reads a definition
+  cache; b2b indexed patch call 17.73 -> 3.20 ms, b2b upsert_batch 21.84 ->
+  12.32 ms.
+
+**HQL parity and grammar** (all HQL-layer, no engine change)
+
+* **#753** (PR #765) - `COUNT(DISTINCT field)` and `USE INDEX` / `REQUIRE
+  INDEX` clauses.
+* **#754** (PR #766) - schema DDL: `SET SCHEMA ... FIELDS { ... }`, `CLEAR
+  SCHEMA`, `SHOW SCHEMA`.
+* **#755** (PR #767) - index DDL: `CREATE`/`DROP INDEX` across the
+  secondary, composite, FTS, vector and traverse lanes, `SHOW INDEXES`.
+* **#756** (PR #768) - `COALESCE`/`IFNULL` defaulting and `CASE WHEN ... THEN
+  ... END` conditional projection.
+* **#757** (PR #769) - `EXPLAIN <read statement>` returns the engine's plan
+  report (hints reflected), never executing the inner statement.
+
+No API break; no FFI change (`hakodb.h` unchanged since v0.26.10).
+
 ### v0.26.10 - COUNT(DISTINCT), index hints, the transaction gate, total-order floats, the patch regression fix
 
 The **patch** release that carries the rounds merged since v0.26.9:
