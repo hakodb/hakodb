@@ -67,3 +67,60 @@ fn between_on_composite_prefix_stays_bounded() {
     assert_eq!(sum, 24950);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// #758: a raw `Between` on the range field of a composite Eq prefix
+/// (`tenant = ? AND score BETWEEN lo AND hi`) must bound the walk to the
+/// inclusive pair, exactly like the `Gte` + `Lte` pair the builder produces.
+/// Before the fix the walk covered the whole Eq prefix while reporting
+/// `satisfied_by_index: true`, returning every prefix row.
+#[test]
+fn raw_between_on_a_composite_prefix_bounds_the_walk() {
+    let d = dir("raw-prefix");
+    let cfg = HakoConfig { durability_mode: DurabilityMode::Manual, ..Default::default() };
+    let db = Hako::open(&d, cfg).expect("open");
+    let mut batch = Vec::new();
+    for i in 0..2000usize {
+        let mut doc = HakoDoc::default();
+        doc.insert("tenant", Value::String(format!("t{}", i % 2)));
+        doc.insert("score", Value::Int(i as i64));
+        batch.push(BatchMutation::Put {
+            collection: "records".into(),
+            doc_id: format!("r{i:04}"),
+            doc,
+        });
+    }
+    db.write_batch(batch).expect("seed");
+    db.create_index("records", "score").expect("secondary");
+    db.create_composite_index("records", vec![("tenant".into(), Asc), ("score".into(), Asc)])
+        .expect("composite");
+    assert!(db.await_quiescent(Duration::from_secs(30)));
+
+    let pair = || {
+        Query::new("records")
+            .where_filter("tenant", Operator::Eq, Value::String("t0".into()))
+            .where_filter("score", Operator::Gte, Value::Int(1000))
+            .where_filter("score", Operator::Lte, Value::Int(1004))
+    };
+    let raw = || {
+        let mut q = Query::new("records")
+            .where_filter("tenant", Operator::Eq, Value::String("t0".into()));
+        q.filters.push(Filter {
+            field: "score".into(),
+            op: Operator::Between,
+            value: Value::Array(vec![Value::Int(1000), Value::Int(1004)]),
+        });
+        q
+    };
+    let ids = |q: Query| -> Vec<String> {
+        let mut out: Vec<String> = db.query(q).expect("query").into_iter().map(|(id, _)| id).collect();
+        out.sort();
+        out
+    };
+    let pair_ids = ids(pair());
+    let raw_ids = ids(raw());
+    assert_eq!(raw_ids, vec!["r1000", "r1002", "r1004"], "the Between bounds decide the rows");
+    assert_eq!(raw_ids, pair_ids, "raw Between and the Gte+Lte pair must agree");
+    assert_eq!(ids(raw()), raw_ids, "re-running must not reuse a stale plan");
+    assert!(db.explain(raw()).expect("explain").filters_satisfied_by_index);
+    let _ = std::fs::remove_dir_all(&d);
+}
