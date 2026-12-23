@@ -203,17 +203,20 @@ fn the_float_filter_page_matches_the_truth() {
     }
 }
 
-/// The Float traps: `-0.0 == 0.0` (the byte forms differ) and the numeric
-/// cross-type rule (`Int(7) == 7.0`). A byte verdict would reject both.
+/// The Float traps: `-0.0 != 0.0` (#702: the total order, the byte forms
+/// differ) and the numeric cross-type rule (`Int(7) == 7.0`). A byte verdict
+/// decides the zeros the same way and must still bridge the Int row.
 #[test]
 fn the_float_filter_keeps_the_zero_alias_and_the_cross_type_row() {
     let db = seed("floatalias");
     let q = shape().where_filter("ratio", Operator::Eq, Value::Float(0.0));
     assert_eq!(
         page(&db, q, 0, 10),
-        vec![id(0), id(1)],
-        "-0.0 equals 0.0 semantically"
+        vec![id(1)],
+        "-0.0 and 0.0 are different total-order values"
     );
+    let q = shape().where_filter("ratio", Operator::Eq, Value::Float(-0.0));
+    assert_eq!(page(&db, q, 0, 10), vec![id(0)], "-0.0 matches itself");
 
     let q = shape().where_filter("ratio", Operator::Eq, Value::Float(7.0));
     assert_eq!(

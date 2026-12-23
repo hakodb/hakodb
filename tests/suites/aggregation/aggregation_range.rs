@@ -225,11 +225,11 @@ fn a_range_filter_on_another_field_is_the_scan_s_answer() {
     let _ = (dir_scan, dir_idx);
 }
 
-/// A Float field is NOT the index-only lane: the index's Float order is
-/// the IEEE **total** order (NaN above every number, `-0.0` below `0.0`)
-/// while the scan's is the **partial** order (`-0.0 == 0.0`, NaN matches
-/// nothing). The answer must be the scan's - and the scan's count pins
-/// the semantic truth the index's range would miss.
+/// A Float field is NOT the index-only lane: the Float compare uses the
+/// IEEE **total** order (#702: `-0.0 < 0.0`, equal-bit NaNs compare equal),
+/// but the index-only range lane is still the Int-only lane (a Float field
+/// takes the sweep). The answer must be the scan's - and the scan's count
+/// pins the total-order truth.
 #[test]
 fn a_float_field_falls_back_to_the_scan() {
     let (dir_scan, scan, dir_idx, idx) = pair(0);
@@ -257,9 +257,9 @@ fn a_float_field_falls_back_to_the_scan() {
             .where_filter("n", Operator::Gte, Value::Float(0.0))
             .aggregate(AggregateOp::Count)
     };
-    // The semantic truth: `-0.0 >= 0.0` (they are equal), so all three
-    // rows are in the range - the index's total order would drop `-0.0`.
-    assert_eq!(agg(&scan, q())["count"], 3.0);
+    // #702: the compare is the total order now, so `-0.0 >= 0.0` is false
+    // and two rows (0.0, 70.0) are in the range.
+    assert_eq!(agg(&scan, q())["count"], 2.0);
     assert_eq!(agg(&idx, q()), agg(&scan, q()));
     let _ = (dir_scan, dir_idx);
 }

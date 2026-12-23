@@ -840,9 +840,9 @@ fn the_batch_upsert_of_no_rows_writes_nothing() {
     assert!(ids.is_empty(), "nothing was written");
 }
 
-/// #690: the signed zero - the compare says -0.0 and 0.0 are **equal**
-/// (IEEE), so the batch's mapping must put them in the same bucket: the
-/// matched document is updated, not duplicated.
+/// #702: the compare is the IEEE total order - `-0.0` and `0.0` are
+/// **different** values (the index keys agree), so a batch row at `0.0`
+/// does not match a stored `-0.0`: it inserts its own document.
 #[test]
 fn the_batch_upsert_matches_the_signed_zero_float() {
     let db = open("batch-zero");
@@ -861,15 +861,15 @@ fn the_batch_upsert_matches_the_signed_zero_float() {
             )],
         )
         .expect("batch upsert");
-    assert!(!outcomes[0].inserted, "the matched document was updated");
-    assert_eq!(outcomes[0].doc_id, "u1");
+    assert!(outcomes[0].inserted, "0.0 does not match the stored -0.0");
+    assert_eq!(outcomes[0].doc_id, "u2");
     let ids: Vec<String> = db
         .query(Query::new("users"))
         .expect("query")
         .into_iter()
         .map(|(id, _)| id)
         .collect();
-    assert_eq!(ids, vec!["u1".to_string()], "one document, no duplicate");
+    assert_eq!(ids.len(), 2, "two documents: the two zeros are distinct");
 }
 
 /// #727: the batch upsert's id-only resolution answers the same over the
