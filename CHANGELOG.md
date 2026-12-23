@@ -2,6 +2,41 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.26.10 - COUNT(DISTINCT), index hints, the transaction gate, total-order floats, the patch regression fix
+
+The **patch** release that carries the rounds merged since v0.26.9:
+
+**Bug fixes**
+
+* **#706** (PR #744) - the serializable transaction's commit bypassed the
+  write admission gate: a read-only engine accepted `tx.commit(&db)` and a
+  denied collection accepted it too. The read-only flag and the access rules
+  moved into `write_batch_internal`, so every write entry passes them.
+* **#702** (PR #746) - the `Float`/`Float` compare used `partial_cmp` while
+  the `Int`/`Float` arms and the index key order use the IEEE total order. The
+  compare now uses `total_cmp` everywhere: `-0.0 != 0.0`, equal-bit NaNs equal
+  (result-set change, pinned by a new differential test).
+* **#745** (PR #747) - the `patch` lane's ~15% warm regression from #701's
+  per-value probe closure: a plain-String field (no int/float/bool/blob keys)
+  probes one key directly; `patch` 1.041 -> 0.917 ms warm, 1.288 -> 1.179 ms
+  cold.
+
+**Features**
+
+* **#723** (PR #742) - the index hint: `Query::use_index` / `require_index`
+  pins the planner to a secondary field or a composite (fields joined with
+  `,`), `require` errors when the index cannot legally serve the query,
+  plan-cache keyed, `explain` reports requested vs honored; FFI
+  `hk_query_index_hint`.
+* **#720** (PR #743) - `COUNT(DISTINCT field)`: `AggregateOp::CountDistinct`
+  (`count_distinct_<field>`), index posting-bucket count with the exhaustive
+  claim, bounded sweep fallback, grouped per-group sets; FFI
+  `hk_query_aggregate_count_distinct`.
+
+No API break; two new FFI symbols: `hk_query_index_hint`,
+`hk_query_aggregate_count_distinct`. The generated `hakodb.h` changes by
+exactly those two symbols.
+
 ### v0.26.9 - The concurrent-PUT wedge fix, batch-upsert index resolution, wide IN/array/blob buckets, index-side DISTINCT
 
 The **patch** release that carries four merged rounds since v0.26.8:
