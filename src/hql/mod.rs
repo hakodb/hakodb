@@ -49,6 +49,7 @@
 //!   | <collection>.emb VECTOR <dim> COSINE|L2|INNER_PRODUCT {m: ..., ef_search: ...}
 //! DROP [COMPOSITE|FTS|VECTOR|TRAVERSE] INDEX <same address>
 //! SHOW INDEXES <collection>
+//! EXPLAIN <read statement>
 //! ```
 //!
 //! # The rules
@@ -194,6 +195,15 @@
 //!   answers one row per index (zero when none). Dropping a missing index is
 //!   a plan error; re-creating an identical one is a no-op; the DDL applies
 //!   immediately (not transactional) and a `BATCH` block refuses it.
+//! * the **`EXPLAIN <read statement>` is the engine's plan report** (#757):
+//!   one row (`collection`, `scan`, `index`, `collection_rows`,
+//!   `filter_count`, `filters_satisfied_by_index`, `order_by_satisfied`,
+//!   `covering`, `index_hint`, `index_hint_honored`, `report`) from
+//!   `Hako::explain_report` over the inner statement's query (hints ride the
+//!   plan); a point read answers `scan = point-read`; the graph/vector
+//!   commands answer their specialized scan. Nothing executes; a write, a
+//!   DDL statement, a block or a transaction command under `EXPLAIN` is
+//!   refused, and `EXPLAIN` inside a transaction is refused.
 //!
 //! # The example
 //!
@@ -241,6 +251,7 @@ pub use lower::{
     IndexDdlOp, IndexDdlPlan, InsertPlan, JoinPlan, Lowered, MatchPlan, NearPlan, PointRead,
     ProjectionPlan, SchemaOp, SchemaPlan, UpdatePlan, UpsertPlan, WriteRowPlan,
 };
+
 pub use parser::parse;
 
 /// One row of an HQL result.
@@ -1184,6 +1195,15 @@ pub(crate) fn execute_script(
             Command::IndexDdl(plan) => {
                 rows.extend(index_ddl_rows(db, plan, params)?);
             }
+            // #757: `EXPLAIN` reports the inner statement's plan; nothing
+            // runs. Inside a transaction it is refused (the transaction's
+            // reads feed the read-set - there is no plan-only read).
+            Command::Explain(inner) => {
+                if tx.is_some() {
+                    return Err(plan_error("`EXPLAIN` cannot run inside a transaction"));
+                }
+                rows.extend(explain_rows(db, inner)?);
+            }
             _ => rows.extend(db.hql_rows(&lowered, params, tx.as_mut())?),
         }
     }
@@ -1520,6 +1540,76 @@ fn index_ddl_rows(
             }
             Ok(rows)
         }
+    }
+}
+
+/// #757: the row of an `EXPLAIN` statement - the engine's own explain
+/// report for the inner statement's query, or a specialized-scan row for
+/// the graph/vector commands. Nothing executes.
+fn explain_rows(db: &Hako, inner: &Lowered) -> Result<Vec<HqlRow>, HqlError> {
+    let row = |fields: Vec<(&str, Value)>| HqlRow {
+        id: String::new(),
+        fields: fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+    };
+    if let Some(point) = &inner.point_read {
+        return Ok(vec![row(vec![
+            ("collection", Value::String(point.collection.clone())),
+            ("scan", Value::String("point-read".into())),
+            ("doc_id", Value::String(point.doc_id.clone())),
+        ])]);
+    }
+    match &inner.command {
+        Command::Query | Command::Aggregate(_) | Command::Join(_) => {
+            let report = db.explain_report(inner.query.clone())?;
+            Ok(vec![row(vec![
+                ("collection", Value::String(report.collection.clone())),
+                ("scan", Value::String(report.scan.clone())),
+                (
+                    "index",
+                    report
+                        .index
+                        .clone()
+                        .map(Value::String)
+                        .unwrap_or(Value::Null),
+                ),
+                ("collection_rows", Value::Int(report.collection_rows as i64)),
+                ("filter_count", Value::Int(report.filter_count as i64)),
+                (
+                    "filters_satisfied_by_index",
+                    Value::Bool(report.filters_satisfied_by_index),
+                ),
+                ("order_by_satisfied", Value::Bool(report.order_by_satisfied)),
+                ("covering", Value::Bool(report.covering)),
+                (
+                    "index_hint",
+                    report
+                        .index_hint
+                        .clone()
+                        .map(Value::String)
+                        .unwrap_or(Value::Null),
+                ),
+                ("index_hint_honored", Value::Bool(report.index_hint_honored)),
+                ("report", Value::String(report.to_string())),
+            ])])
+        }
+        Command::Match(plan) => Ok(vec![row(vec![
+            ("collection", Value::String(plan.collection.clone())),
+            ("scan", Value::String("match-walk".into())),
+            ("doc_id", Value::String(plan.doc_id.clone())),
+        ])]),
+        Command::Near(plan) => Ok(vec![row(vec![
+            ("collection", Value::String(plan.collection.clone())),
+            ("scan", Value::String("vector-knn".into())),
+            ("field", Value::String(plan.field.clone())),
+        ])]),
+        Command::Hybrid(plan) => Ok(vec![row(vec![
+            ("collection", Value::String(plan.collection.clone())),
+            ("scan", Value::String("hybrid-rrf".into())),
+            ("field", Value::String(plan.text_field.clone())),
+        ])]),
+        _ => Err(plan_error(
+            "`EXPLAIN` explains a read statement only",
+        )),
     }
 }
 

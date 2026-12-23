@@ -49,6 +49,9 @@ pub enum Stmt {
     DropIndex(IndexDecl),
     /// #755: `SHOW INDEXES <collection>` - one row per index on the collection.
     ShowIndexes(String),
+    /// #757: `EXPLAIN <read statement>` - the engine's plan report, never
+    /// executed.
+    Explain(Box<Stmt>),
 }
 
 /// #755: the engine's index lanes - a bare `INDEX` is `Secondary`.
