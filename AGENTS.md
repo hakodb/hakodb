@@ -6,24 +6,28 @@
 
 * **Investigate incrementally, batch what is known:** During debugging or exploration, form a minimal hypothesis and run one targeted check at a time so tool output guides the next step. Once targets are known, batch related edits, fire independent tool calls in parallel, and chain independent read/query steps (`rg`/`git`/`ls`) into one command to answer N questions without spending N turns.
 
-* **Bounded reasoning (anti thinking-loop):** Long thinking is fine — looping is not. Do not re-derive settled steps, restart the reasoning from scratch each turn, or enumerate exhaustive edge cases instead of taking a concrete action. Keep the reasoning moving toward action: let each check, batch of parallel calls, or batch of related edits produce new evidence for the next step. If the reasoning starts cycling over the same ground without new evidence, cut it and act — or switch strategy per the 2-strike rule below.
+* **Bounded reasoning (anti thinking-loop):** Long thinking is fine — looping is not, and a loop shows from the outside. Any of these means you are looping: (a) about to read/query the same **semantic region** again (same file + function/topic) through any path — `Read`, a `Get-Content` slice, `Select-String -Context`, `git grep` — or re-run a probe with cosmetic changes; (b) two turns passed with no `src/`/`tests/` edit, no notes line, no issue/PR comment; (c) you can already state the answer in one line and are looking for confirmation. On the first one that fires, exit the loop instead of thinking one more step (see **Exit the loop** below).
 
 * **Act, don't narrate:** Never state what tool you are going to run in plain text without invoking the tool in the same turn.
 
-* **2-strike loop breaker:** Never repeat the exact same tool call, file read, or shell command with identical arguments. If an approach or command fails twice without new evidence, stop, summarize the blocker in 2 sentences, and either switch diagnostic strategy or ask the user for clarification.
+* **2-strike loop breaker:** If an approach or probe fails twice without new evidence, stop, summarize the blocker in 2 sentences, and either switch diagnostic strategy or ask the user for clarification. Near-identical retries (same command with a trimmed pattern, a different slice, a renamed probe binary) count as a strike too.
 
-* **Read budget (hard cap):** No function or contiguous region is read more than **2 times** in a session (the read budget is per region, not per file; a search hit or `rg` line does not count as a read). The cap is deliberately tight because a third read of the same function never produces new evidence — it only burns context that was already truncated. When a region is touched again after the cap, re-establish it from the issue notes, or from a bounded window (`offset` + `limit` <= 80 lines) of the exact text to be edited. Never re-read a whole file to recover one function.
+* **Context gathering is allowed; open-ended searching is not:** On a complex task, more context is legitimate — but each read/probe must answer a bounded question. Before a read/probe that has no decision attached yet, write one `Q:` line in `notes-<issue>.md`: the open question plus the observation that would answer it. A read/probe is justified only by an unresolved `Q:`. When the observation is there, write the verdict line and act. Do not re-probe an answered `Q:`, and do not read the same semantic region a third time without an edit or notes line in between (any read path counts). A third probe on one `Q:` means the question is wrong — split it, park it on the issue, or ask the user.
 
-* **Per-issue notes file:** Keep one running notes file per effort at `C:\Dev\tmp\notes-<issue>.md`: every decision, `file:line` reference, measurement result and rejected option, in one line each. This is the durable memory across context summaries — write to it at each decision, not when context runs low. Re-read a file before editing only for the exact text being replaced; if the notes carry it, use them.
+* **Exit the loop means an artifact, not more thought:** Break a loop with the first that applies: (1) write the current best decision and its uncertainty to the notes, then make the smallest reversible edit or post the design checkpoint; (2) if the blocker is external, state it in two sentences and ask the user; (3) park the sub-question as a follow-up note on the issue and continue the main edit. To recover a region after context loss, re-establish it from the notes, or from a bounded window (`offset` + `limit` <= 80 lines) of the exact text to be edited. Never re-read a whole file to recover one function.
+
+* **Per-issue notes file:** Keep one running notes file per effort at `C:\Dev\tmp\notes-<issue>.md`: every decision, `file:line` reference, measurement result and rejected option, in one line each, plus the open `Q:` lines and their verdicts. This is the durable memory across context summaries — write to it at each decision and probe, not when context runs low. Re-read a file before editing only for the exact text being replaced; if the notes carry it, use them.
 
 * **Design checkpoint (before deep implementation):** For any change touching more than one execution path (query, index, read, write), post a <=20-line design comment on the issue **after at most 2 exploration batches**: claimed shape, explicit fallback for everything not claimed, files to touch, tests, measurement plan. Do not settle edge cases in the head before that comment exists; anything covered by a fail-closed fallback is not an edge case to solve — it is a fallback test. The cross-path / write-path inventory is filled at PR time, not as design research.
 
 * **Stop signals (break the loop):** Stop and act on the first one that fires, not after the reasoning finishes:
-  - a third read of the same region without an edit in between;
-  - two consecutive assistant turns with no workspace change and no note/issue comment;
+  - a third access to the same semantic region without an edit or notes line in between (any read path counts);
+  - two consecutive assistant turns with no `src/`/`tests/` edit, notes line, or issue/PR comment (scratch files under `C:\Dev\tmp` and box probes do **not** reset this counter);
+  - a read/probe with no unresolved `Q:` in the notes, or whose outcome could not change the plan;
+  - more than 3 probes on one `Q:`;
   - enumerating edge cases that an existing fail-closed fallback already covers;
-  - ~10 tool calls since the last edit or issue comment.
-  The action is always one of: append one line to the notes file (or issue comment), make the smallest edit, or run the targeted check. If neither an edit nor a check is possible, ask the user.
+  - ~10 tool calls since the last `src/`/`tests/` edit or issue comment.
+  The action is always one of: append the verdict/decision to the notes file (or issue comment), make the smallest edit, or run the targeted check. If neither an edit nor a check is possible, ask the user.
 
 * **Minimize test loops:** Batch related edits first, run the targeted iteration gate while iterating, and run the full suite once at the end — not after every small change.
 
