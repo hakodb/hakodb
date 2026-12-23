@@ -65,6 +65,29 @@ pub enum Command {
     /// #754: a schema DDL statement (`SET` / `CLEAR` / `SHOW SCHEMA`) - a
     /// direct engine call.
     Schema(SchemaPlan),
+    /// #755: an index DDL statement (`CREATE` / `DROP` / `SHOW INDEXES`) -
+    /// a direct engine call.
+    IndexDdl(IndexDdlPlan),
+}
+
+/// #755: the plan of an index DDL statement.
+#[derive(Debug, Clone)]
+pub struct IndexDdlPlan {
+    /// The collection the statement addresses.
+    pub collection: String,
+    /// What the statement does.
+    pub op: IndexDdlOp,
+}
+
+/// #755: the index DDL operations.
+#[derive(Debug, Clone)]
+pub enum IndexDdlOp {
+    /// `CREATE ... INDEX` - declares the index.
+    Create(IndexDecl),
+    /// `DROP ... INDEX` - removes the index by its address.
+    Drop(IndexDecl),
+    /// `SHOW INDEXES <collection>` - lists the collection's indexes.
+    Show,
 }
 
 /// #754: the plan of a schema DDL statement.
@@ -279,7 +302,89 @@ pub fn lower(stmt: &Stmt, params: &HqlParams) -> Result<Lowered, HqlError> {
         Stmt::SetSchema(decl) => lower_set_schema(decl, params),
         Stmt::ClearSchema(collection) => Ok(schema_plan(collection, SchemaOp::Clear)),
         Stmt::ShowSchema(collection) => Ok(schema_plan(collection, SchemaOp::Show)),
+        Stmt::CreateIndex(decl) => lower_index_ddl(decl, true, params),
+        Stmt::DropIndex(decl) => lower_index_ddl(decl, false, params),
+        Stmt::ShowIndexes(collection) => Ok(index_ddl_plan(
+            collection,
+            IndexDdlOp::Show,
+        )),
     }
+}
+
+/// #755: the lowered form of an index DDL statement - no query.
+fn index_ddl_plan(collection: &str, op: IndexDdlOp) -> Lowered {
+    Lowered {
+        query: Query::new(collection),
+        point_read: None,
+        projection: ProjectionPlan {
+            all: true,
+            columns: Vec::new(),
+        },
+        command: Command::IndexDdl(IndexDdlPlan {
+            collection: collection.to_string(),
+            op,
+        }),
+    }
+}
+
+/// #755: lower an index DDL statement. The vector clause's metric and
+/// parameter members are validated and evaluated to constant literals here
+/// (the engine validates dim/metric on create too); the rest is the
+/// declaration itself.
+fn lower_index_ddl(
+    decl: &IndexDecl,
+    create: bool,
+    params: &HqlParams,
+) -> Result<Lowered, HqlError> {
+    if let Some(vector) = &decl.vector {
+        if !matches!(vector.metric.as_str(), "cosine" | "l2" | "inner_product") {
+            return Err(plan_error(&format!(
+                "unknown vector metric `{}` - the metrics are cosine, l2, inner_product",
+                vector.metric
+            )));
+        }
+        for member in &vector.params {
+            if !matches!(
+                member.name.as_str(),
+                "m" | "ef_construction" | "ef_search" | "binary_stage1"
+            ) {
+                return Err(plan_error(&format!(
+                    "unknown vector parameter `{}` - the parameters are m, ef_construction, ef_search, binary_stage1",
+                    member.name
+                )));
+            }
+            let value = lower_value(&member.value, params)?;
+            let ok = if member.name == "binary_stage1" {
+                matches!(value, Value::Bool(_))
+            } else {
+                matches!(value, Value::Int(n) if n >= 0)
+            };
+            if !ok {
+                return Err(plan_error(&format!(
+                    "the vector parameter `{}` is {}",
+                    member.name,
+                    if member.name == "binary_stage1" { "a bool" } else { "a non-negative integer" }
+                )));
+            }
+        }
+    }
+    // The evaluated literals ride the plan (the parser built them from
+    // parameters or expressions); the execution reads them back.
+    let mut resolved = decl.clone();
+    if let Some(vector) = &mut resolved.vector {
+        for member in &mut vector.params {
+            let value = lower_value(&member.value, params)?;
+            member.value = Expr::Literal(value);
+        }
+    }
+    Ok(index_ddl_plan(
+        &decl.collection,
+        if create {
+            IndexDdlOp::Create(resolved)
+        } else {
+            IndexDdlOp::Drop(resolved)
+        },
+    ))
 }
 
 /// #754: the lowered form of a schema DDL statement - no query.
