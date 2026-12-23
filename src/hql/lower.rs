@@ -68,6 +68,9 @@ pub enum Command {
     /// #755: an index DDL statement (`CREATE` / `DROP` / `SHOW INDEXES`) -
     /// a direct engine call.
     IndexDdl(IndexDdlPlan),
+    /// #757: `EXPLAIN <read statement>` - the inner statement's lowered
+    /// form, reported rather than executed.
+    Explain(Box<Lowered>),
 }
 
 /// #755: the plan of an index DDL statement.
@@ -308,6 +311,31 @@ pub fn lower(stmt: &Stmt, params: &HqlParams) -> Result<Lowered, HqlError> {
             collection,
             IndexDdlOp::Show,
         )),
+        Stmt::Explain(inner) => {
+            let lowered = lower(inner, params)?;
+            // Only a read statement has a plan to report (the parser already
+            // refuses the other statements; the belt keeps a future variant
+            // honest).
+            match &lowered.command {
+                Command::Query
+                | Command::Aggregate(_)
+                | Command::Join(_)
+                | Command::Match(_)
+                | Command::Near(_)
+                | Command::Hybrid(_) => {}
+                _ => {
+                    return Err(plan_error(
+                        "`EXPLAIN` explains a read statement only - a write, a DDL statement, a block or a transaction command is not explainable",
+                    ))
+                }
+            }
+            Ok(Lowered {
+                query: lowered.query.clone(),
+                point_read: lowered.point_read.clone(),
+                projection: lowered.projection.clone(),
+                command: Command::Explain(Box::new(lowered)),
+            })
+        }
     }
 }
 

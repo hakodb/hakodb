@@ -150,6 +150,22 @@ impl<'a> Parser<'a> {
 
     /// One statement.
     fn statement(&mut self) -> Result<Stmt, HqlError> {
+        // #757: `EXPLAIN <read statement>` - the plan report, never
+        // executed. The inner statement must be read-shaped.
+        if self.eat_keyword("EXPLAIN") {
+            let inner = self.statement()?;
+            return match inner {
+                Stmt::Select(_)
+                | Stmt::Join(_)
+                | Stmt::Traverse(_)
+                | Stmt::Match(_)
+                | Stmt::Near(_)
+                | Stmt::Hybrid(_) => Ok(Stmt::Explain(Box::new(inner))),
+                _ => Err(self.error(
+                    "`EXPLAIN` explains a read statement only - a write, a DDL statement, a block or a transaction command is not explainable",
+                )),
+            };
+        }
         if self.eat_keyword("SELECT") {
             return Ok(Stmt::Select(self.select()?));
         }
