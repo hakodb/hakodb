@@ -2178,8 +2178,12 @@ impl QueryPlanner {
                     continue;
                 }
                 if range_field == Some(idx_field.field.as_str()) {
+                    // #758: a raw `Between` on the range field must join the
+                    // matched bounds - leaving it out makes the walk the whole
+                    // Eq prefix while `composite_scan_filters_satisfied` still
+                    // reports the filter satisfied (every prefix row returned).
                     matched_ranges.extend(query.filters.iter().filter(|f| {
-                        f.field == idx_field.field && is_range(f)
+                        f.field == idx_field.field && (is_range(f) || is_between(f))
                     }));
                 }
                 break;
