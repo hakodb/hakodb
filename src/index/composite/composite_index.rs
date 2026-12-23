@@ -8,6 +8,9 @@ use crate::document::value::Value;
 use super::definition::CompositeIndexDefinition;
 use super::key_encoder::{encode_composite_key, CompositeKey, OrderKey};
 
+/// Encoded payload bytes of one composite key (#749).
+pub type KeyBytes = SmallVec<[u8; 32]>;
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CompositeIndex {
     pub definition: CompositeIndexDefinition,
@@ -144,6 +147,47 @@ impl CompositeIndex {
         self.tree.extend(new_entries);
         // The entries that were already there keep their document.
         self.doc_count += self.tree.len() - before;
+    }
+
+    /// Update one document's entry: skip the tree work (and the persist
+    /// log) when the encoded key is unchanged. Returns the old key to
+    /// delete from the log and the new key to insert there.
+    pub fn update_document(
+        &mut self,
+        doc_id: &str,
+        old: &HakoDoc,
+        new: &HakoDoc,
+    ) -> (Option<KeyBytes>, Option<KeyBytes>) {
+        let old_bytes = self.filter_passes(doc_id, old).then(|| {
+            self.document_values(doc_id, old)
+                .map(|values| encode_composite_key(&self.definition, &values, doc_id))
+        }).flatten();
+        let new_bytes = self.filter_passes(doc_id, new).then(|| {
+            self.document_values(doc_id, new)
+                .map(|values| encode_composite_key(&self.definition, &values, doc_id))
+        }).flatten();
+        if old_bytes == new_bytes {
+            return (None, None);
+        }
+        if let Some(bytes) = old_bytes.clone() {
+            if self
+                .tree
+                .remove(&CompositeKey::new(&self.definition, bytes))
+                .is_some()
+            {
+                self.doc_count -= 1;
+            }
+        }
+        if let Some(bytes) = new_bytes.clone() {
+            let added = self
+                .tree
+                .insert(CompositeKey::new(&self.definition, bytes), Arc::from(doc_id))
+                .is_none();
+            if added {
+                self.doc_count += 1;
+            }
+        }
+        (old_bytes, new_bytes)
     }
 
     pub fn remove_document(&mut self, doc_id: &str, doc: &HakoDoc) {
