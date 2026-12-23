@@ -60,6 +60,24 @@ fn too_many_groups(max_groups: usize) -> crate::error::HakoError {
     ))
 }
 
+/// #681: the flat aggregation's numeric fold of one field. A top-level field
+/// keeps the borrowed framing walk (no decode of the value into an owned
+/// `Value`, the measured hot path); a dotted path descends through
+/// `get_path` - the same rule the grouped fold uses. `dotted` is hoisted out
+/// of the per-row loop by the caller.
+#[inline]
+fn flat_numeric(view: &HakoDocView, field: &str, dotted: bool) -> Option<f64> {
+    if dotted {
+        return match view.get_path(field) {
+            Some(Value::Int(v)) => Some(v as f64),
+            Some(Value::Float(v)) => Some(v),
+            _ => None,
+        };
+    }
+    let (_, tag, data) = view.iter().find(|(k, _, _)| *k == field)?;
+    BorrowedValue { tag, data }.as_f64()
+}
+
 /// Parallel residual-lane chunks since process start (#399 P2): one increment
 /// per candidate chunk the workers filtered.
 static RESIDUAL_PARALLEL_RUNS: std::sync::atomic::AtomicUsize =
@@ -3265,6 +3283,12 @@ impl ParallelQueryExecutor {
                     }
                 })
                 .collect();
+            // #681: the dotted-path check is loop-invariant - hoist it out of
+            // the per-row fold so a top-level field pays nothing.
+            let dotted: Vec<bool> = thread_ops
+                .iter()
+                .map(|op| op.field().is_some_and(|f| f.contains('.')))
+                .collect();
             let mut partial_results: HashMap<&str, f64> = HashMap::new();
             let storage_engine = task.storage.as_ref().unwrap().read().unwrap();
 
@@ -3280,33 +3304,28 @@ impl ParallelQueryExecutor {
                                         *partial_results.entry("count").or_insert(0.0) += 1.0;
                                     }
                                     AggregateOp::Sum(field) | AggregateOp::Avg(field) => {
-                                        // IMPROVEMENT: Instead of failing if index is missing,
-                                        // we scan the document view for the field.
-                                        if let Some((_, tag, data)) = view.iter().find(|(k, _, _)| k == field) {
-                                            let borrowed = BorrowedValue { tag, data };
-                                            if let Some(num) = borrowed.as_f64() {
-                                                let key = op_keys[i].0.as_str();
-                                                *partial_results.entry(key).or_insert(0.0) += num;
-                                                if matches!(op, AggregateOp::Avg(_)) {
-                                                    *partial_results
-                                                        .entry(op_keys[i].1.as_str())
-                                                        .or_insert(0.0) += 1.0;
-                                                }
+                                        // #681: read the field the same way the grouped
+                                        // fold and the filters do - a dotted path descends
+                                        // into maps; a numeric-only value folds.
+                                        if let Some(num) = flat_numeric(&view, field, dotted[i]) {
+                                            let key = op_keys[i].0.as_str();
+                                            *partial_results.entry(key).or_insert(0.0) += num;
+                                            if matches!(op, AggregateOp::Avg(_)) {
+                                                *partial_results
+                                                    .entry(op_keys[i].1.as_str())
+                                                    .or_insert(0.0) += 1.0;
                                             }
                                         }
                                     }
                                     AggregateOp::Min(field) | AggregateOp::Max(field) => {
-                                        if let Some((_, tag, data)) = view.iter().find(|(k, _, _)| k == field) {
-                                            let borrowed = BorrowedValue { tag, data };
-                                            if let Some(num) = borrowed.as_f64() {
-                                                let is_min = matches!(op, AggregateOp::Min(_));
-                                                let key = op_keys[i].0.as_str();
-                                                let entry = partial_results.entry(key).or_insert(num);
-                                                if is_min {
-                                                    *entry = entry.min(num);
-                                                } else {
-                                                    *entry = entry.max(num);
-                                                }
+                                        if let Some(num) = flat_numeric(&view, field, dotted[i]) {
+                                            let is_min = matches!(op, AggregateOp::Min(_));
+                                            let key = op_keys[i].0.as_str();
+                                            let entry = partial_results.entry(key).or_insert(num);
+                                            if is_min {
+                                                *entry = entry.min(num);
+                                            } else {
+                                                *entry = entry.max(num);
                                             }
                                         }
                                     }

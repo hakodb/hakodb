@@ -670,18 +670,9 @@ fn lower_aggregate(
     }
     let mut columns = Vec::with_capacity(select.aggregates.len());
     for item in &select.aggregates {
-        // The engine's **flat** aggregation reads a top-level field only: a
-        // nested field would answer 0 - the wrong answer, not an error (the
-        // engine's own bug, #681). The grouped path reads the nested field.
-        if !grouped {
-            if let Some(field) = item.op.field() {
-                if field.contains('.') {
-                    return Err(plan_error(&format!(
-                        "the aggregate's field `{field}` must be a top-level field"
-                    )));
-                }
-            }
-        }
+        // #681: the flat aggregation now reads a nested field through
+        // `get_path` like the grouped fold, so a dotted path is no longer
+        // refused here (it used to be, while the engine answered 0).
         query.aggregations.push(item.op.clone());
         let key = item.op.result_key();
         let name = item.alias.clone().unwrap_or_else(|| key.clone());

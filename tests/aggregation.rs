@@ -7,6 +7,8 @@ mod aggregate_covering;
 mod aggregate_minmax;
 #[path = "suites/aggregation/count_distinct.rs"]
 mod count_distinct;
+#[path = "suites/aggregation/flat_nested_field.rs"]
+mod flat_nested_field;
 #[path = "suites/aggregation/aggregation_elem_match.rs"]
 mod aggregation_elem_match;
 #[path = "suites/aggregation/aggregation_numeric_string.rs"]
