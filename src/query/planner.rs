@@ -13,6 +13,20 @@ use std::ops::Bound; // Required for range definitions
 
 pub struct QueryPlanner;
 
+/// #748: the inclusive bounds of a raw `Operator::Between` filter (a direct
+/// `Filter` construction - `Query::where_filter` already desugars the
+/// builder path into `Gte` + `Lte`). `None` for any other filter or a
+/// malformed bounds value, so the fail-closed sweep keeps those.
+fn between_bounds(f: &Filter) -> Option<(&Value, &Value)> {
+    if f.op != Operator::Between {
+        return None;
+    }
+    match &f.value {
+        Value::Array(bounds) if bounds.len() == 2 => Some((&bounds[0], &bounds[1])),
+        _ => None,
+    }
+}
+
 /// #723: the resolved index hint - the secondary field, or the composite's
 /// definition id.
 #[derive(Debug, Clone)]
@@ -860,7 +874,8 @@ impl QueryPlanner {
                         && query.elem_match.is_empty()
                         && query.not_groups.is_empty()
                         && query.filters.iter().all(|f| f.field == first_order.field
-                            && matches!(f.op, Operator::Gt | Operator::Gte | Operator::Lt | Operator::Lte))
+                            && (matches!(f.op, Operator::Gt | Operator::Gte | Operator::Lt | Operator::Lte)
+                                || between_bounds(f).is_some()))
                     {
                         filters_empty = true;
                     }
@@ -1812,6 +1827,17 @@ impl QueryPlanner {
             if f.field != field || query.or_groups.iter().any(|g| g.iter().any(|x| x.field == field)) {
                 continue;
             }
+            // #748: a raw Between (direct Filter construction, not the
+            // builder's Gte+Lte desugar) is an inclusive range on its field.
+            if let Some((lo, hi)) = between_bounds(f) {
+                start = Bound::Included(IndexKey::from(
+                    crate::index::index_key::encode_scalar(lo),
+                ));
+                end = Bound::Included(IndexKey::from(
+                    crate::index::index_key::encode_scalar(hi),
+                ));
+                continue;
+            }
             let key = IndexKey::from(crate::index::index_key::encode_scalar(&f.value));
             match f.op {
                 Operator::Eq => {
@@ -1931,7 +1957,11 @@ impl QueryPlanner {
             // The order field must carry exactly one range/Eq filter so the
             // index range pins it; otherwise fall through to the old path.
             let of = query.filters.iter().find(|qf| qf.field == first_order.field)?;
-            if !matches!(of.op, Operator::Eq | Operator::Gt | Operator::Gte | Operator::Lt | Operator::Lte) { continue; }
+            if !matches!(of.op, Operator::Eq | Operator::Gt | Operator::Gte | Operator::Lt | Operator::Lte)
+                && between_bounds(of).is_none()
+            {
+                continue;
+            }
             // Direction: composite range scans ascending; matching ascending
             // order is satisfied, descending would need a reverse scan (not
             // yet supported for composite ranges) so leave order unsatisfied.
@@ -1971,6 +2001,27 @@ impl QueryPlanner {
         for f in &query.filters {
             if f.field != def.fields[0].field {
                 return None;
+            }
+            // #748: a raw Between on the leading field is an inclusive pair.
+            if let Some((lo, hi)) = between_bounds(f) {
+                if !matches!(
+                    lo,
+                    Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                        | Value::String(_) | Value::Binary(_) | Value::Timestamp(_)
+                        | Value::ServerTimestamp
+                ) || !matches!(
+                    hi,
+                    Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                        | Value::String(_) | Value::Binary(_) | Value::Timestamp(_)
+                        | Value::ServerTimestamp
+                ) {
+                    return None;
+                }
+                let lo_key = build_value_key(def, &[], lo)?;
+                let hi_key = build_value_key(def, &[], hi)?;
+                lower = Some(Bound::Included(lo_key));
+                upper = Some(Bound::Included(key_with_upper_sentinel(&hi_key)));
+                continue;
             }
             if !matches!(f.op, Operator::Gt | Operator::Gte | Operator::Lt | Operator::Lte) {
                 return None;
@@ -2046,7 +2097,8 @@ impl QueryPlanner {
                         | Operator::Lt
                         | Operator::Lte
                         | Operator::Ne
-                ) || matches!(&f.value, Value::Array(a) if a.len() == 1))
+                ) || matches!(&f.value, Value::Array(a) if a.len() == 1)
+                    || between_bounds(f).is_some())
         })
     }
 
@@ -2065,11 +2117,20 @@ impl QueryPlanner {
         let is_range = |f: &crate::query::filter::Filter| {
             matches!(f.op, Operator::Gt | Operator::Gte | Operator::Lt | Operator::Lte | Operator::Ne)
         };
+        // #748: a raw Between filter is two inclusive bounds on one field.
+        let is_between = |f: &crate::query::filter::Filter| between_bounds(f).is_some();
 
-        let range_filters: Vec<_> = query.filters.iter().filter(|f| is_range(f)).collect();
+        let range_filters: Vec<_> = query
+            .filters
+            .iter()
+            .filter(|f| is_range(f) || is_between(f))
+            .collect();
         if query.filters.is_empty()
             || range_filters.len() > 2
-            || !query.filters.iter().all(|f| is_point_lookup(f) || is_range(f))
+            || !query
+                .filters
+                .iter()
+                .all(|f| is_point_lookup(f) || is_range(f) || is_between(f))
         {
             return None;
         }
@@ -2144,6 +2205,22 @@ impl QueryPlanner {
                 vec![(Bound::Included(eq_prefix_key), Bound::Included(eq_prefix_end))]
             } else if matched_ranges.len() == 1 {
                 let f = matched_ranges[0];
+                // #748: a raw Between on the range field is an inclusive pair.
+                if let Some((lo, hi)) = between_bounds(f) {
+                    let lo_key = build_value_key(&idx.definition, &eq_prefix, lo)?;
+                    let hi_key = build_value_key(&idx.definition, &eq_prefix, hi)?;
+                    if range_desc {
+                        vec![(
+                            Bound::Included(hi_key),
+                            Bound::Included(key_with_upper_sentinel(&lo_key)),
+                        )]
+                    } else {
+                        vec![(
+                            Bound::Included(lo_key),
+                            Bound::Included(key_with_upper_sentinel(&hi_key)),
+                        )]
+                    }
+                } else {
                 let value_key = build_value_key(&idx.definition, &eq_prefix, &f.value)?;
                 let value_key_end = key_with_upper_sentinel(&value_key);
                 match (f.op, range_desc) {
@@ -2178,6 +2255,7 @@ impl QueryPlanner {
                         (Bound::Excluded(value_key_end), Bound::Included(eq_prefix_end)),
                     ],
                     _ => return None,
+                }
                 }
             } else {
                 // Two bounds on the same field: intersect lower and upper.
