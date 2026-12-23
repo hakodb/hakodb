@@ -62,6 +62,29 @@ pub enum Command {
     Commit,
     /// A `ROLLBACK` - the transaction's mutations are dropped.
     Rollback,
+    /// #754: a schema DDL statement (`SET` / `CLEAR` / `SHOW SCHEMA`) - a
+    /// direct engine call.
+    Schema(SchemaPlan),
+}
+
+/// #754: the plan of a schema DDL statement.
+#[derive(Debug, Clone)]
+pub struct SchemaPlan {
+    /// The collection the statement addresses.
+    pub collection: String,
+    /// What the statement does.
+    pub op: SchemaOp,
+}
+
+/// #754: the three schema DDL operations.
+#[derive(Debug, Clone)]
+pub enum SchemaOp {
+    /// `SET SCHEMA` - replaces the schema with this validated declaration.
+    Set(crate::schema::CollectionSchema),
+    /// `CLEAR SCHEMA` - removes the schema.
+    Clear,
+    /// `SHOW SCHEMA` - reads the declaration.
+    Show,
 }
 
 /// The plan of an aggregate command - the aggregate-only or the grouped one.
@@ -253,7 +276,74 @@ pub fn lower(stmt: &Stmt, params: &HqlParams) -> Result<Lowered, HqlError> {
         Stmt::Begin => Ok(transaction_command(Command::Begin)),
         Stmt::Commit => Ok(transaction_command(Command::Commit)),
         Stmt::Rollback => Ok(transaction_command(Command::Rollback)),
+        Stmt::SetSchema(decl) => lower_set_schema(decl, params),
+        Stmt::ClearSchema(collection) => Ok(schema_plan(collection, SchemaOp::Clear)),
+        Stmt::ShowSchema(collection) => Ok(schema_plan(collection, SchemaOp::Show)),
     }
+}
+
+/// #754: the lowered form of a schema DDL statement - no query.
+fn schema_plan(collection: &str, op: SchemaOp) -> Lowered {
+    Lowered {
+        query: Query::new(collection),
+        point_read: None,
+        projection: ProjectionPlan {
+            all: true,
+            columns: Vec::new(),
+        },
+        command: Command::Schema(SchemaPlan {
+            collection: collection.to_string(),
+            op,
+        }),
+    }
+}
+
+/// #754: lower a `SET SCHEMA` declaration into the engine's schema, with
+/// the kind and default validated here (the engine's `validate()` also
+/// runs in `set_schema`).
+fn lower_set_schema(
+    decl: &SchemaDeclaration,
+    params: &HqlParams,
+) -> Result<Lowered, HqlError> {
+    use crate::schema::{CollectionSchema, FieldKind, FieldRule};
+    let mut fields = Vec::with_capacity(decl.fields.len());
+    for field in &decl.fields {
+        let kind = match field.kind.as_str() {
+            "string" => FieldKind::String,
+            "int" => FieldKind::Int,
+            "float" => FieldKind::Float,
+            "bool" => FieldKind::Bool,
+            "null" => FieldKind::Null,
+            "array" => FieldKind::Array,
+            "map" => FieldKind::Map,
+            "bytes" => FieldKind::Bytes,
+            "timestamp" => FieldKind::Timestamp,
+            "any" => FieldKind::Any,
+            other => {
+                return Err(plan_error(&format!(
+                    "unknown field kind `{other}` for `{}`",
+                    field.name
+                )))
+            }
+        };
+        let mut rule = FieldRule::new(field.name.clone(), kind);
+        if field.required {
+            rule = rule.required();
+        }
+        if let Some(expr) = &field.default {
+            let value = lower_value(expr, params)?;
+            if !kind.matches(&value) {
+                return Err(plan_error(&format!(
+                    "the default for `{}` is not a {}",
+                    field.name,
+                    kind.name()
+                )));
+            }
+            rule = rule.with_default(value);
+        }
+        fields.push(rule);
+    }
+    Ok(schema_plan(&decl.collection, SchemaOp::Set(CollectionSchema::new(fields))))
 }
 
 /// The lowered form of a transaction command - no query, no output.

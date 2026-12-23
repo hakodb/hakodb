@@ -37,6 +37,36 @@ pub enum Stmt {
     Near(Near),
     /// A `HYBRID` command.
     Hybrid(Hybrid),
+    /// #754: `SET SCHEMA` - replaces the collection schema.
+    SetSchema(SchemaDeclaration),
+    /// #754: `CLEAR SCHEMA` - returns the collection to schemaless.
+    ClearSchema(String),
+    /// #754: `SHOW SCHEMA` - one row per declared field.
+    ShowSchema(String),
+}
+
+/// #754: a `SET SCHEMA <collection> FIELDS { ... }` declaration - one
+/// entry per field: its kind, `REQUIRED`, and an optional default
+/// expression (a constant, evaluated at lowering).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchemaDeclaration {
+    /// The collection to declare.
+    pub collection: String,
+    /// The declared fields, in the declaration's order.
+    pub fields: Vec<SchemaFieldDecl>,
+}
+
+/// #754: one declared field of a `SET SCHEMA` declaration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchemaFieldDecl {
+    /// The top-level field name.
+    pub name: String,
+    /// The bare kind word (`string|int|float|bool|null|array|map|bytes|timestamp|any`).
+    pub kind: String,
+    /// The `REQUIRED` modifier.
+    pub required: bool,
+    /// The `DEFAULT <literal>` expression - a constant, evaluated at lowering.
+    pub default: Option<Expr>,
 }
 
 /// A `JOIN` command - the engine's keyed join.

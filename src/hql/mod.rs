@@ -42,6 +42,9 @@
 //! DELETE FROM <collection> [WHERE <boolean>]
 //! BATCH; <statement>; ...; END;
 //! BEGIN [TRANSACTION] | COMMIT | ROLLBACK
+//! SET SCHEMA <collection> FIELDS { <field>: <kind> [REQUIRED] [DEFAULT <literal>], ... }
+//! CLEAR SCHEMA <collection>
+//! SHOW SCHEMA <collection>
 //! ```
 //!
 //! # The rules
@@ -158,6 +161,15 @@
 //!   automatic retry - the caller retries the whole script. The
 //!   transaction state lives between the statements of **one** script (or
 //!   of one **session**, `Hako::hql_session`, across the calls).
+//! * the **schema DDL is the engine's optional schema** (#754): `SET SCHEMA`
+//!   replaces the declaration (`Hako::set_schema`; kinds are the bare wire
+//!   names `string int float bool null array map bytes timestamp any`,
+//!   `REQUIRED` and `DEFAULT <literal>` per field, empty `FIELDS {}` is a
+//!   parse error), `CLEAR SCHEMA` removes it (`Hako::clear_schema`), `SHOW
+//!   SCHEMA` answers one row per field (`field`, `kind`, `required`, and
+//!   `default` when set; zero rows when schemaless). `SET`/`CLEAR` answer
+//!   `{collection, fields}`; the DDL applies immediately (not transactional)
+//!   and a `BATCH` block refuses it.
 //!
 //! # The example
 //!
@@ -196,13 +208,14 @@ use lower::{last_segment, plan_error};
 pub use ast::{
     AggregateItem, ArithOp, Assignment, Batch, BoolExpr, CollectionPath, CompareOp, CursorBound,
     Delete, Direction, Expr, Hybrid, Insert, Match, Near, ObjectMember, OrderItem, Predicate,
-    Projection, Select, SelectItem, Stmt, Traverse, Update, Upsert, VectorQuery, WriteRow,
+    Projection, SchemaDeclaration, SchemaFieldDecl, Select, SelectItem, Stmt, Traverse, Update,
+    Upsert, VectorQuery, WriteRow,
 };
 pub use eval::HavingPlan;
 pub use lower::{
     lower, AggregateColumn, AggregatePlan, BatchPlan, Column, Command, DeletePlan, HybridPlan,
-    InsertPlan, JoinPlan, Lowered, MatchPlan, NearPlan, PointRead, ProjectionPlan, UpdatePlan,
-    UpsertPlan, WriteRowPlan,
+    InsertPlan, JoinPlan, Lowered, MatchPlan, NearPlan, PointRead, ProjectionPlan, SchemaOp,
+    SchemaPlan, UpdatePlan, UpsertPlan, WriteRowPlan,
 };
 pub use parser::parse;
 
@@ -1139,10 +1152,70 @@ pub(crate) fn execute_script(
             Command::Batch(plan) => {
                 rows.extend(db.batch_rows(plan, tx.as_mut())?);
             }
+            // #754: schema DDL applies immediately (not transactional) - the
+            // engine's own calls; the rows echo the resulting state.
+            Command::Schema(plan) => {
+                rows.extend(schema_ddl_rows(db, plan)?);
+            }
             _ => rows.extend(db.hql_rows(&lowered, params, tx.as_mut())?),
         }
     }
     Ok(rows)
+}
+
+/// #754: the rows of a schema DDL statement - the engine's own calls. `SET`
+/// and `CLEAR` echo `{collection, fields}`; `SHOW` answers one row per
+/// declared field `{field, kind, required, [default]}`, none when schemaless.
+fn schema_ddl_rows(db: &Hako, plan: &SchemaPlan) -> Result<Vec<HqlRow>, HqlError> {
+    match &plan.op {
+        SchemaOp::Set(schema) => {
+            db.set_schema(&plan.collection, schema.clone())?;
+            let fields = db
+                .schema(&plan.collection)
+                .map(|s| s.fields.len())
+                .unwrap_or(0);
+            Ok(vec![HqlRow {
+                id: String::new(),
+                fields: vec![
+                    ("collection".to_string(), Value::String(plan.collection.clone())),
+                    ("fields".to_string(), Value::Int(fields as i64)),
+                ],
+            }])
+        }
+        SchemaOp::Clear => {
+            db.clear_schema(&plan.collection)?;
+            Ok(vec![HqlRow {
+                id: String::new(),
+                fields: vec![
+                    ("collection".to_string(), Value::String(plan.collection.clone())),
+                    ("fields".to_string(), Value::Int(0)),
+                ],
+            }])
+        }
+        SchemaOp::Show => {
+            let Some(schema) = db.schema(&plan.collection) else {
+                return Ok(Vec::new());
+            };
+            Ok(schema
+                .fields
+                .iter()
+                .map(|rule| {
+                    let mut fields = vec![
+                        ("field".to_string(), Value::String(rule.name.clone())),
+                        ("kind".to_string(), Value::String(rule.kind.name().to_string())),
+                        ("required".to_string(), Value::Bool(rule.required)),
+                    ];
+                    if let Some(default) = &rule.default {
+                        fields.push(("default".to_string(), default.clone()));
+                    }
+                    HqlRow {
+                        id: String::new(),
+                        fields,
+                    }
+                })
+                .collect())
+        }
+    }
 }
 
 /// The RRF constant of the hybrid fusion - the engine's default.
