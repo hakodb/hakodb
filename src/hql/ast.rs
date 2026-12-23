@@ -3,7 +3,7 @@
 //! A plain data tree: the lowering is the only place that knows the engine.
 
 use crate::document::value::Value;
-use crate::query::query::AggregateOp;
+use crate::query::query::{AggregateOp, IndexHint};
 
 /// One statement of an HQL script.
 #[derive(Debug, Clone, PartialEq)]
@@ -271,6 +271,8 @@ pub struct Select {
     pub offset: Option<usize>,
     /// The cursor bounds.
     pub cursor: Vec<CursorBound>,
+    /// #753: the index hint (`USE INDEX` / `REQUIRE INDEX`).
+    pub index_hint: Option<IndexHint>,
 }
 
 /// One aggregate column - `COUNT(*)`, `SUM(x)`.

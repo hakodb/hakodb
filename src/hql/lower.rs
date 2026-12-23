@@ -469,7 +469,15 @@ fn lower_select(select: &Select, params: &HqlParams) -> Result<Lowered, HqlError
                 "a point read cannot carry a cursor - it reads one document",
             ));
         }
+        if select.index_hint.is_some() {
+            return Err(plan_error(
+                "a point read cannot carry an index hint - it reads one document",
+            ));
+        }
     }
+    // #753: the index hint rides the query (the builder's use_index /
+    // require_index; the engine checks it on the query and aggregate paths).
+    query.index_hint = select.index_hint.clone();
     if let Some(filter) = &select.filter {
         lower_bool(filter, params, &mut query)?;
     }

@@ -7,7 +7,7 @@
 use super::ast::*;
 use super::lexer::{lex, Tok, Token};
 use super::HqlError;
-use crate::query::query::AggregateOp;
+use crate::query::query::{AggregateOp, HintMode, IndexHint};
 
 /// The closed function set (the study §13) - a name outside it is a parse
 /// error, never a runtime error.
@@ -216,6 +216,7 @@ impl<'a> Parser<'a> {
         let mut filter = None;
         let mut group_by = Vec::new();
         let mut having = None;
+        let mut index_hint = None;
         loop {
             if filter.is_none() && self.eat_keyword("WHERE") {
                 filter = Some(self.boolean()?);
@@ -228,6 +229,25 @@ impl<'a> Parser<'a> {
             }
             if having.is_none() && self.eat_keyword("HAVING") {
                 having = Some(self.boolean()?);
+                continue;
+            }
+            // #753: the index hint clause - `USE INDEX` is a preference,
+            // `REQUIRE INDEX` fails closed (the builder's `use_index` /
+            // `require_index`).
+            if index_hint.is_none()
+                && (self.at_keyword("USE") || self.at_keyword("REQUIRE"))
+            {
+                let mode = if self.eat_keyword("USE") {
+                    HintMode::Prefer
+                } else {
+                    self.expect_keyword("REQUIRE")?;
+                    HintMode::Require
+                };
+                self.expect_keyword("INDEX")?;
+                index_hint = Some(IndexHint {
+                    index: self.index_hint_name()?,
+                    mode,
+                });
                 continue;
             }
             break;
@@ -265,7 +285,26 @@ impl<'a> Parser<'a> {
             limit,
             offset,
             cursor,
+            index_hint,
         })
+    }
+
+    /// The index name of a hint: a field path, or the composite's fields
+    /// joined with `,` (the spelling `Query::use_index` takes).
+    fn index_hint_name(&mut self) -> Result<String, HqlError> {
+        let first = self.path()?;
+        if !self.eat_sym(",") {
+            return Ok(first);
+        }
+        let mut name = first;
+        loop {
+            name.push(',');
+            name.push_str(&self.path()?);
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        Ok(name)
     }
 
     /// A `JOIN` command - the engine's keyed join.
@@ -771,12 +810,27 @@ impl<'a> Parser<'a> {
         self.pos += 1;
         self.expect_sym("(")?;
         let op = if name == "count" {
-            // The engine's count is the **row** count - `COUNT(field)` (the
-            // non-null count) is not a shape the engine has.
-            if !self.eat_sym("*") {
+            // #753: `COUNT(DISTINCT field)` is the engine's distinct count
+            // (`AggregateOp::CountDistinct`).
+            if self.eat_keyword("DISTINCT") {
+                if self.eat_sym("*") {
+                    return Err(self.error("`COUNT(DISTINCT *)` is not supported - name the field"));
+                }
+                if matches!(self.peek(), Tok::Sym(")")) {
+                    return Err(self.error("`COUNT(DISTINCT field)` needs a field"));
+                }
+                let field = self.path()?;
+                if matches!(self.peek(), Tok::Sym("(")) {
+                    return Err(self.error("a nested aggregate is not supported"));
+                }
+                AggregateOp::CountDistinct(field)
+            } else if self.eat_sym("*") {
+                AggregateOp::Count
+            } else {
+                // The engine's count is the **row** count - `COUNT(field)`
+                // (the non-null count) is not a shape the engine has.
                 return Err(self.error("the engine's `COUNT` counts the rows - `COUNT(*)`"));
             }
-            AggregateOp::Count
         } else {
             let field = self.path()?;
             match name.as_str() {
