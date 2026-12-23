@@ -439,3 +439,171 @@ fn the_malformed_timestamp_is_a_runtime_error() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ------------------------------------------- #756 COALESCE / IFNULL / CASE
+
+#[test]
+fn coalesce_and_ifnull_default_absent_values() {
+    let (db, dir) = fixture("coalesce");
+    let mut dave = HakoDoc::default();
+    dave.insert("name", Value::String("dave".into()));
+    dave.insert("city", Value::Null);
+    db.put_owned("users", "u4", dave).expect("put");
+    let rows = db
+        .hql(
+            "SELECT name, COALESCE(profile.city, city, 'unknown') AS where, IFNULL(profile.city, 'none') AS ifn FROM users",
+            &HqlParams::new(),
+        )
+        .expect("hql");
+    let row = |id: &str| -> &HqlRow { rows.iter().find(|r| r.id == id).expect("row") };
+    // u1 has a profile: the first present argument wins.
+    assert_eq!(column(row("u1"), "where"), Some(Value::String("paris".into())));
+    // u2 has no profile: `profile.city` is absent, `city` is present.
+    assert_eq!(column(row("u2"), "where"), Some(Value::String("rome".into())));
+    assert_eq!(column(row("u2"), "ifn"), Some(Value::String("none".into())));
+    // u4 carries a stored NULL: it is a PRESENT value and is returned as-is.
+    assert_eq!(column(row("u4"), "where"), Some(Value::Null));
+    assert_eq!(column(row("u4"), "ifn"), Some(Value::String("none".into())));
+    // All absent: the column is absent.
+    let mut eve = HakoDoc::default();
+    eve.insert("name", Value::String("eve".into()));
+    db.put_owned("users", "u5", eve).expect("put");
+    let rows = db
+        .hql(
+            "SELECT COALESCE(profile.city, missing.field) AS nothing, IFNULL(profile.city, missing.field) AS nothing2 FROM users",
+            &HqlParams::new(),
+        )
+        .expect("hql");
+    let eve = rows.iter().find(|r| r.id == "u5").expect("eve");
+    assert_eq!(column(eve, "nothing"), None);
+    assert_eq!(column(eve, "nothing2"), None);
+    // The engine's projection carried every path the expressions read.
+    let lowered = lower_one(
+        "SELECT COALESCE(profile.city, city) AS where FROM users",
+        &HqlParams::new(),
+    );
+    assert!(lowered.query.projection.contains(&"profile.city".to_string()));
+    assert!(lowered.query.projection.contains(&"city".to_string()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn coalesce_and_ifnull_arity_is_a_parse_error() {
+    let (db, dir) = fixture("coalesce-arity");
+    assert!(matches!(
+        error_of(&db, "SELECT COALESCE(age) AS x FROM users", &HqlParams::new()),
+        HqlError::Parse { .. }
+    ));
+    assert!(matches!(
+        error_of(&db, "SELECT IFNULL(age) AS x FROM users", &HqlParams::new()),
+        HqlError::Parse { .. }
+    ));
+    assert!(matches!(
+        error_of(&db, "SELECT IFNULL(age, 1, 2) AS x FROM users", &HqlParams::new()),
+        HqlError::Parse { .. }
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn case_when_shapes_the_projection_with_short_circuit() {
+    let (db, dir) = fixture("case");
+    let mut dave = HakoDoc::default();
+    dave.insert("name", Value::String("dave".into()));
+    dave.insert("city", Value::Null);
+    db.put_owned("users", "u4", dave).expect("put");
+    let rows = db
+        .hql(
+            "SELECT name, CASE WHEN age >= 30 THEN 'senior' WHEN age >= 25 THEN 'mid' ELSE 'other' END AS tier FROM users",
+            &HqlParams::new(),
+        )
+        .expect("hql");
+    let row = |id: &str| -> &HqlRow { rows.iter().find(|r| r.id == id).expect("row") };
+    assert_eq!(column(row("u1"), "tier"), Some(Value::String("senior".into())));
+    assert_eq!(column(row("u2"), "tier"), Some(Value::String("mid".into())));
+    // u1 scores 10.5 (Float(Int?)): the first matching WHEN wins.
+    // u3 is 35 -> senior; u4 lacks `age`: every condition is UNKNOWN/False,
+    // so ELSE applies.
+    assert_eq!(column(row("u4"), "tier"), Some(Value::String("other".into())));
+
+    // No ELSE and no match -> absent column.
+    let ancient_rows = db
+        .hql(
+            "SELECT name, CASE WHEN age >= 100 THEN 'old' END AS ancient FROM users",
+            &HqlParams::new(),
+        )
+        .expect("hql");
+    let ancient = ancient_rows.iter().find(|r| r.id == "u1").expect("u1");
+    assert_eq!(column(ancient, "ancient"), None);
+
+    // Short-circuit: the untaken branch holds a would-be runtime error
+    // (1 / 0); the taken branch evaluates cleanly.
+    let safe_rows = db
+        .hql(
+            "SELECT name, CASE WHEN name EXISTS THEN 'ok' ELSE 1 / 0 END AS safe FROM users",
+            &HqlParams::new(),
+        )
+        .expect("hql");
+    let safe = safe_rows.iter().find(|r| r.id == "u1").expect("u1");
+    assert_eq!(column(safe, "safe"), Some(Value::String("ok".into())));
+
+    // A stored NULL in the condition is a present value compared normally.
+    let city_rows = db
+        .hql(
+            "SELECT name, CASE WHEN city IS NULL THEN 'null-city' WHEN city EXISTS THEN 'has' END AS has_city FROM users",
+            &HqlParams::new(),
+        )
+        .expect("hql");
+    let city_row = |id: &str| -> &HqlRow { city_rows.iter().find(|r| r.id == id).expect("city row") };
+    assert_eq!(column(city_row("u4"), "has_city"), Some(Value::String("null-city".into())));
+    assert_eq!(column(city_row("u1"), "has_city"), Some(Value::String("has".into())));
+
+    // The lowered projection carries every path the CASE reads (cond + arms).
+    let lowered = lower_one(
+        "SELECT CASE WHEN age > 1 THEN city ELSE name END AS x FROM users",
+        &HqlParams::new(),
+    );
+    for path in ["age", "city", "name"] {
+        assert!(lowered.query.projection.contains(&path.to_string()), "{path}: {:?}", lowered.query.projection);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn case_is_refused_outside_projections() {
+    let (db, dir) = fixture("case-refuse");
+    // Inside a WHERE value: the filter values are constants.
+    let error = error_of(
+        &db,
+        "SELECT name FROM users WHERE age = (CASE WHEN age > 1 THEN 1 ELSE 2 END)",
+        &HqlParams::new(),
+    );
+    assert!(
+        matches!(error, HqlError::Plan { .. }),
+        "a CASE in a filter value must be a plan error: {error:?}"
+    );
+    // Inside a DISTINCT key.
+    let error = error_of(
+        &db,
+        "SELECT DISTINCT CASE WHEN age > 1 THEN city ELSE name END AS x FROM users",
+        &HqlParams::new(),
+    );
+    assert!(
+        matches!(error, HqlError::Plan { .. }),
+        "a CASE in a DISTINCT key must be a plan error: {error:?}"
+    );
+    // Inside an aggregate argument - the parser refuses it (the aggregate
+    // argument must be a field path).
+    let error = error_of(
+        &db,
+        "SELECT SUM(CASE WHEN age > 1 THEN 1 ELSE 0 END) FROM users",
+        &HqlParams::new(),
+    );
+    assert!(matches!(error, HqlError::Parse { .. } | HqlError::Plan { .. }), "{error:?}");
+    // A CASE without WHEN is a parse error.
+    assert!(matches!(
+        error_of(&db, "SELECT CASE age WHEN 1 THEN 'a' END AS x FROM users", &HqlParams::new()),
+        HqlError::Parse { .. }
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}

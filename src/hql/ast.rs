@@ -441,6 +441,15 @@ pub enum Expr {
         /// The arguments.
         args: Vec<Expr>,
     },
+    /// #756: `CASE WHEN <cond> THEN <expr> [WHEN ...] [ELSE <expr>] END` -
+    /// the conditional projection; the first true branch wins, no match
+    /// without `ELSE` is absent, and only the taken branch evaluates.
+    Case {
+        /// The `WHEN <cond> THEN <expr>` arms, in order.
+        arms: Vec<(BoolExpr, Expr)>,
+        /// The `ELSE <expr>` branch, when present.
+        else_expr: Option<Box<Expr>>,
+    },
 }
 
 /// An arithmetic operator - the study §12.4.

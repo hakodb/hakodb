@@ -1502,6 +1502,11 @@ fn compare_op(op: CompareOp) -> Operator {
 /// read a field - a field reference here is a plan error. An expression
 /// over the constants is evaluated here, at plan time.
 fn lower_value(expr: &Expr, params: &HqlParams) -> Result<Value, HqlError> {
+    if matches!(expr, Expr::Case { .. }) {
+        return Err(plan_error(
+            "`CASE` is a projection expression - it cannot be a filter value",
+        ));
+    }
     if contains_path(expr) {
         return Err(plan_error("a field path cannot be a value here"));
     }
@@ -1574,7 +1579,46 @@ fn collect_paths(expr: &Expr, out: &mut Vec<String>) {
                 collect_paths(arg, out);
             }
         }
+        Expr::Case { arms, else_expr } => {
+            for (condition, value) in arms {
+                collect_condition_paths(condition, out);
+                collect_paths(value, out);
+            }
+            if let Some(else_expr) = else_expr {
+                collect_paths(else_expr, out);
+            }
+        }
         Expr::Literal(_) | Expr::Param(_) => {}
+    }
+}
+
+/// The paths a `CASE WHEN` condition reads.
+fn collect_condition_paths(expr: &BoolExpr, out: &mut Vec<String>) {
+    match expr {
+        BoolExpr::And(lhs, rhs) | BoolExpr::Or(lhs, rhs) => {
+            collect_condition_paths(lhs, out);
+            collect_condition_paths(rhs, out);
+        }
+        BoolExpr::Not(inner) => collect_condition_paths(inner, out),
+        BoolExpr::Predicate(predicate) => {
+            let mut add = |path: &String| {
+                if !out.contains(path) {
+                    out.push(path.clone());
+                }
+            };
+            match predicate {
+                Predicate::Compare { path, .. }
+                | Predicate::In { path, .. }
+                | Predicate::Between { path, .. }
+                | Predicate::Like { path, .. }
+                | Predicate::Exists { path }
+                | Predicate::IsNull { path, .. }
+                | Predicate::ElemMatch { path, .. }
+                | Predicate::ArrayAnyOf { path, .. }
+                | Predicate::ArrayAllOf { path, .. }
+                | Predicate::ArrayAll { path, .. } => add(path),
+            }
+        }
     }
 }
 
@@ -1585,6 +1629,8 @@ fn contains_path(expr: &Expr) -> bool {
         Expr::Neg(inner) => contains_path(inner),
         Expr::Binary { lhs, rhs, .. } => contains_path(lhs) || contains_path(rhs),
         Expr::Call { args, .. } => args.iter().any(contains_path),
+        // A `CASE` is a projection expression - it is never a filter value.
+        Expr::Case { .. } => true,
         Expr::Literal(_) | Expr::Param(_) => false,
     }
 }
@@ -1607,9 +1653,57 @@ fn check_params(expr: &Expr, params: &HqlParams) -> Result<(), HqlError> {
                 check_params(arg, params)?;
             }
         }
+        Expr::Case { arms, else_expr } => {
+            for (condition, value) in arms {
+                check_params_condition(condition, params)?;
+                check_params(value, params)?;
+            }
+            if let Some(else_expr) = else_expr {
+                check_params(else_expr, params)?;
+            }
+        }
         Expr::Path(_) | Expr::Literal(_) => {}
     }
     Ok(())
+}
+
+/// Every parameter of a `CASE WHEN` condition must be bound.
+fn check_params_condition(expr: &BoolExpr, params: &HqlParams) -> Result<(), HqlError> {
+    match expr {
+        BoolExpr::And(lhs, rhs) | BoolExpr::Or(lhs, rhs) => {
+            check_params_condition(lhs, params)?;
+            check_params_condition(rhs, params)
+        }
+        BoolExpr::Not(inner) => check_params_condition(inner, params),
+        BoolExpr::Predicate(predicate) => match predicate {
+            Predicate::Compare { value, .. } => check_params(value, params),
+            Predicate::In { values, .. }
+            | Predicate::ArrayAnyOf { values, .. }
+            | Predicate::ArrayAllOf { values, .. } => {
+                for value in values {
+                    check_params(value, params)?;
+                }
+                Ok(())
+            }
+            Predicate::Between { lo, hi, .. } => {
+                check_params(lo, params)?;
+                check_params(hi, params)
+            }
+            Predicate::Like { pattern, .. } | Predicate::ArrayAll { value: pattern, .. } => {
+                check_params(pattern, params)
+            }
+            Predicate::Exists { .. } | Predicate::IsNull { .. } => Ok(()),
+            Predicate::ElemMatch { filters, .. } => {
+                for filter in filters {
+                    check_params_condition(
+                        &BoolExpr::Predicate(filter.clone()),
+                        params,
+                    )?;
+                }
+                Ok(())
+            }
+        },
+    }
 }
 
 /// The message of an error.
