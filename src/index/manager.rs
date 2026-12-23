@@ -303,6 +303,97 @@ impl IndexManager {
     /// resolves from the key, "_time" from the metadata). The graph
     /// traverse edges stay: they are not postings (the traverse index
     /// has its own lifecycle).
+    /// Update one document's postings from `old` to `new`: a field/family
+    /// whose value (or encoded key) is unchanged is left alone, instead of
+    /// removing and re-inserting every posting of the document. Returns the
+    /// composite log ops `(index_id, key_bytes, is_insert)` for the entries
+    /// that actually changed.
+    pub fn update_document(
+        &mut self,
+        collection: &str,
+        doc_id: &str,
+        old: &HakoDoc,
+        new: &HakoDoc,
+    ) -> Vec<(u32, crate::index::composite::composite_index::KeyBytes, bool)> {
+        let log = self.composite.update_document(collection, doc_id, old, new);
+
+        if let Some(fields) = self.fts.get_mut(collection) {
+            for (field_name, index) in fields.iter_mut() {
+                let old_text = match old.get(field_name) {
+                    Some(Value::String(text)) => Some(text.as_str()),
+                    _ => None,
+                };
+                let new_text = match new.get(field_name) {
+                    Some(Value::String(text)) => Some(text.as_str()),
+                    _ => None,
+                };
+                if old_text == new_text {
+                    continue;
+                }
+                if let Some(text) = old_text {
+                    index.remove(text, doc_id);
+                }
+                if let Some(text) = new_text {
+                    index.insert(text, doc_id.to_string());
+                }
+            }
+        }
+
+        if let Some(sec_map) = self.secondary.get_mut(collection) {
+            let id_shared: Arc<str> = Arc::from(doc_id);
+            let mut old_enc = Vec::new();
+            let mut new_enc = Vec::new();
+            for (field_name, index) in sec_map.iter_mut() {
+                old_enc.clear();
+                new_enc.clear();
+                let field = field_name.as_str();
+                let old_has = Self::encode_index_field(old, doc_id, field, &mut old_enc);
+                let new_has = Self::encode_index_field(new, doc_id, field, &mut new_enc);
+                if old_has == new_has && (!old_has || old_enc == new_enc) {
+                    continue;
+                }
+                if old_has {
+                    index.remove(&old_enc, doc_id);
+                }
+                if new_has {
+                    index.insert_borrowed(&new_enc, id_shared.clone());
+                }
+            }
+        }
+
+        if let Some(graphs) = self.hnsw.get_mut(collection) {
+            for (field_name, graph) in graphs.iter_mut() {
+                if old.get(field_name) == new.get(field_name) {
+                    continue;
+                }
+                if let Some(Value::Binary(b)) = new.get(field_name) {
+                    if let Ok(v) = decode_f32s(b) {
+                        graph.upsert(doc_id, v);
+                    }
+                }
+            }
+        }
+        self.traverse.index_doc(collection, doc_id, new);
+        log
+    }
+
+    /// Encode one indexed field value the way `index_document` does.
+    /// Returns false when the doc does not carry the field.
+    fn encode_index_field(doc: &HakoDoc, doc_id: &str, field: &str, out: &mut Vec<u8>) -> bool {
+        if field == "id" {
+            crate::index::index_key::encode_str_scalar_into(doc_id, out);
+            true
+        } else if field == "_time" {
+            crate::index::index_key::encode_scalar_into(&Value::Int(doc._time), out);
+            true
+        } else if let Some(val) = doc.get(field) {
+            crate::index::index_key::encode_scalar_into(val, out);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn unindex_document(&mut self, collection: &str, doc_id: &str, old: &HakoDoc) {
         self.composite.remove_document(collection, doc_id, old);
 

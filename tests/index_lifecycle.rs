@@ -30,3 +30,6 @@ mod secondary_missing_field;
 #[path = "suites/index_lifecycle/selectivity.rs"]
 mod selectivity;
 
+
+#[path = "suites/index_lifecycle/incremental_update.rs"]
+mod incremental_update;

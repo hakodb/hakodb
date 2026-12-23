@@ -1260,6 +1260,12 @@ pub struct Hako {
     /// composite defs change (create / drop_collection / restore), so the
     /// per-batch read stays uncontended.
     gate_cache: RwLock<HashMap<String, Arc<Vec<GateDef>>>>,
+    /// #749: cached set of indexed fields per collection (the secondary,
+    /// FTS, composite and vector families), beside `gate_cache` for the
+    /// same reason: the Patch write path must not take `indexes.read()`
+    /// (it queues behind the index worker's write lock). Cleared whenever
+    /// an index definition is created, dropped or restored.
+    indexed_fields_cache: RwLock<HashMap<String, Arc<HashSet<String>>>>,
     /// Optional per-collection schemas (hakodb#71/F8). Empty by default;
     /// `schema_enabled` is the lock-free gate so schemaless deployments pay
     /// no RwLock on the write path. Persisted to `_indices/schemas.json`
@@ -1607,38 +1613,64 @@ impl Hako {
                                         blob_mgr.as_deref(),
                                     );
                                     let doc_ref: &HakoDoc = resolved.as_ref().unwrap_or(doc);
-                                    // ponytail (#438): an overwritten doc's PREVIOUS
-                                    // state leaves the index first - the secondary,
-                                    // composite and FTS postings of the old values
-                                    // must go, or the index-only paths (the count)
-                                    // answer from a stale posting.
-                                    if has_postings {
-                                        if let Some(old_bytes) = &put.old {
-                                            if let Some(old) = HakoDoc::decode(old_bytes) {
-                                                IndexingService::apply_unput(&mut mgr, &collection, id, &old);
-                                                for idx in mgr.indexes_for_collection(&collection) {
-                                                    // The log must mirror the tree.
-                                                    if !idx.definition.filter_passes(id, &old) {
-                                                        continue;
-                                                    }
-                                                    if let Some(vals) = idx.document_values(id, &old) {
-                                                        let key_bytes = crate::index::composite::key_encoder::encode_composite_key(&idx.definition, &vals, id);
-                                                        let _ = persist.delete(idx.definition.id, key_bytes.to_vec(), id.to_string());
-                                                    }
+                                    // #749: an overwrite updates only the postings whose
+                                    // value changed (unchanged keys are neither rewritten
+                                    // nor logged). Decode/absent old keeps the full
+                                    // unput+put below.
+                                    let updated = if has_postings {
+                                        put.old.as_ref().and_then(|old_bytes| {
+                                            HakoDoc::decode(old_bytes).map(|old| {
+                                                mgr.update_document(&collection, id, &old, doc_ref)
+                                            })
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    match updated {
+                                        Some(log_ops) => {
+                                            for (index_id, bytes, is_insert) in log_ops {
+                                                if is_insert {
+                                                    let _ = persist.insert(index_id, bytes.to_vec(), id.to_string());
+                                                } else {
+                                                    let _ = persist.delete(index_id, bytes.to_vec(), id.to_string());
                                                 }
                                             }
                                         }
-                                    }
-                                    IndexingService::apply_put(&mut mgr, &collection, id, doc_ref);
-                                    for idx in mgr.indexes_for_collection(&collection) {
-                                        // Filtered defs only log/serve matching docs
-                                        // (hakodb#71) — the log must mirror the tree.
-                                        if !idx.definition.filter_passes(id, doc_ref) {
-                                            continue;
-                                        }
-                                        if let Some(vals) = idx.document_values(id, doc_ref) {
-                                            let key_bytes = crate::index::composite::key_encoder::encode_composite_key(&idx.definition, &vals, id);
-                                            let _ = persist.insert(idx.definition.id, key_bytes.to_vec(), id.to_string());
+                                        None => {
+                                            // ponytail (#438): an overwritten doc's PREVIOUS
+                                            // state leaves the index first - the secondary,
+                                            // composite and FTS postings of the old values
+                                            // must go, or the index-only paths (the count)
+                                            // answer from a stale posting.
+                                            if has_postings {
+                                                if let Some(old_bytes) = &put.old {
+                                                    if let Some(old) = HakoDoc::decode(old_bytes) {
+                                                        IndexingService::apply_unput(&mut mgr, &collection, id, &old);
+                                                        for idx in mgr.indexes_for_collection(&collection) {
+                                                            // The log must mirror the tree.
+                                                            if !idx.definition.filter_passes(id, &old) {
+                                                                continue;
+                                                            }
+                                                            if let Some(vals) = idx.document_values(id, &old) {
+                                                                let key_bytes = crate::index::composite::key_encoder::encode_composite_key(&idx.definition, &vals, id);
+                                                                let _ = persist.delete(idx.definition.id, key_bytes.to_vec(), id.to_string());
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            IndexingService::apply_put(&mut mgr, &collection, id, doc_ref);
+                                            for idx in mgr.indexes_for_collection(&collection) {
+                                                // Filtered defs only log/serve matching docs
+                                                // (hakodb#71) - the log must mirror the tree.
+                                                if !idx.definition.filter_passes(id, doc_ref) {
+                                                    continue;
+                                                }
+                                                if let Some(vals) = idx.document_values(id, doc_ref) {
+                                                    let key_bytes = crate::index::composite::key_encoder::encode_composite_key(&idx.definition, &vals, id);
+                                                    let _ = persist.insert(idx.definition.id, key_bytes.to_vec(), id.to_string());
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1974,6 +2006,7 @@ impl Hako {
             local_only_keys: RwLock::new(HashSet::new()),
             unique_ledger: std::sync::Arc::new(crate::index::composite::ledger::UniqueLedger::default()),
             gate_cache: RwLock::new(HashMap::new()),
+            indexed_fields_cache: RwLock::new(HashMap::new()),
             schemas: RwLock::new(HashMap::new()),
             schema_enabled: std::sync::atomic::AtomicBool::new(false),
             exclusive_lock: None,
@@ -2643,6 +2676,46 @@ impl Hako {
         out
     }
 
+    /// #749: the indexed field set of `collection`, served from the
+    /// definition-change cache so a write batch never takes `indexes.read()`
+    /// (which queues behind the index worker's write lock). A miss computes
+    /// it once under the index lock and memoizes it.
+    fn cached_indexed_fields(&self, collection: &str) -> Arc<HashSet<String>> {
+        if let Some(cached) = self
+            .indexed_fields_cache
+            .read()
+            .unwrap()
+            .get(collection)
+        {
+            return Arc::clone(cached);
+        }
+        let fields: Arc<HashSet<String>> = {
+            let mgr = self.indexes.read().unwrap();
+            Arc::new(
+                Self::indexed_fields_for(&mgr, collection)
+                    .into_iter()
+                    .collect(),
+            )
+        };
+        self.indexed_fields_cache
+            .write()
+            .unwrap()
+            .insert(collection.to_string(), Arc::clone(&fields));
+        fields
+    }
+
+    /// #749: drop the cached indexed-field sets. Every site that creates,
+    /// drops or restores an index definition calls this (beside
+    /// `gate_cache.clear()`), so no write batch ever plans against a stale
+    /// set.
+    fn clear_indexed_fields_cache(&self) {
+        if let Ok(mut cache) = self.indexed_fields_cache.write() {
+            if !cache.is_empty() {
+                cache.clear();
+            }
+        }
+    }
+
     fn backfill_lazy_collection(&self, collection: &str, shard_arc: &Arc<RwLock<StorageEngine>>) {
         // Mark first: a concurrent recovery import skips marked
         // collections (its snapshot state is older by construction).
@@ -2931,18 +3004,17 @@ impl Hako {
             let (col, mut doc_id, mut doc, is_delete, is_soft) = match m {
                 BatchMutation::Put { collection, doc_id, doc } => (collection, doc_id, doc, false, false),
                 BatchMutation::Patch { collection, doc_id, updates } => {
-                    let indexed = indexed_fields_cache.entry(collection.clone()).or_insert_with(|| {
-                        // ponytail (#442): the "is this field indexed?" set is
-                        // the shared one - the secondary, the FTS, the
-                        // composite and the vector families. The old local
-                        // set left the FTS (and the vector) fields out, so a
-                        // patch to them took the in-place fast path and the
-                        // index kept the old value.
-                        let mgr = self.indexes.read().unwrap();
-                        Self::indexed_fields_for(&mgr, &collection)
-                            .into_iter()
-                            .collect()
-                    });
+                    // ponytail (#442): the "is this field indexed?" set is
+                    // the shared one - the secondary, the FTS, the
+                    // composite and the vector families. The old local
+                    // set left the FTS (and the vector) fields out, so a
+                    // patch to them took the in-place fast path and the
+                    // index kept the old value.
+                    // #749: served from the definition-change cache, never
+                    // `indexes.read()` per batch (blocked behind the worker).
+                    let indexed = indexed_fields_cache
+                        .entry(collection.clone())
+                        .or_insert_with(|| (*self.cached_indexed_fields(&collection)).clone());
                     if updates.iter().all(|(field, _)| !indexed.contains(field)) {
                         let shard_arc = self.get_shard(&collection)?;
                         let guard = shard_arc.read().unwrap();
@@ -4286,6 +4358,7 @@ impl Hako {
             }
         }
         self.gate_cache.write().unwrap().clear();
+        self.clear_indexed_fields_cache();
         self.persist_index_defs()?;
         // F8: a dropped collection's schema goes with its defs.
         {
@@ -6638,6 +6711,7 @@ impl Hako {
         std::thread::spawn(move || drop(retired));
         // Definitions did not change; only cached plans/gates must go.
         self.gate_cache.write().unwrap().clear();
+        self.clear_indexed_fields_cache();
         self.plan_cache.invalidate();
         for key in &key_arcs {
             self.notify_watchers(collection, ChangeEvent { path: key.clone(), kind: ChangeKind::Delete });
@@ -9073,6 +9147,7 @@ impl Hako {
         
         drop(mgr);
         self.gate_cache.write().unwrap().clear();
+        self.clear_indexed_fields_cache();
 
         // NO persist_index_defs() call here. We just loaded what was already on disk.
         Ok(())
@@ -9399,6 +9474,7 @@ impl Hako {
 
     fn finish_index_drop(&self) -> Result<()> {
         self.gate_cache.write().unwrap().clear();
+        self.clear_indexed_fields_cache();
         self.plan_cache.invalidate();
         self.persist_index_defs()
     }
@@ -9494,6 +9570,7 @@ impl Hako {
         }
     });
 
+        self.clear_indexed_fields_cache();
         let _ = self.persist_index_defs();
         self.plan_cache.invalidate();
         Ok(())
@@ -9587,6 +9664,7 @@ impl Hako {
             }
         });
 
+        self.clear_indexed_fields_cache();
         Ok(ids)
     }
 
@@ -9663,6 +9741,7 @@ impl Hako {
             }
         });
 
+        self.clear_indexed_fields_cache();
         let _ = self.persist_index_defs();
         self.plan_cache.invalidate();
         Ok(())
@@ -9766,6 +9845,7 @@ impl Hako {
             true,
         );
 
+        self.clear_indexed_fields_cache();
         let _ = self.persist_index_defs();
         self.plan_cache.invalidate();
         Ok(())
@@ -10455,6 +10535,7 @@ impl Hako {
             }
         });
 
+        self.clear_indexed_fields_cache();
         let _ = self.persist_index_defs();
         self.plan_cache.invalidate();
         Ok(())
@@ -11787,6 +11868,7 @@ impl Hako {
         // batch landing mid-backfill must see `!ledger.is_ready` and
         // reject instead of writing past a unique constraint.
         self.gate_cache.write().unwrap().clear();
+        self.clear_indexed_fields_cache();
 
         let shard_arc = self.get_shard(col)?;
         if !unique {
@@ -11807,6 +11889,7 @@ impl Hako {
                 // ledger never went live, defs re-persisted without it.
                 self.indexes.write().unwrap().composite.drop_index(index_id);
                 self.gate_cache.write().unwrap().clear();
+                self.clear_indexed_fields_cache();
                 self.unique_ledger.reset(index_id);
                 let _ = self.persist_index_defs();
                 self.plan_cache.invalidate();

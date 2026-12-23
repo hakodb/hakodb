@@ -165,6 +165,36 @@ impl CompositeIndexManager {
         }
     }
 
+    /// Update one document's composite entries, returning the log ops
+    /// (index id, key bytes, is_insert) for the entries that changed.
+    /// An unchanged key is neither rewritten in the tree nor logged.
+    pub fn update_document(
+        &mut self,
+        collection: &str,
+        doc_id: &str,
+        old: &HakoDoc,
+        new: &HakoDoc,
+    ) -> Vec<(u32, super::composite_index::KeyBytes, bool)> {
+        let ids = self
+            .by_collection
+            .get(collection)
+            .cloned()
+            .unwrap_or_default();
+        let mut log = Vec::new();
+        for id in ids {
+            if let Some(index) = self.by_id.get_mut(&id) {
+                let (removed, inserted) = index.update_document(doc_id, old, new);
+                if let Some(bytes) = removed {
+                    log.push((id, bytes, false));
+                }
+                if let Some(bytes) = inserted {
+                    log.push((id, bytes, true));
+                }
+            }
+        }
+        log
+    }
+
     pub fn remove_document(&mut self, collection: &str, doc_id: &str, doc: &HakoDoc) {
         let ids = self
             .by_collection
