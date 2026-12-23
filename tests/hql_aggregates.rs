@@ -467,15 +467,31 @@ fn the_point_read_refuses_an_aggregate() {
 }
 
 #[test]
-fn the_aggregate_only_command_refuses_a_nested_field() {
+fn the_aggregate_only_command_answers_a_nested_field() {
     let (db, dir) = fixture("nested-field");
-    // The engine's flat aggregation reads a top-level field only: a nested
-    // field would answer 0 - the wrong answer, not an error (#680).
-    assert_plan_error(
-        &db,
-        "SELECT SUM(profile.score) FROM users",
-        "must be a top-level field",
-    );
+    // #681: the flat aggregation reads a nested field through `get_path`
+    // like the grouped path: 10 + 20 + 30 + 40 = 100.
+    let rows = db
+        .hql("SELECT SUM(profile.score) FROM users", &HqlParams::new())
+        .expect("nested sum");
+    let row = &rows[0];
+    let sum = row
+        .fields
+        .iter()
+        .find(|(name, _)| name == "sum_profile.score")
+        .map(|(_, value)| match value {
+            Value::Float(f) => *f,
+            other => panic!("the sum is a float: {other:?}"),
+        });
+    assert_eq!(sum, Some(100.0));
+    // The grouped path agrees with the flat one.
+    let grouped = db
+        .hql(
+            "SELECT dept, SUM(profile.score) FROM users GROUP BY dept",
+            &HqlParams::new(),
+        )
+        .expect("grouped nested sum");
+    assert_eq!(grouped.len(), 2);
     std::fs::remove_dir_all(&dir).ok();
 }
 
