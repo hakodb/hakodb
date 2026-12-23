@@ -750,3 +750,120 @@ fn the_elem_match_clause_is_the_engine_s_own() {
     );
     assert!(lowered.query.filters.is_empty());
 }
+
+// ----------------------------------------------------------- #753 index hints
+
+#[test]
+fn the_index_hint_lowers_onto_the_query() {
+    let use_hint = lower_one(
+        "SELECT name FROM users WHERE age >= 20 USE INDEX age ORDER BY age LIMIT 5",
+        &HqlParams::new(),
+    );
+    assert_eq!(
+        use_hint.query.index_hint,
+        Some(hakodb::query::query::IndexHint {
+            index: "age".to_string(),
+            mode: hakodb::query::query::HintMode::Prefer,
+        })
+    );
+    let require_hint = lower_one(
+        "SELECT name FROM users WHERE age >= 20 REQUIRE INDEX tenant,age",
+        &HqlParams::new(),
+    );
+    assert_eq!(
+        require_hint.query.index_hint,
+        Some(hakodb::query::query::IndexHint {
+            index: "tenant,age".to_string(),
+            mode: hakodb::query::query::HintMode::Require,
+        })
+    );
+    // The same spellings as the builder: the lowered query equals it.
+    let expected = Query::new("users")
+        .where_filter("age", Operator::Gte, Value::Int(20))
+        .use_index("age");
+    let actual = lower_one(
+        "SELECT * FROM users WHERE age >= 20 USE INDEX age",
+        &HqlParams::new(),
+    )
+    .query;
+    assert_eq!(actual.index_hint, expected.index_hint);
+    assert_eq!(actual.filters, expected.filters);
+}
+
+#[test]
+fn the_index_hint_composes_with_group_by_and_aggregates() {
+    let lowered = lower_one(
+        "SELECT dept, COUNT(*) FROM users WHERE age >= 20 GROUP BY dept USE INDEX age",
+        &HqlParams::new(),
+    );
+    assert_eq!(
+        lowered.query.index_hint.as_ref().map(|h| h.index.as_str()),
+        Some("age")
+    );
+}
+
+#[test]
+fn the_index_hint_is_refused_on_a_point_read_and_when_malformed() {
+    let (db, dir) = fixture("hint-refuse");
+    assert_plan_error(&db, "SELECT * FROM users/u1 USE INDEX age", "point read");
+    assert_parse_error(&db, "SELECT * FROM users USE age", "expected `INDEX`");
+    assert_parse_error(&db, "SELECT * FROM users USE INDEX", "expected an identifier");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The differential with the builder: `REQUIRE INDEX` pins the named index
+/// and fails closed when it cannot serve; `USE INDEX` falls back.
+#[test]
+fn the_index_hint_matches_the_builder_and_require_fails_closed() {
+    let (db, dir) = fixture("hint-run");
+    db.create_index("users", "city").expect("index");
+    use std::time::Duration;
+    assert!(db.await_quiescent(Duration::from_secs(30)));
+    // The same rows as the hint-free command.
+    let plain = db.hql("SELECT name FROM users WHERE city = 'paris'", &HqlParams::new()).expect("plain");
+    let hinted = db
+        .hql(
+            "SELECT name FROM users WHERE city = 'paris' REQUIRE INDEX city",
+            &HqlParams::new(),
+        )
+        .expect("require city");
+    let plain_ids: Vec<_> = plain.iter().map(|r| r.id.clone()).collect();
+    let hinted_ids: Vec<_> = hinted.iter().map(|r| r.id.clone()).collect();
+    assert_eq!(hinted_ids, plain_ids);
+    // The plan the HQL lowers to equals the builder's require_index plan.
+    let lowered = lower_one(
+        "SELECT * FROM users WHERE city = 'paris' REQUIRE INDEX city",
+        &HqlParams::new(),
+    );
+    let builder = db
+        .explain(Query::new("users").where_filter("city", Operator::Eq, Value::String("paris".into())).require_index("city"))
+        .expect("builder plan");
+    let hql_plan = db.explain(lowered.query).expect("hql plan");
+    assert_eq!(hql_plan.scan, builder.scan);
+    assert!(hql_plan.index_hint_honored);
+    // REQUIRE on an absent index is a runtime error (the engine's QueryError).
+    match db.hql("SELECT name FROM users REQUIRE INDEX nope", &HqlParams::new()) {
+        Err(HqlError::Runtime { message, .. }) => assert!(message.contains("nope"), "{message}"),
+        other => panic!("expected a runtime error, got {other:?}"),
+    }
+    // USE on an absent index falls back silently.
+    let fallback = db
+        .hql("SELECT name FROM users USE INDEX nope", &HqlParams::new())
+        .expect("use fallback");
+    assert_eq!(fallback.len(), 4);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn assert_plan_error(db: &Hako, script: &str, needle: &str) {
+    match db.hql(script, &HqlParams::new()) {
+        Err(HqlError::Plan { message }) => assert!(message.contains(needle), "the message: {message}"),
+        other => panic!("expected a plan error, got {other:?}"),
+    }
+}
+
+fn assert_parse_error(db: &Hako, script: &str, needle: &str) {
+    match db.hql(script, &HqlParams::new()) {
+        Err(HqlError::Parse { message, .. }) => assert!(message.contains(needle), "the message: {message}"),
+        other => panic!("expected a parse error, got {other:?}"),
+    }
+}

@@ -512,3 +512,95 @@ fn a_field_named_like_an_aggregate_is_still_a_field() {
     assert_eq!(hql.len(), 0);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ----------------------------------------------------- #753 COUNT(DISTINCT)
+
+/// The HQL `COUNT(DISTINCT field)` is the engine's `CountDistinct`: flat,
+/// grouped, filtered and aliased, and it composes with `COUNT(*)`.
+#[test]
+fn count_distinct_is_the_engines_distinct_count() {
+    let (db, dir) = fixture("count-distinct");
+    let hql = db
+        .hql(
+            "SELECT COUNT(*), COUNT(DISTINCT dept) AS depts FROM users",
+            &HqlParams::new(),
+        )
+        .expect("hql");
+    assert_eq!(hql.len(), 1);
+    assert_eq!(hql[0].fields[0], ("count".to_string(), Value::Float(4.0)));
+    assert_eq!(hql[0].fields[1], ("depts".to_string(), Value::Float(2.0)));
+
+    // The default result name is the engine's `count_distinct_<field>`.
+    let plain = db
+        .hql("SELECT COUNT(DISTINCT dept) FROM users", &HqlParams::new())
+        .expect("hql");
+    assert_eq!(plain[0].fields, vec![("count_distinct_dept".to_string(), Value::Float(2.0))]);
+
+    // The differential: the builder engine's own `AggregateOp::CountDistinct`.
+    let rust = db
+        .execute_aggregation(
+            Query::new("users").aggregate(AggregateOp::CountDistinct("dept".into())),
+        )
+        .expect("agg");
+    assert_eq!(rust.get("count_distinct_dept"), Some(&2.0));
+
+    // The filtered form.
+    let filtered = db
+        .hql(
+            "SELECT COUNT(DISTINCT dept) FROM users WHERE age >= 30",
+            &HqlParams::new(),
+        )
+        .expect("hql");
+    // age >= 30: u1 and u3, both in `eng` -> one distinct dept.
+    assert_eq!(filtered[0].fields[0].1, Value::Float(1.0));
+
+    // The grouped form: one distinct count per group.
+    let grouped = db
+        .hql(
+            "SELECT dept, COUNT(DISTINCT age) FROM users GROUP BY dept",
+            &HqlParams::new(),
+        )
+        .expect("hql");
+    assert_eq!(grouped.len(), 2);
+    // eng: u1 (30), u3 (35) -> 2 distinct ages; ops: u2 and u4 both 25 -> 1.
+    let by_dept: HashMap<String, f64> = grouped
+        .iter()
+        .map(|row| {
+            let dept = match &row.fields[0].1 {
+                Value::String(s) => s.clone(),
+                other => panic!("dept: {other:?}"),
+            };
+            let count = match &row.fields[1].1 {
+                Value::Float(v) => *v,
+                other => panic!("count: {other:?}"),
+            };
+            (dept, count)
+        })
+        .collect();
+    assert_eq!(by_dept.get("eng"), Some(&2.0));
+    assert_eq!(by_dept.get("ops"), Some(&1.0));
+
+    // The lowering carries the op (the operator's shape).
+    let lowered = lower_one(
+        "SELECT COUNT(DISTINCT dept) FROM users",
+        &HqlParams::new(),
+    );
+    assert_eq!(
+        lowered.query.aggregations,
+        vec![AggregateOp::CountDistinct("dept".to_string())]
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn count_distinct_refusals() {
+    let (db, dir) = fixture("count-distinct-refuse");
+    assert_parse_error(&db, "SELECT COUNT(DISTINCT) FROM users", "needs a field");
+    assert_parse_error(&db, "SELECT COUNT(DISTINCT *) FROM users", "name the field");
+    assert_parse_error(
+        &db,
+        "SELECT COUNT(DISTINCT COUNT(age)) FROM users",
+        "nested aggregate",
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

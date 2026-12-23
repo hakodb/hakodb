@@ -11,14 +11,16 @@
 //!
 //! ```sql
 //! SELECT [DISTINCT] [ * | <expr> [AS <name>], ... ] FROM <collection>[/<id>[/<sub>...]]
-//!   [WHERE <boolean>]
+//!   [WHERE <boolean>] [USE INDEX <name> | REQUIRE INDEX <name>]
 //!   [ORDER BY <field> [ASC|DESC], ...]
 //!   [LIMIT <n>] [OFFSET <n>]
 //!   [CURSOR AT(...)|AFTER(...)|BEFORE(...)|TO(...)]
 //!
 //! SELECT <aggregate> [AS <name>], ... FROM <collection> [WHERE <boolean>]
+//!   [USE INDEX <name> | REQUIRE INDEX <name>]
 //! SELECT <group key>, <aggregate> [AS <name>], ... FROM <collection>
 //!   [WHERE <boolean>] [GROUP BY <field> [, ...]] [HAVING <boolean>]
+//!   [USE INDEX <name> | REQUIRE INDEX <name>]
 //!   [ORDER BY <group field> [ASC|DESC]] [LIMIT <n>] [OFFSET <n>]
 //!
 //! JOIN <outer collection> <inner collection> ON <outer field> = <inner field>
@@ -78,6 +80,16 @@
 //!   error - and so is a `DISTINCT` with an aggregate. The keyword is the
 //!   flag only when a projection follows it: `SELECT distinct FROM c` reads
 //!   the **field** `distinct` (the same rule the aggregate names follow);
+//! * the **`COUNT(DISTINCT field)` is the engine's distinct count** (#753,
+//!   `AggregateOp::CountDistinct`): the result key is `count_distinct_<field>`
+//!   (aliasable with `AS`) and it composes with the other aggregates, flat
+//!   or grouped; `COUNT(DISTINCT *)`, `COUNT(DISTINCT)` and a nested
+//!   aggregate are parse errors;
+//! * the **index hint is the engine's `use_index`/`require_index`** (#753):
+//!   `USE INDEX <name>` is a preference, `REQUIRE INDEX <name>` fails closed
+//!   (a runtime error when the named index cannot serve the query); `<name>`
+//!   is a field, or the composite's fields joined with `,`; a point read
+//!   refuses a hint;
 //! * the **aggregate commands are the engine's two calls**: the aggregate-only
 //!   `SELECT` (`COUNT(*)`, `SUM(x)`, ...) answers **one** row and the grouped
 //!   `SELECT` (`GROUP BY`) answers **one row per group** - the id is empty and
