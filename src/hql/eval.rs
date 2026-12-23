@@ -14,7 +14,7 @@
 use crate::document::value::Value;
 use crate::query::filter::{compare_values, is_presence_op, Filter};
 
-use super::ast::{ArithOp, Expr};
+use super::ast::{ArithOp, BoolExpr, Expr, Predicate};
 use super::{HqlError, HqlParams};
 
 /// Evaluate an expression over a projected row.
@@ -47,6 +47,19 @@ pub(crate) fn eval(
                 _ => Ok(None),
             }
         }
+        // #756: the defaulting functions fall through on an absent value,
+        // argument by argument - the first PRESENT value wins (a stored
+        // `NULL` is present and is returned as-is). All absent -> absent.
+        Expr::Call { name, args } if name == "coalesce" || name == "ifnull" => {
+            for arg in args {
+                match eval(arg, row, params)? {
+                    Some(value) => return Ok(Some(value)),
+                    None => continue,
+                }
+            }
+            // All absent: the column is absent.
+            Ok(None)
+        }
         Expr::Call { name, args } => {
             let mut values = Vec::with_capacity(args.len());
             for arg in args {
@@ -57,6 +70,141 @@ pub(crate) fn eval(
             }
             Ok(Some(call(name, &values)?))
         }
+        // #756: the conditional projection. The first arm whose condition
+        // is TRUE wins, and only that arm's value evaluates (short-circuit);
+        // no arm and no `ELSE` is absent.
+        Expr::Case { arms, else_expr } => {
+            for (condition, value) in arms {
+                if condition_truth(condition, row, params)? == Truth::True {
+                    return eval(value, row, params);
+                }
+            }
+            match else_expr {
+                Some(else_value) => eval(else_value, row, params),
+                None => Ok(None),
+            }
+        }
+    }
+}
+
+/// #756: the truth value of a `CASE WHEN` condition over a projected row.
+///
+/// Three-valued like the engine's filters: a predicate over a field the row
+/// does not carry is UNKNOWN (the branch is not taken), and a presence
+/// predicate decides on the absence itself.
+fn condition_truth(
+    expr: &BoolExpr,
+    row: &[(String, Value)],
+    params: &HqlParams,
+) -> Result<Truth, HqlError> {
+    match expr {
+        BoolExpr::And(lhs, rhs) => {
+            let a = condition_truth(lhs, row, params)?;
+            let b = condition_truth(rhs, row, params)?;
+            Ok(all_of([a, b].into_iter()))
+        }
+        BoolExpr::Or(lhs, rhs) => {
+            let a = condition_truth(lhs, row, params)?;
+            let b = condition_truth(rhs, row, params)?;
+            Ok(any_of([a, b].into_iter()))
+        }
+        BoolExpr::Not(inner) => Ok(match condition_truth(inner, row, params)? {
+            Truth::True => Truth::False,
+            Truth::False => Truth::True,
+            Truth::Unknown => Truth::Unknown,
+        }),
+        BoolExpr::Predicate(predicate) => predicate_truth(predicate, row, params),
+    }
+}
+
+/// The truth value of one HQL predicate over a projected row.
+fn predicate_truth(
+    predicate: &Predicate,
+    row: &[(String, Value)],
+    params: &HqlParams,
+) -> Result<Truth, HqlError> {
+    use super::ast::CompareOp;
+    let op = |c: CompareOp| match c {
+        CompareOp::Eq => crate::query::filter::Operator::Eq,
+        CompareOp::Ne => crate::query::filter::Operator::Ne,
+        CompareOp::Gt => crate::query::filter::Operator::Gt,
+        CompareOp::Gte => crate::query::filter::Operator::Gte,
+        CompareOp::Lt => crate::query::filter::Operator::Lt,
+        CompareOp::Lte => crate::query::filter::Operator::Lte,
+        CompareOp::Contains => crate::query::filter::Operator::Contains,
+        CompareOp::StartsWith => crate::query::filter::Operator::StartsWith,
+        CompareOp::EndsWith => crate::query::filter::Operator::EndsWith,
+    };
+    let value_of = |path: &str| eval_path(path, row);
+    match predicate {
+        Predicate::Compare { path, op: cmp, value } => {
+            let right = eval(value, row, params)?;
+            match (value_of(path), right) {
+                (Some(left), Some(right)) => Ok(bool_truth(compare_values(&left, &op(*cmp), &right))),
+                _ => Ok(Truth::Unknown),
+            }
+        }
+        Predicate::In { path, values, negated } => {
+            let mut list = Vec::with_capacity(values.len());
+            for v in values {
+                match eval(v, row, params)? {
+                    Some(v) => list.push(v),
+                    None => return Ok(Truth::Unknown),
+                }
+            }
+            let Some(left) = value_of(path) else { return Ok(Truth::Unknown) };
+            let held = list
+                .iter()
+                .any(|item| compare_values(&left, &crate::query::filter::Operator::Eq, item));
+            Ok(bool_truth(if *negated { !held } else { held }))
+        }
+        Predicate::Between { path, lo, hi } => {
+            let (Some(left), Some(lo), Some(hi)) =
+                (value_of(path), eval(lo, row, params)?, eval(hi, row, params)?)
+            else {
+                return Ok(Truth::Unknown);
+            };
+            let held = compare_values(&left, &crate::query::filter::Operator::Gte, &lo)
+                && compare_values(&left, &crate::query::filter::Operator::Lte, &hi);
+            Ok(bool_truth(held))
+        }
+        Predicate::Like { path, pattern } => {
+            let Some(pattern) = eval(pattern, row, params)? else { return Ok(Truth::Unknown) };
+            match value_of(path) {
+                Some(left) => Ok(bool_truth(compare_values(
+                    &left,
+                    &crate::query::filter::Operator::Like,
+                    &pattern,
+                ))),
+                None => Ok(Truth::Unknown),
+            }
+        }
+        Predicate::Exists { path } => Ok(bool_truth(value_of(path).is_some())),
+        Predicate::IsNull { path, negated } => match value_of(path) {
+            Some(value) => Ok(bool_truth(compare_values(
+                &value,
+                &if *negated {
+                    crate::query::filter::Operator::IsNotNull
+                } else {
+                    crate::query::filter::Operator::IsNull
+                },
+                &Value::Null,
+            ))),
+            None => Ok(Truth::Unknown),
+        },
+        // The element shapes need the array machinery; a projected row's
+        // fields are plain values here. Refuse them loudly (never guess).
+        _ => Err(runtime_error(
+            "an element shape cannot sit in a CASE condition",
+        )),
+    }
+}
+
+fn bool_truth(held: bool) -> Truth {
+    if held {
+        Truth::True
+    } else {
+        Truth::False
     }
 }
 

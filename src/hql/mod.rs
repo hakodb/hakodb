@@ -71,9 +71,18 @@
 //!   cursor - the filtered path is the query path;
 //! * the **expressions are HQL's own** - the arithmetic (`+`, `-`, `*`, `/`)
 //!   and the closed function set (`lower`, `upper`, `length`, `concat`,
-//!   `abs`, `round`, `floor`, `ceil`, `timestamp`) run over the projected
-//!   rows. An expression never coerces: a non-numeric operand is a runtime
-//!   error;
+//!   `abs`, `round`, `floor`, `ceil`, `timestamp`, `coalesce`, `ifnull`)
+//!   run over the projected rows. An expression never coerces: a
+//!   non-numeric operand is a runtime error. The **defaulting** functions
+//!   (`COALESCE`, `IFNULL`) skip an *absent* argument and return the first
+//!   **present** one (a stored `NULL` is present and is returned as-is);
+//!   all absent -> the column is absent. **`CASE WHEN <cond> THEN <expr>
+//!   [WHEN ...] [ELSE <expr>] END`** is the conditional projection: the
+//!   first arm whose condition is TRUE wins, only the taken branch
+//!   evaluates (short-circuit), an absent field in a condition is UNKNOWN
+//!   (branch not taken), and no arm with no `ELSE` is an absent column;
+//!   `CASE` is a projection expression only (a filter value, a `DISTINCT`
+//!   key or an aggregate argument refuses it);
 //! * a **filter's value is a constant** - a literal, a parameter or an
 //!   expression over the constants. A field reference there is a plan error,
 //!   because the engine's filter values are constants;

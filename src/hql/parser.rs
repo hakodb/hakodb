@@ -11,7 +11,7 @@ use crate::query::query::{AggregateOp, HintMode, IndexHint};
 
 /// The closed function set (the study §13) - a name outside it is a parse
 /// error, never a runtime error.
-const FUNCTIONS: [&str; 9] = [
+const FUNCTIONS: [&str; 11] = [
     "lower",
     "upper",
     "length",
@@ -21,6 +21,9 @@ const FUNCTIONS: [&str; 9] = [
     "floor",
     "ceil",
     "timestamp",
+    // #756: the projection-shaping functions.
+    "coalesce",
+    "ifnull",
 ];
 
 /// The reserved member of the multi-row write forms - the document's
@@ -1347,6 +1350,11 @@ impl<'a> Parser<'a> {
 
     /// A factor: the operand of the arithmetic.
     fn factor(&mut self) -> Result<Expr, HqlError> {
+        // #756: `CASE WHEN ... THEN ... [ELSE ...] END` - the conditional
+        // projection.
+        if self.at_keyword("CASE") {
+            return self.case_expr();
+        }
         if self.eat_sym("-") {
             let inner = self.factor()?;
             return Ok(Expr::Neg(Box::new(inner)));
@@ -1423,12 +1431,20 @@ impl<'a> Parser<'a> {
             }
             self.expect_sym(")")?;
         }
-        if name == "concat" {
+        if name == "concat" || name == "coalesce" {
             if args.len() < 2 {
                 return Err(super::lexer::error(
                     self.src,
                     self.pos(),
-                    "`concat` needs at least two arguments",
+                    &format!("`{name}` needs at least two arguments"),
+                ));
+            }
+        } else if name == "ifnull" {
+            if args.len() != 2 {
+                return Err(super::lexer::error(
+                    self.src,
+                    self.pos(),
+                    "`ifnull` needs exactly two arguments",
                 ));
             }
         } else if args.len() != 1 {
@@ -1439,6 +1455,38 @@ impl<'a> Parser<'a> {
             ));
         }
         Ok(Expr::Call { name, args })
+    }
+
+    /// #756: `CASE WHEN <cond> THEN <expr> [WHEN ...] [ELSE <expr>] END`.
+    ///
+    /// The condition is the language's boolean shape (evaluated against the
+    /// row, three-valued: an absent field is UNKNOWN and the branch is not
+    /// taken). No `ELSE` and no matching arm is absent (the absent-column
+    /// rule).
+    fn case_expr(&mut self) -> Result<Expr, HqlError> {
+        let start = self.pos();
+        self.expect_keyword("CASE")?;
+        let mut arms = Vec::new();
+        while self.eat_keyword("WHEN") {
+            let condition = self.boolean()?;
+            self.expect_keyword("THEN")?;
+            let value = self.expression()?;
+            arms.push((condition, value));
+        }
+        if arms.is_empty() {
+            return Err(super::lexer::error(
+                self.src,
+                start,
+                "`CASE` needs at least one `WHEN` branch",
+            ));
+        }
+        let else_expr = if self.eat_keyword("ELSE") {
+            Some(Box::new(self.expression()?))
+        } else {
+            None
+        };
+        self.expect_keyword("END")?;
+        Ok(Expr::Case { arms, else_expr })
     }
 
     /// A parenthesised list of values.
