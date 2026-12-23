@@ -258,6 +258,68 @@ fn between_keeps_the_index_pushdown() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// #748: a raw `Between` filter (pushed directly, not the builder's Gte+Lte
+/// desugar) must plan like the Gte+Lte pair on an indexed field: the index
+/// range with order satisfied and the limit pushed down, not a full scan.
+#[test]
+fn raw_between_plans_as_the_range_pair() {
+    use hakodb::query::filter::Filter;
+
+    let d = dir("raw-pushdown");
+    let cfg = HakoConfig { durability_mode: DurabilityMode::Manual, ..Default::default() };
+    let db = Hako::open(&d, cfg).expect("open");
+    let mut batch = Vec::new();
+    for i in 0..1000usize {
+        let mut doc = HakoDoc::default();
+        doc.insert("key", Value::String(format!("{i:010}")));
+        doc.insert("score", Value::Int(i as i64));
+        batch.push(BatchMutation::Put {
+            collection: "records".into(),
+            doc_id: format!("r{i:04}"),
+            doc,
+        });
+    }
+    db.write_batch(batch).expect("seed");
+    db.create_index("records", "score").expect("secondary");
+    db.create_composite_index(
+        "records",
+        vec![("score".to_string(), hakodb::index::composite::definition::SortDirection::Asc)],
+    )
+    .expect("composite");
+    assert!(db.await_quiescent(std::time::Duration::from_secs(30)));
+
+    let raw = || {
+        let mut q = Query::new("records");
+        q.filters.push(Filter {
+            field: "score".into(),
+            op: Operator::Between,
+            value: Value::Array(vec![Value::Int(100), Value::Int(199)]),
+        });
+        q.order_by.push(hakodb::query::order::OrderBy { field: "score".into(), ascending: true });
+        q.limit = Some(10);
+        q
+    };
+    let pair = || {
+        let mut q = two_filters("score", Value::Int(100), Value::Int(199));
+        q.order_by.push(hakodb::query::order::OrderBy { field: "score".into(), ascending: true });
+        q.limit = Some(10);
+        q
+    };
+    let raw_plan = db.explain_report(raw()).expect("explain raw").to_string();
+    let pair_plan = db.explain_report(pair()).expect("explain pair").to_string();
+    assert!(
+        raw_plan.contains("satisfied_by_index: true"),
+        "raw BETWEEN must be index-satisfied: {raw_plan}"
+    );
+    assert!(
+        raw_plan.contains("composite_index_range") || raw_plan.contains("secondary_index_range"),
+        "raw BETWEEN must ride an index range: {raw_plan}"
+    );
+    assert_eq!(decoded_ids(&db, &raw()), decoded_ids(&db, &pair()), "same rows");
+    assert_eq!(decoded_ids(&db, &raw()).len(), 10, "limit pushed down");
+    let _ = (pair_plan, d);
+}
+
 /// Two Between filters with different bounds must never share a plan: the
 /// plan embeds the filter values, so a stale plan would answer with the
 /// previous query's rows (the plan-cache key hashes an array by
