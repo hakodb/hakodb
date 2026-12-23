@@ -191,9 +191,92 @@ impl<'a> Parser<'a> {
         if self.eat_keyword("HYBRID") {
             return Ok(Stmt::Hybrid(self.hybrid()?));
         }
+        // #754: the schema DDL. `SET SCHEMA`, `CLEAR SCHEMA`, `SHOW SCHEMA`.
+        if (self.at_keyword("SET") || self.at_keyword("CLEAR") || self.at_keyword("SHOW"))
+            && self.at_keyword_ahead(1, "SCHEMA")
+        {
+            let verb = self.identifier()?;
+            self.pos += 1; // SCHEMA
+            match verb.to_uppercase().as_str() {
+                "SET" => return Ok(Stmt::SetSchema(self.set_schema()?)),
+                "CLEAR" => return Ok(Stmt::ClearSchema(self.schema_collection()?)),
+                "SHOW" => return Ok(Stmt::ShowSchema(self.schema_collection()?)),
+                _ => unreachable!("guarded by at_keyword"),
+            }
+        }
         Err(self.error(
             "unknown command - the commands are `SELECT`, `TRAVERSE`, `MATCH`, `NEAR` and `HYBRID`",
         ))
+    }
+
+    /// #754: the collection of a schema DDL statement - a collection path
+    /// (one segment or a nested collection path); a two-segment path is the
+    /// point read, not a collection.
+    fn schema_collection(&mut self) -> Result<String, HqlError> {
+        let path = self.collection_path()?;
+        if !path.quoted && path.segments.len() == 2 {
+            return Err(self.error(
+                "a schema statement needs a collection - `c/id` is the point read",
+            ));
+        }
+        Ok(path.segments.join("/"))
+    }
+
+    /// #754: `SET SCHEMA <collection> FIELDS { <field>: <kind> [REQUIRED]
+    /// [DEFAULT <literal>], ... }` - the declaration's fields, in order.
+    fn set_schema(&mut self) -> Result<SchemaDeclaration, HqlError> {
+        let collection = self.schema_collection()?;
+        self.expect_keyword("FIELDS")?;
+        self.expect_sym("{")?;
+        let mut fields = Vec::new();
+        if !self.eat_sym("}") {
+            loop {
+                let name = self.path()?;
+                if name.contains('.') {
+                    return Err(self.error(
+                        "a schema field is a top-level name - dotted paths are not supported yet",
+                    ));
+                }
+                if fields.iter().any(|f: &SchemaFieldDecl| f.name == name) {
+                    return Err(self.error(&format!("duplicate schema field `{name}`")));
+                }
+                self.expect_sym(":")?;
+                let kind = self.identifier()?.to_lowercase();
+                if !matches!(
+                    kind.as_str(),
+                    "string" | "int" | "float" | "bool" | "null" | "array" | "map" | "bytes"
+                        | "timestamp" | "any"
+                ) {
+                    return Err(self.error(&format!(
+                        "unknown field kind `{kind}` - the kinds are string, int, float, bool, null, array, map, bytes, timestamp, any"
+                    )));
+                }
+                let mut required = false;
+                let mut default = None;
+                loop {
+                    if !required && self.eat_keyword("REQUIRED") {
+                        required = true;
+                        continue;
+                    }
+                    if default.is_none() && self.eat_keyword("DEFAULT") {
+                        default = Some(self.expression()?);
+                        continue;
+                    }
+                    break;
+                }
+                fields.push(SchemaFieldDecl { name, kind, required, default });
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.expect_sym("}")?;
+        }
+        if fields.is_empty() {
+            return Err(self.error(
+                "`SET SCHEMA` needs at least one field - use `CLEAR SCHEMA` to remove a schema",
+            ));
+        }
+        Ok(SchemaDeclaration { collection, fields })
     }
 
     /// A `SELECT` command.
