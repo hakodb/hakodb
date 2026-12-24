@@ -699,6 +699,11 @@ impl QueryPlanner {
                         && query.end_before.is_none()
                         && idx.definition.fields[0].direction == SortDirection::Asc
                         && idx.doc_count() == collection_rows
+                        // #662: a blob-holding tree cannot answer a
+                        // String/Binary bound (the blob row sits under the
+                        // bare link tag, not the value's own domain).
+                        && !(idx.has_blob_key()
+                            && Self::query_has_blob_sensitive_filter(query))
                     {
                         Self::composite_leading_range(&idx.definition, query)
                     } else {
@@ -1362,6 +1367,7 @@ impl QueryPlanner {
             Value::Float(_) => sec.map_or(no_claimer, |s| !s.has_noncanonical_numeric_string()),
             Value::String(s) if crate::query::filter::parse_bool_like(s).is_some() => {
                 sec.map_or(no_claimer, |s| !s.has_bool_key() && !s.has_blob_key())
+                    && !Self::composite_blob_claims_field(indexes, collection, field)
             }
             // #567: a blob-backed value is indexed under its link (the
             // offset), so the exact-key probe for the value's own type
@@ -1369,10 +1375,16 @@ impl QueryPlanner {
             // the filter's type and does. The claim is not exhaustive.
             // No secondary index: the claim holds (the old `true`) - only
             // the blob-keyed index can hide the row.
-            Value::String(_) | Value::Binary(_) => match sec {
-                Some(s) => !s.has_blob_key(),
-                None => true,
-            },
+            // #662: a composite index holding a blob key cannot see the
+            // blob-backed row either (the bare tag-11 key vs the value's
+            // own type tag), so it fails closed too.
+            Value::String(_) | Value::Binary(_) => {
+                !Self::composite_blob_claims_field(indexes, collection, field)
+                    && match sec {
+                        Some(s) => !s.has_blob_key(),
+                        None => true,
+                    }
+            }
             // #573: a Bool candidate reads as 0/1 against an Int, so a
             // stored `Int(0)`/`Int(1)` matches it - and the alternatives
             // union enumerates no numeric spelling for a Bool, so no
@@ -1396,6 +1408,61 @@ impl QueryPlanner {
             .composite
             .indexes_for_collection(collection)
             .any(|idx| idx.definition.fields.iter().any(|f| f.field == field))
+    }
+
+    /// #662: does a composite index claiming `field` hold a blob key?
+    /// The flag is per index, not per field, so any blob-holding composite
+    /// that includes the field fails closed for a blob-matching value.
+    fn composite_blob_claims_field(indexes: &IndexManager, collection: &str, field: &str) -> bool {
+        indexes
+            .composite
+            .indexes_for_collection(collection)
+            .any(|idx| {
+                idx.has_blob_key()
+                    && idx.definition.fields.iter().any(|f| f.field == field)
+            })
+    }
+
+    /// #662: filter values a blob-backed row can satisfy. The sweep
+    /// resolves a BlobLink against Binary/String filters only; every other
+    /// type compares against the link itself and cannot match a blob.
+    fn value_is_blob_sensitive(value: &Value) -> bool {
+        match value {
+            Value::String(_) | Value::Binary(_) => true,
+            Value::Array(items) => items.iter().any(Self::value_is_blob_sensitive),
+            _ => false,
+        }
+    }
+
+    fn filters_have_blob_sensitive_filter(
+        filters: &[Filter],
+        or_groups: &[Vec<Filter>],
+    ) -> bool {
+        filters
+            .iter()
+            .any(|f| Self::value_is_blob_sensitive(&f.value))
+            || or_groups
+                .iter()
+                .flatten()
+                .any(|f| Self::value_is_blob_sensitive(&f.value))
+    }
+
+    fn query_has_blob_sensitive_filter(query: &Query) -> bool {
+        Self::filters_have_blob_sensitive_filter(&query.filters, &query.or_groups)
+    }
+
+    /// #662: recheck hook for the plan cache - a cached composite scan can
+    /// outlive the moment its tree first holds a blob key.
+    pub(crate) fn composite_blob_claims_sensitive(
+        indexes: &IndexManager,
+        index_id: u32,
+        filters: &[Filter],
+        or_groups: &[Vec<Filter>],
+    ) -> bool {
+        indexes.composite.get(index_id).is_some_and(|idx| {
+            idx.has_blob_key()
+                && Self::filters_have_blob_sensitive_filter(filters, or_groups)
+        })
     }
 
     /// #561: the aggregation fast path's own exhaustiveness claim.
@@ -1771,6 +1838,11 @@ impl QueryPlanner {
                     _query,
                     indexes,
                 ) {
+                    continue;
+                }
+                // #662: a composite holding a blob key cannot answer a
+                // String/Binary probe (the blob row is under the link tag).
+                if idx.has_blob_key() && Self::value_is_blob_sensitive(val) {
                     continue;
                 }
                 if idx.definition.fields.first().is_some_and(|f| f.field == field) {
@@ -2162,6 +2234,11 @@ impl QueryPlanner {
             ) {
                 continue;
             }
+            // #662: a blob-holding tree cannot answer a String/Binary
+            // probe/bound (the blob row is under the link tag).
+            if idx.has_blob_key() && Self::query_has_blob_sensitive_filter(query) {
+                continue;
+            }
             let mut eq_prefix = Vec::new();
             let mut matched_ranges = Vec::new();
             let mut supported = true;
@@ -2342,6 +2419,11 @@ impl QueryPlanner {
                     query,
                     indexes,
                 ) {
+                    continue;
+                }
+                // #662: a blob-holding tree cannot answer a String/Binary
+                // probe (the blob row is under the link tag).
+                if idx.has_blob_key() && Self::query_has_blob_sensitive_filter(query) {
                     continue;
                 }
                 let mut matched_fields = Vec::new();

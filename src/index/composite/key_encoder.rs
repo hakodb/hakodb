@@ -524,6 +524,26 @@ fn order_span(key: &[u8], pos: usize, tag: u8) -> Option<usize> {
     }
 }
 
+/// #662: does any indexed field of this composite payload carry the bare
+/// BlobLink tag (11)? A stored out-of-line blob is indexed under that tag,
+/// not under the value's own key, so an index holding one cannot answer a
+/// String/Binary probe/range - the planner fails closed on this flag.
+pub(crate) fn composite_key_has_blob_tag(def: &CompositeIndexDefinition, key: &[u8]) -> bool {
+    if key.len() < 4 {
+        return false;
+    }
+    let mut pos = 4; // the index id
+    for _ in &def.fields {
+        let Some(&tag) = key.get(pos) else { return false; };
+        if tag == 11 {
+            return true;
+        }
+        let Some(end) = order_span(key, pos, tag) else { return false; };
+        pos = end;
+    }
+    false
+}
+
 /// Decode only the numeric target field from a composite tree key. Prefix
 /// values are skipped by width, so no `Value` is allocated per row. The
 /// doc-id tail is never read.

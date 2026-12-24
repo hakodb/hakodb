@@ -200,6 +200,16 @@ impl PlanCache {
             }
             crate::query::plan::ScanType::CompositeIndex { index_id, .. }
             | crate::query::plan::ScanType::CompositeIndexRange { index_id, .. } => {
+                // #662: a blob key that landed after the plan was cached
+                // invalidates a String/Binary claim on the composite.
+                if QueryPlanner::composite_blob_claims_sensitive(
+                    indexes,
+                    *index_id,
+                    &plan.filters,
+                    &plan.or_groups,
+                ) {
+                    return false;
+                }
                 // #477: the composite tree holds only the documents that
                 // carry EVERY indexed field. The walk's row set is the
                 // answer's row set only while the documents it drops are
@@ -213,7 +223,17 @@ impl PlanCache {
                 // The union's row set is the union of its scans' row sets.
                 scans.iter().all(|s| match s {
                     crate::query::plan::ScanType::CompositeIndex { index_id, .. } => {
-                        Self::composite_serves_row_set(plan, indexes, *index_id, collection_rows)
+                        !QueryPlanner::composite_blob_claims_sensitive(
+                            indexes,
+                            *index_id,
+                            &plan.filters,
+                            &plan.or_groups,
+                        ) && Self::composite_serves_row_set(
+                            plan,
+                            indexes,
+                            *index_id,
+                            collection_rows,
+                        )
                     }
                     _ => true,
                 })

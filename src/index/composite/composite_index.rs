@@ -6,7 +6,9 @@ use crate::document::hako_doc::HakoDoc;
 use crate::document::value::Value;
 
 use super::definition::CompositeIndexDefinition;
-use super::key_encoder::{encode_composite_key, CompositeKey, OrderKey};
+use super::key_encoder::{
+    composite_key_has_blob_tag, encode_composite_key, CompositeKey, OrderKey,
+};
 
 /// Encoded payload bytes of one composite key (#749).
 pub type KeyBytes = SmallVec<[u8; 32]>;
@@ -31,6 +33,14 @@ pub struct CompositeIndex {
     /// the safe direction.
     #[serde(skip)]
     doc_count: usize,
+    /// #662: does any indexed tuple carry a BlobLink (bare tag 11)? A
+    /// blob-backed value is indexed under its link, not under the value's
+    /// own key, so a String/Binary probe or range cannot see the row while
+    /// the sweep resolves the blob and does. Same derived/monotonic
+    /// contract as `SecondaryIndex::has_blob_key`: not persisted, rebuilt
+    /// by the load path, never cleared by a removal.
+    #[serde(skip)]
+    has_blob_key: bool,
 }
 
 /// The load path rebuilds the order bytes: they are not persisted. The
@@ -46,20 +56,25 @@ impl<'de> serde::Deserialize<'de> for CompositeIndex {
             tree: BTreeMap<SmallVec<[u8; 32]>, Arc<str>>,
         }
         let raw = Raw::deserialize(deserializer)?;
+        let definition = raw.definition;
+        let mut has_blob_key = false;
         let tree: BTreeMap<CompositeKey, Arc<str>> = raw
             .tree
             .into_iter()
             .map(|(bytes, doc_id)| {
+                has_blob_key |= composite_key_has_blob_tag(&definition, &bytes);
                 (
-                    CompositeKey::new(&raw.definition, bytes),
+                    CompositeKey::new(&definition, bytes),
                     doc_id,
                 )
             })
             .collect();
+        let doc_count = tree.len();
         Ok(CompositeIndex {
-            definition: raw.definition,
-            doc_count: tree.len(),
+            definition,
+            doc_count,
             tree,
+            has_blob_key,
         })
     }
 }
@@ -70,6 +85,7 @@ impl CompositeIndex {
             definition,
             tree: BTreeMap::new(),
             doc_count: 0,
+            has_blob_key: false,
         }
     }
 
@@ -78,6 +94,11 @@ impl CompositeIndex {
     /// field, so the count is the index's row count.
     pub fn doc_count(&self) -> usize {
         self.doc_count
+    }
+
+    /// #662: any BlobLink key in this index (see the field doc).
+    pub fn has_blob_key(&self) -> bool {
+        self.has_blob_key
     }
 
     /// Drop all entries, keep the definition (stale-snapshot rescan).
@@ -113,6 +134,9 @@ impl CompositeIndex {
         if let Some(values) = self.document_values(doc_id, doc) {
             // Use the doc_id exactly as provided
             let bytes = encode_composite_key(&self.definition, &values, doc_id);
+            if composite_key_has_blob_tag(&self.definition, &bytes) {
+                self.has_blob_key = true;
+            }
             let added = self
                 .tree
                 .insert(CompositeKey::new(&self.definition, bytes), Arc::from(doc_id))
@@ -127,6 +151,8 @@ impl CompositeIndex {
     where
         I: IntoIterator<Item = (&'a str, &'a HakoDoc)>,
     {
+        let definition = &self.definition;
+        let mut has_blob_key = false;
         let new_entries = docs
             .into_iter()
             .filter_map(|(doc_id, doc)| {
@@ -134,9 +160,10 @@ impl CompositeIndex {
                     return None;
                 }
                 self.document_values(doc_id, doc).map(|values| {
-                    let bytes = encode_composite_key(&self.definition, &values, doc_id);
+                    let bytes = encode_composite_key(definition, &values, doc_id);
+                    has_blob_key |= composite_key_has_blob_tag(definition, &bytes);
                     (
-                        CompositeKey::new(&self.definition, bytes),
+                        CompositeKey::new(definition, bytes),
                         Arc::from(doc_id),
                     )
                 })
@@ -147,6 +174,7 @@ impl CompositeIndex {
         self.tree.extend(new_entries);
         // The entries that were already there keep their document.
         self.doc_count += self.tree.len() - before;
+        self.has_blob_key |= has_blob_key;
     }
 
     /// Update one document's entry: skip the tree work (and the persist
@@ -179,6 +207,9 @@ impl CompositeIndex {
             }
         }
         if let Some(bytes) = new_bytes.clone() {
+            if composite_key_has_blob_tag(&self.definition, &bytes) {
+                self.has_blob_key = true;
+            }
             let added = self
                 .tree
                 .insert(CompositeKey::new(&self.definition, bytes), Arc::from(doc_id))
@@ -230,6 +261,9 @@ impl CompositeIndex {
     /// Insert a raw tree entry (the index-log replay, #477): the derived
     /// document count follows the tree.
     pub fn insert_entry(&mut self, key: CompositeKey, doc_id: Arc<str>) {
+        if composite_key_has_blob_tag(&self.definition, key.as_bytes()) {
+            self.has_blob_key = true;
+        }
         if self.tree.insert(key, doc_id).is_none() {
             self.doc_count += 1;
         }
@@ -411,5 +445,46 @@ mod tests {
         let bytes = bincode::serialize(&idx).expect("serialize");
         let restored: CompositeIndex = bincode::deserialize(&bytes).expect("deserialize");
         assert_eq!(restored.doc_count(), 1, "the load path rebuilds the count");
+    }
+
+    /// #662: the blob-key flag follows the index's writes, is monotonic on
+    /// removal, and the load path / log replay rebuild it from the keys.
+    #[test]
+    fn the_blob_key_flag_follows_writes_replay_and_reload() {
+        use crate::document::hako_doc::HakoDoc;
+
+        let definition = def();
+        let mut idx = CompositeIndex::new(definition.clone());
+        assert!(!idx.has_blob_key());
+
+        let mut inline = HakoDoc::default();
+        inline.insert("cat", Value::String("inline".into()));
+        idx.index_document("d1", &inline);
+        assert!(!idx.has_blob_key(), "an inline String key is not a blob key");
+
+        let mut blob = HakoDoc::default();
+        blob.insert("cat", Value::BlobLink { offset: 7, len: 9 });
+        idx.index_document("d2", &blob);
+        assert!(idx.has_blob_key(), "a BlobLink key sets the flag");
+
+        // A snapshot does not carry the derived flag: the load path rebuilds
+        // it from the persisted payload tags.
+        let bytes = bincode::serialize(&idx).expect("serialize");
+        let restored: CompositeIndex = bincode::deserialize(&bytes).expect("deserialize");
+        assert!(restored.has_blob_key(), "the load path rebuilds the flag");
+
+        // Monotonic in memory: removing the blob document does not clear it.
+        idx.remove_document("d2", &blob);
+        assert!(idx.has_blob_key(), "the flag stays set after removal");
+
+        // Log replay inserts raw entries: the tag scan must set it there too.
+        let mut replayed = CompositeIndex::new(definition.clone());
+        let key_bytes = encode_composite_key(
+            &definition,
+            &[Value::BlobLink { offset: 1, len: 2 }],
+            "d3",
+        );
+        replayed.insert_entry(CompositeKey::new(&definition, key_bytes), Arc::from("d3"));
+        assert!(replayed.has_blob_key(), "log replay sets the flag");
     }
 }
