@@ -17,6 +17,8 @@
 //! sweep answers the shape.
 
 use hakodb::config::{DurabilityMode, HakoConfig};
+use hakodb::index::composite::definition::SortDirection;
+use hakodb::query::plan::ScanType;
 use hakodb::document::hako_doc::HakoDoc;
 use hakodb::document::value::Value;
 use hakodb::engine::Hako;
@@ -192,5 +194,244 @@ fn the_inline_string_field_with_a_binary_filter_stays_a_non_match() {
         ids(&db, eq_token(Value::Binary(b"plain".to_vec()))).is_empty(),
         "an inline String must not match a Binary filter"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// #662: the same fail-closed rule for a COMPOSITE index over a blob-backed
+// field. The composite tree key carries a bare BlobLink tag (11) for the
+// blob row, while a `String`/`Binary` probe/range is built with the value's
+// own tags (4/5). A backfilled tree used to inflate the blob to its inline
+// String/Binary first, so a create-after-seed index stored the value's own
+// tag and only hid the type mismatch for the other filter type - both
+// orders must agree with the sweep.
+// ---------------------------------------------------------------------------
+
+fn composite_index(db: &Hako) {
+    db.create_composite_index(
+        "recs",
+        vec![("token".to_string(), SortDirection::Asc)],
+    )
+    .expect("composite index");
+}
+
+fn open_seeded_with_composite(label: &str, index_first: bool) -> (Hako, std::path::PathBuf) {
+    let dir = tmp(label);
+    let db = open(&dir);
+    if index_first {
+        composite_index(&db);
+    }
+    seed(&db);
+    if !index_first {
+        composite_index(&db);
+    }
+    assert!(db.await_quiescent(Duration::from_secs(60)));
+    (db, dir)
+}
+
+fn text_bytes() -> String {
+    String::from_utf8(blob_bytes()).expect("utf8")
+}
+
+fn sweep_ref(label: &str) -> (Hako, std::path::PathBuf) {
+    let dir = tmp(label);
+    let db = open(&dir);
+    seed(&db);
+    (db, dir)
+}
+
+fn assert_blob_queries_fail_closed(index_first: bool) {
+    let label = if index_first { "first" } else { "after" };
+    let (db, dir) = open_seeded_with_composite(&format!("composite-blob-{label}"), index_first);
+    let (sweep, sweep_dir) = sweep_ref(&format!("composite-blob-{label}-sweep"));
+    let blob_text = text_bytes();
+    let blob_bin = Value::Binary(blob_bytes());
+
+    let queries = vec![
+        eq_token(blob_bin.clone()),
+        eq_token(Value::String(blob_text.clone())),
+        Query::new("recs").where_filter(
+            "token",
+            Operator::In,
+            Value::Array(vec![blob_bin.clone(), Value::Binary(b"other".to_vec())]),
+        ),
+        Query::new("recs").where_filter(
+            "token",
+            Operator::Gt,
+            Value::String("z".into()),
+        ),
+        Query::new("recs").where_filter(
+            "token",
+            Operator::Lt,
+            Value::String("z".into()),
+        ),
+        Query::new("recs").where_filter(
+            "token",
+            Operator::Gte,
+            Value::Binary(b"z".to_vec()),
+        ),
+        Query::new("recs").where_filter(
+            "token",
+            Operator::Ne,
+            Value::String(blob_text.clone()),
+        ),
+    ];
+
+    for q in queries {
+        let plan = db.explain(q.clone()).expect("explain");
+        assert!(
+            matches!(plan.scan, ScanType::FullCollection),
+            "a blob-holding composite must not claim a String/Binary filter ({label}), plan {:?} for {:?}",
+            plan.scan,
+            q
+        );
+        assert_eq!(
+            ids(&db, q.clone()),
+            ids(&sweep, q.clone()),
+            "composite index must agree with the sweep ({label}) for {:?}",
+            q
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&sweep_dir);
+}
+
+#[test]
+fn composite_blob_filter_agrees_when_index_is_built_after_seed() {
+    assert_blob_queries_fail_closed(false);
+}
+
+#[test]
+fn composite_blob_filter_agrees_when_index_exists_before_seed() {
+    assert_blob_queries_fail_closed(true);
+}
+
+/// The control: a composite over an inline field holds no blob key, so the
+/// index plan stays in place and answers the row.
+#[test]
+fn composite_inline_control_keeps_the_index_plan() {
+    let dir = tmp("composite-inline");
+    let db = open(&dir);
+    for i in 0..FILLER {
+        let mut doc = HakoDoc::default();
+        doc.insert("n", Value::Int(i as i64));
+        doc.insert("token", Value::String(format!("tok{i:06}")));
+        db.put("recs", &format!("f{i}"), &doc).expect("put");
+    }
+    assert!(db.await_quiescent(Duration::from_secs(60)));
+    composite_index(&db);
+    assert!(db.await_quiescent(Duration::from_secs(60)));
+
+    let q = Query::new("recs").where_filter("token", Operator::Eq, Value::String("tok000123".into()));
+    let plan = db.explain(q.clone()).expect("explain");
+    assert!(
+        matches!(
+            plan.scan,
+            ScanType::CompositeIndex { .. } | ScanType::CompositeIndexRange { .. }
+        ),
+        "an inline composite must still serve the filter, got {:?}",
+        plan.scan
+    );
+    assert_eq!(ids(&db, q), vec!["f123".to_string()]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+/// #662: a composite plan cached before the tree first held a blob key must
+/// be re-planned once the blob lands. The range form is the one the
+/// ambiguous-class precheck does not sweep (a plain String bound is not a
+/// bridged bound), so the cache recheck is what expires the cached claim.
+fn seed_inline_tokens(db: &Hako) {
+    for i in 0..FILLER {
+        let mut doc = HakoDoc::default();
+        doc.insert("n", Value::Int(i as i64));
+        doc.insert("token", Value::String(format!("m{i:06}")));
+        db.put("recs", &format!("f{i}"), &doc).expect("put");
+    }
+}
+
+#[test]
+fn composite_blob_range_plan_cache_rechecks() {
+    let dir = tmp("composite-blob-cache");
+    let db = open(&dir);
+    seed_inline_tokens(&db);
+    assert!(db.await_quiescent(Duration::from_secs(60)));
+    composite_index(&db);
+    assert!(db.await_quiescent(Duration::from_secs(60)));
+
+    let q = Query::new("recs").where_filter("token", Operator::Gt, Value::String("m".into()));
+    assert!(
+        matches!(
+            db.explain(q.clone()).expect("explain").scan,
+            ScanType::CompositeIndexRange { .. }
+        ),
+        "the inline composite range plan should be cached"
+    );
+    assert_eq!(ids(&db, q.clone()).len(), FILLER);
+
+    // A blob-backed row lands after the plan was cached. Its bytes sort
+    // BELOW the bound ("aaa..." < "m"), but the off-heap blob is indexed
+    // under tag 11, which sorts above the String tag - the cached String
+    // range claim would wrongly include it (and a String bound above the
+    // blob would wrongly exclude it).
+    let below_bound = "a".repeat(THRESHOLD * 4);
+    let mut blob = HakoDoc::default();
+    blob.insert("token", Value::String(below_bound.clone()));
+    db.put("recs", "blob1", &blob).expect("put blob");
+    assert!(db.await_quiescent(Duration::from_secs(60)));
+
+    let plan = db.explain(q.clone()).expect("explain");
+    assert!(
+        matches!(plan.scan, ScanType::FullCollection),
+        "the cached composite range claim must expire once a blob key lands, got {:?}",
+        plan.scan
+    );
+    let got = ids(&db, q.clone());
+    assert!(
+        !got.contains(&"blob1".to_string()),
+        "the sweep must exclude the blob row below the bound after the cache recheck, got {got:?}"
+    );
+
+    // The reference: a fresh collection with the same documents, no index.
+    let sweep_dir = tmp("composite-blob-cache-sweep");
+    let sweep = open(&sweep_dir);
+    seed_inline_tokens(&sweep);
+    let mut blob = HakoDoc::default();
+    blob.insert("token", Value::String(below_bound));
+    sweep.put("recs", "blob1", &blob).expect("put blob");
+    assert!(sweep.await_quiescent(Duration::from_secs(60)));
+    assert_eq!(got, ids(&sweep, q));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&sweep_dir);
+}
+
+/// Cold persistence: the composite tree and its blob-key tag survive a
+/// reopen (snapshot/load path rebuilds the derived flag; the index.log
+/// replay sets it via `insert_entry`).
+#[test]
+fn composite_blob_filter_agrees_after_reopen() {
+    let dir = tmp("composite-blob-reopen");
+    {
+        let db = open(&dir);
+        composite_index(&db);
+        seed(&db);
+        assert!(db.await_quiescent(Duration::from_secs(60)));
+        let blob_bin = Value::Binary(blob_bytes());
+        let q = eq_token(blob_bin);
+        assert_eq!(ids(&db, q), vec!["blob1".to_string()]);
+    }
+
+    let db = open(&dir);
+    assert!(db.await_quiescent(Duration::from_secs(60)));
+    assert!(db.is_indexes_ready());
+    let blob_bin = Value::Binary(blob_bytes());
+    let q = eq_token(blob_bin);
+    let plan = db.explain(q.clone()).expect("explain");
+    assert!(
+        matches!(plan.scan, ScanType::FullCollection),
+        "a reopened blob-holding composite must keep failing closed, got {:?}",
+        plan.scan
+    );
+    assert_eq!(ids(&db, q), vec!["blob1".to_string()]);
     let _ = std::fs::remove_dir_all(&dir);
 }

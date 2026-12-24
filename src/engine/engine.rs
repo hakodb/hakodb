@@ -11704,7 +11704,7 @@ impl Hako {
     fn spawn_composite_backfill(
         idx_mgr: Arc<RwLock<IndexManager>>,
         persist_ptr: Arc<Mutex<IndexStorage>>,
-        enc_key: Option<String>,
+        _enc_key: Option<String>,
         backfill_count: Arc<AtomicUsize>,
         shard_arc: Arc<RwLock<StorageEngine>>,
         index_id: u32,
@@ -11744,10 +11744,24 @@ impl Hako {
                     resolved_data.retain(|(key, ptr, _)| storage.pointer_is_current(key, ptr));
                 }
 
+                // #662: index the same shape live writes index. BlobLink
+                // fields stay bare tag-11 keys (only vector fields inflate,
+                // exactly like the live worker) so a backfilled composite
+                // over a blob field fails closed like a live one.
+                let collection = mgr
+                    .composite
+                    .get(index_id)
+                    .map(|i| i.definition.collection.clone())
+                    .unwrap_or_default();
+                let vec_fields: Vec<String> = mgr
+                    .vector
+                    .get(&collection)
+                    .map(|m| m.keys().cloned().collect())
+                    .unwrap_or_default();
                 if let Some(composite_idx) = mgr.composite.get_mut(index_id) {
                     for (doc_id, _, bytes) in resolved_data {
                         if let Some(mut doc) = HakoDoc::decode(&bytes) {
-                            let _ = resolve_doc_static(&mut doc, &shard_arc, enc_key.as_deref());
+                            resolve_vector_fields(&mut doc, &vec_fields, &shard_arc);
                             composite_idx.index_document(&doc_id, &doc);
 
                             // 2. Insert LEAN KEY into index.log. Filtered
@@ -11917,7 +11931,6 @@ impl Hako {
         index_id: u32,
     ) -> Result<()> {
         self.backfill_inflight.fetch_add(1, Ordering::Relaxed);
-        let enc_key = self.config.encryption_key.clone();
         {
             let _guard = BackfillGuard { counter: Arc::clone(&self.backfill_inflight) };
             let pointers = shard_arc.read().unwrap().get_physical_index_snapshot();
@@ -11935,11 +11948,23 @@ impl Hako {
                 {
                     let mut mgr = self.indexes.write().unwrap();
                     let mut persist = self.index_storage.lock().unwrap();
+                    // #662: same doc shape as live writes (see
+                    // spawn_composite_backfill): only vector fields inflate,
+                    // blob-backed fields keep their bare tag-11 link key.
+                    let collection = mgr
+                        .composite
+                        .get(index_id)
+                        .map(|i| i.definition.collection.clone())
+                        .unwrap_or_default();
+                    let vec_fields: Vec<String> = mgr
+                        .vector
+                        .get(&collection)
+                        .map(|m| m.keys().cloned().collect())
+                        .unwrap_or_default();
                     if let Some(idx) = mgr.composite.get_mut(index_id) {
                         for (doc_id, bytes) in resolved {
                             if let Some(mut doc) = HakoDoc::decode(&bytes) {
-                                let _ =
-                                    resolve_doc_static(&mut doc, shard_arc, enc_key.as_deref());
+                                resolve_vector_fields(&mut doc, &vec_fields, shard_arc);
                                 idx.index_document(&doc_id, &doc);
                                 // Lean key into index.log (same as the
                                 // async backfill — recovery parity).
@@ -12537,6 +12562,31 @@ fn copy_collection_dir(src: &std::path::Path, dst: &std::path::Path) -> Result<(
         }
     }
     Ok(())
+}
+
+/// #662: inflate only the fields a vector index owns - the live worker's
+/// `resolve_vector_blobs` shape - leaving every other BlobLink in place so
+/// composite backfill indexes the same tag-11 keys live writes index.
+fn resolve_vector_fields(
+    doc: &mut HakoDoc,
+    vec_fields: &[String],
+    shard_arc: &Arc<RwLock<StorageEngine>>,
+) {
+    if vec_fields.is_empty()
+        || !vec_fields
+            .iter()
+            .any(|f| matches!(doc.get(f), Some(Value::BlobLink { .. })))
+    {
+        return;
+    }
+    let mut inflated = doc.clone();
+    if resolve_doc_static(&mut inflated, shard_arc, None).is_ok() {
+        for f in vec_fields {
+            if let Some(v) = inflated.get(f) {
+                doc.insert(f.clone(), v.clone());
+            }
+        }
+    }
 }
 
 pub(crate) fn resolve_doc_static(
