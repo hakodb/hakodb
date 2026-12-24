@@ -703,3 +703,209 @@ fn a_server_timestamp_keeps_the_document_value() {
     }
     assert_eq!(projected[3].1.get("score"), Some(&Value::ServerTimestamp));
 }
+
+/// #774: the projected lane (`query_projected`) also answers the covering
+/// range from the index bytes, with the same rows, values and timestamps.
+#[test]
+fn projected_range_rides_the_covering_composite() {
+    let _guard = serial();
+    let db = open(&dir("proj-range"), 2000);
+    let q = Query::new(COLL)
+        .where_filter("key", Operator::Gt, Value::String("k00500".into()))
+        .order_by("key", true)
+        .limit(50);
+    assert!(
+        matches!(
+            db.explain(q.clone()).expect("explain").scan,
+            ScanType::CompositeIndexRange { .. }
+        ),
+        "the range shape must ride the composite"
+    );
+    let rep = db
+        .explain_report(
+            q.clone()
+                .select_fields(vec!["key".into(), "score".into()]),
+        )
+        .expect("explain_report");
+    assert!(rep.covering, "range projection must report covering: {rep}");
+
+    let before = covering_read_runs();
+    let fields = vec!["key".to_string(), "score".to_string()];
+    let fast = db.query_projected(q.clone(), &fields).expect("projected");
+    assert_eq!(covering_read_runs(), before + 1, "the covering read must fire");
+    let slow = db
+        .query_projected(q.clone(), &["key".into(), "score".into(), "tenant".into()])
+        .expect("pointer");
+    assert_eq!(fast.len(), 50);
+    assert_eq!(fast.len(), slow.len());
+    for ((id_a, fields_a), (id_b, fields_b)) in fast.iter().zip(slow.iter()) {
+        assert_eq!(id_a, id_b);
+        for field in &fields {
+            assert_eq!(
+                fields_a.iter().find(|(k, _)| k == field).map(|(_, v)| v),
+                fields_b.iter().find(|(k, _)| k == field).map(|(_, v)| v),
+                "field {field} must match the pointer path"
+            );
+        }
+    }
+    // The decoded lane still returns the same page with timestamps.
+    let decoded = db
+        .query(q.clone().select_fields(fields.clone()))
+        .expect("decoded");
+    assert_eq!(decoded.len(), fast.len());
+    for (id_a, doc_a) in decoded.iter() {
+        let row = fast.iter().find(|(id_b, _)| id_b == id_a).expect("same row");
+        assert_eq!(doc_a.get("key"), row.1.iter().find(|(k, _)| k == "key").map(|(_, v)| v));
+        assert_eq!(doc_a.get("score"), row.1.iter().find(|(k, _)| k == "score").map(|(_, v)| v));
+    }
+}
+
+/// #774: a secondary range scan carries its indexed field in the key, so a
+/// projection of that field (+ id) is answered without the document.
+#[test]
+fn secondary_range_covers_its_indexed_field() {
+    let _guard = serial();
+    // Only a secondary index on `key` - no composite competing for the walk.
+    let db = Hako::open(
+        dir("sec-range"),
+        HakoConfig {
+            background_maintenance: false,
+            ..Default::default()
+        },
+    )
+    .expect("open");
+    let batch: Vec<_> = (0..500)
+        .map(|i| BatchMutation::Put {
+            collection: COLL.to_string(),
+            doc_id: format!("k{i:05}"),
+            doc: doc(i),
+        })
+        .collect();
+    db.write_batch(batch).expect("seed");
+    db.ensure_indexes(&IndexSchema {
+        secondary: vec![(COLL.to_string(), "key".into())],
+        composite: vec![],
+        fts: vec![],
+        vector: vec![],
+        tracked: vec![],
+    })
+    .expect("indexes");
+    assert!(db.await_quiescent(Duration::from_secs(30)));
+    let q = Query::new(COLL)
+        .where_filter("key", Operator::Gte, Value::String("k00100".into()))
+        .order_by("key", true)
+        .limit(25);
+    let plan = db.explain(q.clone()).expect("explain");
+    assert!(
+        matches!(plan.scan, ScanType::SecondaryIndexRange { .. }),
+        "expected the secondary range on key, got {:?}",
+        plan.scan
+    );
+    let rep = db
+        .explain_report(q.clone().select_fields(vec!["key".into()]))
+        .expect("explain_report");
+    assert!(rep.covering, "secondary range must report covering: {rep}");
+
+    let before = covering_read_runs();
+    let rows = db
+        .query(q.clone().select_fields(vec!["key".into()]))
+        .expect("query");
+    assert_eq!(covering_read_runs(), before + 1, "the covering read must fire");
+    assert_eq!(rows.len(), 25);
+    let plain = db
+        .query(q.clone().select_fields(vec!["key".into(), "tenant".into()]))
+        .expect("pointer");
+    assert_eq!(rows.len(), plain.len());
+    for ((id_a, doc_a), (id_b, doc_b)) in rows.iter().zip(plain.iter()) {
+        assert_eq!(id_a, id_b);
+        assert_eq!(doc_a.get("key"), doc_b.get("key"));
+        assert_eq!(doc_a._time, doc_b._time);
+        assert!(doc_a.get("key").is_some());
+    }
+    // A projection outside the secondary key keeps the pointer path.
+    let before = covering_read_runs();
+    let _ = db
+        .query(q.select_fields(vec!["score".into()]))
+        .expect("non-covering");
+    assert_eq!(covering_read_runs(), before, "outside the key stays on the pointer path");
+}
+
+/// #774: a deleted document must not answer from the covering range either.
+#[test]
+fn projected_range_skips_deleted_rows() {
+    let _guard = serial();
+    let db = open(&dir("proj-deleted"), 500);
+    let q = Query::new(COLL)
+        .order_by("key", true)
+        .limit(25);
+    let before = db
+        .query_projected(q.clone(), &["key".into(), "score".into()])
+        .expect("first");
+    assert_eq!(before.len(), 25);
+    let deleted = before[3].0.clone();
+    db.delete(COLL, &deleted).expect("delete");
+    assert!(db.await_quiescent(Duration::from_secs(30)));
+    let after = db
+        .query_projected(q, &["key".into(), "score".into()])
+        .expect("after");
+    assert_eq!(after.len(), 25);
+    assert!(!after.iter().any(|(id, _)| id == &deleted));
+}
+
+/// #774: the plain `offset` shape on a composite range is answered from the
+/// key bytes with the offset skipped before the page is materialized.
+#[test]
+fn range_offset_reading_is_covered() {
+    let _guard = serial();
+    let db = open(&dir("range-offset"), 1000);
+    let q = Query::new(COLL)
+        .order_by("key", true)
+        .limit(10)
+        .offset(200);
+    let before = covering_read_runs();
+    let rows = db
+        .query(q.clone().select_fields(vec!["key".into(), "score".into()]))
+        .expect("query");
+    assert_eq!(covering_read_runs(), before + 1, "the covering read must fire");
+    assert_eq!(rows.len(), 10);
+    let full = db
+        .query(q.select_fields(vec!["key".into(), "score".into(), "tenant".into()]))
+        .expect("pointer");
+    assert_eq!(
+        rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+        full.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>()
+    );
+}
+
+/// #774: a real cursor window (`start_after`) on the covering composite is
+/// answered from the key bytes through `query_projected` too.
+#[test]
+fn projected_cursor_window_rides_the_covering_composite() {
+    let _guard = serial();
+    let db = open(&dir("proj-cursor"), 2000);
+    let mut q = Query::new(COLL)
+        .order_by("key", true)
+        .limit(10);
+    q.start_after = Some(vec![Value::String("k00500".into())]);
+    let plan = db.explain(q.clone()).expect("explain");
+    assert!(
+        matches!(plan.scan, ScanType::CompositeIndexRange { .. }),
+        "the cursor window must ride the composite: {:?}",
+        plan.scan
+    );
+    let before = covering_read_runs();
+    let fast = db
+        .query_projected(q.clone(), &["key".into(), "score".into()])
+        .expect("projected");
+    assert_eq!(covering_read_runs(), before + 1, "the covering read must fire");
+    assert_eq!(fast.len(), 10);
+    let slow = db
+        .query_projected(q, &["key".into(), "score".into(), "tenant".into()])
+        .expect("pointer");
+    assert_eq!(
+        fast.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+        slow.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+        "the cursor window must keep the same rows and order"
+    );
+    assert!(fast.first().is_some_and(|(id, _)| id.as_str() > "k00500"));
+}

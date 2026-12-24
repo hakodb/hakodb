@@ -5644,7 +5644,8 @@ impl Hako {
             offset: plan.offset,
             projection: plan.projection.clone(),
             distinct: plan.distinct.clone(),
-            covering: plan.covering_projection().is_some(),
+            covering: plan.covering_projection().is_some()
+                || crate::query::executor::executor::covering_scan_available(&plan, &indexes),
             available_indexes: available,
             estimated_selectivity,
             plan_reason,
