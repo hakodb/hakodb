@@ -799,6 +799,15 @@ fn write_json_value(out: &mut Vec<u8>, v: &Value) {
     }
 }
 
+/// #774: the write timestamp from a stored document's header, without
+/// constructing a view or touching the body.
+pub(crate) fn encoded_time(bytes: &[u8]) -> Option<i64> {
+    if bytes.len() < 12 || bytes[0] != MAGIC || bytes[1] != VERSION {
+        return None;
+    }
+    Some(i64::from_le_bytes(bytes[2..10].try_into().ok()?))
+}
+
 pub struct HakoDocView<'a> {
     bytes: &'a [u8],
     fields_count: u16,

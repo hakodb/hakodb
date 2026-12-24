@@ -738,18 +738,129 @@ fn projected_order_value<'a>(
     }
 }
 
-/// The per-query setup of a covering read (hakodb#388).
+/// Where a covering read's field values come from.
+enum CoveringSource {
+    Composite {
+        /// The composite's field indexes to decode, ascending.
+        wanted: Vec<usize>,
+        /// For each result field (document order), the slot of its value in
+        /// the decoded values.
+        slot_of_field: Vec<usize>,
+    },
+    /// A secondary range key carries only the indexed field; the projection
+    /// must be a subset of it.
+    Secondary,
+}
+
+/// The per-query setup of a covering read (hakodb#388, #774).
 struct CoveringScan<'a> {
-    def: &'a crate::index::composite::definition::CompositeIndexDefinition,
-    /// The composite's field indexes to decode, ascending.
-    wanted: Vec<usize>,
-    /// For each result field (document order), the slot of its value in the
-    /// decoded values.
-    slot_of_field: Vec<usize>,
+    source: CoveringSource,
     /// The result field names, interned once per query (not per row).
     names: Vec<Arc<str>>,
     /// The projection prefixes, for the per-row fallback.
     prefixes: Vec<&'a str>,
+}
+
+/// Build the covering-read setup for `plan` (#774): composite range and
+/// secondary range scans whose key bytes carry the projected/ordering fields.
+/// Fail-closed: anything the key cannot answer returns `None` (pointer path).
+fn prepare_covering<'a>(
+    plan: &'a QueryPlan,
+    indexes: &'a IndexManager,
+) -> Option<CoveringScan<'a>> {
+    // #444: an index update in flight means the tree can still carry a
+    // row's previous value; the covering path builds the row from the KEY
+    // and cannot verify - it declines.
+    if index_update_in_flight(plan)
+        || plan.projection.is_empty()
+        || !plan.filters_satisfied_by_index
+        || !plan.or_groups.is_empty()
+        || !plan.elem_match.is_empty()
+        || !plan.not_groups.is_empty()
+        || !plan.order_by_satisfied
+        || plan.scan_limit.is_none()
+    {
+        return None;
+    }
+    let mut names: Vec<&str> = Vec::new();
+    for f in plan
+        .projection
+        .iter()
+        .map(|p| p.as_str())
+        .chain(plan.order_by.iter().map(|o| o.field.as_str()))
+    {
+        // `id` is the row key (the caller already has it); `_time` is the
+        // header. A dotted name is a nested path: the index holds the flat
+        // value - the pointer path decodes the whole field.
+        if f == "_time" || f.contains('.') {
+            return None;
+        }
+        if f == "id" {
+            continue;
+        }
+        if !names.contains(&f) {
+            names.push(f);
+        }
+    }
+    names.sort_unstable();
+    let source = match &plan.scan {
+        ScanType::CompositeIndexRange { index_id, .. } => {
+            let idx = indexes.composite.get(*index_id)?;
+            let def = &idx.definition;
+            // A unique+dense composite materialises a missing field as NULL,
+            // so its key can hold a value the document does not have.
+            if def.unique && !def.sparse {
+                return None;
+            }
+            let mut composite_pos = Vec::with_capacity(names.len());
+            for n in &names {
+                let pos = def.fields.iter().position(|f| f.field == *n)?;
+                composite_pos.push(pos);
+            }
+            let mut wanted = composite_pos.clone();
+            wanted.sort_unstable();
+            wanted.dedup();
+            let mut slot_of_field = Vec::with_capacity(names.len());
+            for c in &composite_pos {
+                let slot = wanted.iter().position(|w| w == c)?;
+                slot_of_field.push(slot);
+            }
+            CoveringSource::Composite {
+                wanted,
+                slot_of_field,
+            }
+        }
+        ScanType::SecondaryIndexRange { field, .. } => {
+            if names.len() > 1 || (names.len() == 1 && names[0] != field.as_str()) {
+                return None;
+            }
+            let sec = indexes
+                .secondary
+                .get(&plan.collection)?
+                .get(field.as_str())?;
+            // A blob-keyed secondary index holds tag-11 keys only; the
+            // document fallback would answer every row - decline it.
+            if sec.has_blob_key() {
+                return None;
+            }
+            CoveringSource::Secondary
+        }
+        _ => return None,
+    };
+    Some(CoveringScan {
+        source,
+        names: names
+            .iter()
+            .map(|n| crate::document::hako_doc::intern_field(n))
+            .collect(),
+        prefixes: crate::document::value::projection_prefixes(&plan.projection),
+    })
+}
+
+/// #774: does the plan have a covering read the executor can answer from
+/// index bytes? Shared by the executor and `explain_report`.
+pub(crate) fn covering_scan_available(plan: &QueryPlan, indexes: &IndexManager) -> bool {
+    prepare_covering(plan, indexes).is_some()
 }
 
 impl ParallelQueryExecutor {
@@ -4382,6 +4493,43 @@ impl ParallelQueryExecutor {
             offset_to_apply_later = 0;
         }
 
+        // Covering read (#388/#774) for the projected lane: the same shared
+        // setup as the decoded lane. `clear` only when the store is empty
+        // check: the pointer path below handles the rest.
+        {
+            let skip_in_scan = if can_push_offset { plan.offset.unwrap_or(0) } else { 0 };
+            let max_ids = plan
+                .scan_limit
+                .map(|l| if can_push_offset { l.saturating_sub(skip_in_scan) } else { l })
+                .unwrap_or(usize::MAX);
+            if let Some(mut rows) =
+                self.execute_covering_scan(&storage_arc, indexes, &plan, skip_in_scan, max_ids)
+            {
+                let may_hide_xtype = rows.is_empty() && Self::index_may_hide_xtype(&plan);
+                if !may_hide_xtype {
+                    if offset_to_apply_later > 0 {
+                        let skip = offset_to_apply_later.min(rows.len());
+                        rows.drain(..skip);
+                    }
+                    if let Some(limit) = plan.limit {
+                        rows.truncate(limit);
+                    }
+                    let prefixes = crate::document::value::projection_prefixes(&original_projection);
+                    let mut projected = Vec::with_capacity(rows.len());
+                    for (id, doc) in rows {
+                        let fields: Vec<(String, Value)> = doc
+                            .fields
+                            .into_iter()
+                            .filter(|(k, _)| prefixes.contains(&k.as_ref()))
+                            .map(|(k, v)| (k.to_string(), v))
+                            .collect();
+                        projected.push((id, fields));
+                    }
+                    return Ok(projected);
+                }
+            }
+        }
+
         let docs: Vec<(String, Pointer)> = {
             // Explicitly set the type
             let storage = storage_arc.read().unwrap();
@@ -5351,137 +5499,103 @@ impl ParallelQueryExecutor {
         skip_in_scan: usize,
         max_ids: usize,
     ) -> Option<Vec<(String, HakoDoc)>> {
-        // #444: an index update in flight means the tree can still carry a
-        // row's previous value. The covering path builds the row from the KEY
-        // and never reads the document, so it cannot verify - it must not
-        // answer from the tree while an update is in flight (the pointer
-        // path verifies the row it returns).
-        if index_update_in_flight(plan) {
-            return None;
-        }
-        // Only an index-satisfied, order-satisfied composite scan can be
-        // answered from the index: anything the executor still has to
-        // verify or sort needs the document.
-        if plan.projection.is_empty()
-            || !plan.filters_satisfied_by_index
-            || !plan.or_groups.is_empty()
-            || !plan.elem_match.is_empty()
-            || !plan.not_groups.is_empty()
-            || !plan.order_by_satisfied
-            // The scan limit is the row budget. Without one the walk would
-            // decode every row of the range and throw all but `limit` away —
-            // the pointer path stops at the limit. Only a plan with a known
-            // budget can be answered from the index.
-            || plan.scan_limit.is_none()
-        {
-            return None;
-        }
-        let ScanType::CompositeIndexRange { index_id, ranges, reverse } = &plan.scan else {
-            return None;
-        };
-        let idx = indexes.composite.get(*index_id)?;
-        let def = &idx.definition;
-        // A unique+dense composite materialises a missing field as NULL, so
-        // its key can hold a value the document does not have. Only a
-        // composite that indexes a document with EVERY field can answer.
-        if def.unique && !def.sparse {
-            return None;
-        }
-        // The result carries the projection plus the ORDER BY fields (the
-        // pointer path decodes them too; the engine prunes them later).
-        // `id` and `_time` are not body fields — the key cannot reproduce
-        // them, so those shapes keep the pointer path.
-        let mut names: Vec<&str> = Vec::new();
-        for f in plan
-            .projection
-            .iter()
-            .map(|p| p.as_str())
-            .chain(plan.order_by.iter().map(|o| o.field.as_str()))
-        {
-            // `id`/`_time` are not body fields — the key cannot reproduce
-            // them. A dotted name is a nested path: the pointer path decodes
-            // the whole top-level field and the engine prunes it, so the
-            // index's flat value is not the same shape.
-            if f == "id" || f == "_time" || f.contains('.') {
-                return None;
-            }
-            if !names.contains(&f) {
-                names.push(f);
-            }
-        }
-        if names.is_empty() {
-            return None;
-        }
-        // The document's fields are sorted by name — match that order exactly.
-        names.sort_unstable();
-        let mut composite_pos = Vec::with_capacity(names.len());
-        for n in &names {
-            let pos = def.fields.iter().position(|f| f.field == *n)?;
-            composite_pos.push(pos);
-        }
-        // The decoder walks the composite's fields in index order.
-        let mut wanted = composite_pos.clone();
-        wanted.sort_unstable();
-        wanted.dedup();
-        let mut slot_of_field = Vec::with_capacity(names.len());
-        for c in &composite_pos {
-            let slot = wanted.iter().position(|w| w == c)?;
-            slot_of_field.push(slot);
-        }
-        let cover = CoveringScan {
-            def,
-            wanted,
-            slot_of_field,
-            names: names
-                .iter()
-                .map(|n| crate::document::hako_doc::intern_field(n))
-                .collect(),
-            prefixes: crate::document::value::projection_prefixes(&plan.projection),
-        };
-
+        let cover = prepare_covering(plan, indexes)?;
         let storage = storage_arc.read().unwrap();
         let mut out: Vec<(String, HakoDoc)> = Vec::new();
-        let mut values: Vec<Value> = Vec::with_capacity(cover.wanted.len());
+        let mut values: Vec<Value> = Vec::with_capacity(match &cover.source {
+            CoveringSource::Composite { wanted, .. } => wanted.len(),
+            CoveringSource::Secondary => 0,
+        });
         let mut skipped = 0usize;
-        for (start_bound, end_bound) in ranges {
-            // An inverted range (a filter that cannot match) would panic the
-            // map, and it matches no row (#473).
-            if Self::range_is_empty(start_bound, end_bound) {
-                continue;
-            }
-            let iter = idx.tree.range((start_bound.clone(), end_bound.clone()));
-            if *reverse {
-                for (key, doc_id) in iter.rev() {
-                    if skipped < skip_in_scan {
-                        skipped += 1;
+        match &plan.scan {
+            ScanType::CompositeIndexRange { index_id, ranges, reverse } => {
+                let idx = indexes.composite.get(*index_id)?;
+                let def = &idx.definition;
+                for (start_bound, end_bound) in ranges {
+                    // An inverted range (a filter that cannot match) would panic
+                    // the map, and it matches no row (#473).
+                    if Self::range_is_empty(start_bound, end_bound) {
                         continue;
                     }
-                    Self::covering_row(
-                        &storage, plan, &cover, key.as_bytes(), doc_id, &mut values, &mut out,
-                    );
+                    let iter = idx.tree.range((start_bound.clone(), end_bound.clone()));
+                    if *reverse {
+                        for (key, doc_id) in iter.rev() {
+                            if skipped < skip_in_scan {
+                                skipped += 1;
+                                continue;
+                            }
+                            if Self::covering_composite_row(
+                                &storage, plan, &cover, def, key.as_bytes(), doc_id,
+                                &mut values, &mut out,
+                            ) && out.len() >= max_ids
+                            {
+                                break;
+                            }
+                        }
+                    } else {
+                        for (key, doc_id) in iter {
+                            if skipped < skip_in_scan {
+                                skipped += 1;
+                                continue;
+                            }
+                            if Self::covering_composite_row(
+                                &storage, plan, &cover, def, key.as_bytes(), doc_id,
+                                &mut values, &mut out,
+                            ) && out.len() >= max_ids
+                            {
+                                break;
+                            }
+                        }
+                    }
                     if out.len() >= max_ids {
                         break;
                     }
                 }
-            } else {
-                for (key, doc_id) in iter {
-                    if skipped < skip_in_scan {
-                        skipped += 1;
-                        continue;
-                    }
-                    Self::covering_row(
-                        &storage, plan, &cover, key.as_bytes(), doc_id, &mut values, &mut out,
-                    );
-                    if out.len() >= max_ids {
-                        break;
+            }
+            ScanType::SecondaryIndexRange { field, start, end, reverse } => {
+                let sec = indexes.secondary.get(&plan.collection)?.get(field.as_str())?;
+                if !Self::range_is_empty(start, end) {
+                    let range_iter = sec.get_map().range((start.clone(), end.clone()));
+                    let mut visit = |key: &crate::index::index_key::IndexKey,
+                                     ids: &std::collections::BTreeSet<Arc<str>>,
+                                     reverse_ids: bool|
+                     -> bool {
+                        let mut seen: Vec<&Arc<str>> = ids.iter().collect();
+                        if reverse_ids {
+                            seen.reverse();
+                        }
+                        for doc_id in seen {
+                            if skipped < skip_in_scan {
+                                skipped += 1;
+                                continue;
+                            }
+                            Self::covering_secondary_row(
+                                &storage, plan, &cover, key.as_bytes(), doc_id, &mut out,
+                            );
+                            if out.len() >= max_ids {
+                                return false;
+                            }
+                        }
+                        true
+                    };
+                    if *reverse {
+                        for (key, ids) in range_iter.rev() {
+                            if !visit(key, ids, true) {
+                                break;
+                            }
+                        }
+                    } else {
+                        for (key, ids) in range_iter {
+                            if !visit(key, ids, false) {
+                                break;
+                            }
+                        }
                     }
                 }
             }
-            if out.len() >= max_ids {
-                break;
-            }
+            _ => return None,
         }
-        // A row that fell back to the document can carry a blob link — the
+        // A row that fell back to the document can carry a blob link - the
         // fast path resolves those after its decode loop, so do the same.
         if !plan.defer_blobs {
             if let Some(bm) = storage.blob_manager.as_ref() {
@@ -5500,57 +5614,126 @@ impl ParallelQueryExecutor {
         Some(out)
     }
 
-    /// One covering-read row (hakodb#388): the projected values come from
-    /// the composite key; the document supplies the write timestamp and the
-    /// liveness check.
+    /// The live pointer for a covering row and its write timestamp (#774):
+    /// the timestamp is parsed from the document header bytes; liveness is
+    /// the primary map's tombstone check.
+    fn covering_live_time(storage: &StorageEngine, doc_id: &str) -> Option<i64> {
+        let ptr = storage.index.get(doc_id)?;
+        if matches!(ptr, Pointer::Deleted { .. }) {
+            return None;
+        }
+        match ptr {
+            Pointer::Inlined(shared) | Pointer::BlobPendingData { data: shared, .. } => {
+                crate::document::hako_doc::encoded_time(shared)
+            }
+            Pointer::BlobPending(doc) => Some(doc._time),
+            other => {
+                let bytes = storage.read_pointer_shared(other).ok().flatten()?;
+                crate::document::hako_doc::encoded_time(&bytes)
+            }
+        }
+    }
+
+    /// One covering-read row from a composite range key (#388/#774). Returns
+    /// true when the row was appended (the caller stops at `max_ids` on
+    /// appended rows; a fallback row that yielded no document returns false).
     #[allow(clippy::too_many_arguments)]
-    fn covering_row(
+    fn covering_composite_row(
+        storage: &StorageEngine,
+        plan: &QueryPlan,
+        cover: &CoveringScan<'_>,
+        def: &crate::index::composite::definition::CompositeIndexDefinition,
+        key: &[u8],
+        doc_id: &str,
+        values: &mut Vec<Value>,
+        out: &mut Vec<(String, HakoDoc)>,
+    ) -> bool {
+        let CoveringSource::Composite {
+            wanted,
+            slot_of_field,
+        } = &cover.source
+        else {
+            return false;
+        };
+        values.clear();
+        let decoded = crate::index::composite::key_encoder::decode_composite_values(
+            def, key, wanted, values,
+        );
+        // The index encodes ServerTimestamp as Null (the same fallback the
+        // secondary index uses), so a Null in the key cannot tell the two
+        // apart - that row comes from the document.
+        let ambiguous_null = decoded && values.iter().any(|v| matches!(v, Value::Null));
+        if !decoded || ambiguous_null {
+            return Self::covering_doc_fallback(storage, plan, cover, doc_id, out);
+        }
+        let time = match Self::covering_live_time(storage, doc_id) {
+            Some(t) => t,
+            None => return false,
+        };
+        let mut fields = Vec::with_capacity(cover.names.len());
+        for (k, name) in cover.names.iter().enumerate() {
+            let slot = slot_of_field[k];
+            let value = std::mem::replace(&mut values[slot], Value::Null);
+            fields.push((name.clone(), value));
+        }
+        out.push((doc_id.to_string(), HakoDoc { fields, _time: time }));
+        true
+    }
+
+    /// One covering-read row from a secondary range key (#774): the key
+    /// decodes the single indexed projection field; the row id is the key's
+    /// document id. A non-scalar or ambiguous key falls back per row.
+    fn covering_secondary_row(
         storage: &StorageEngine,
         plan: &QueryPlan,
         cover: &CoveringScan<'_>,
         key: &[u8],
         doc_id: &str,
-        values: &mut Vec<Value>,
         out: &mut Vec<(String, HakoDoc)>,
     ) {
-        // Liveness: an index entry whose document has since been deleted
-        // must not answer (the pointer path skips it too).
-        let Some(ptr) = storage.index.get(doc_id) else { return; };
-        if matches!(ptr, Pointer::Deleted { .. }) {
-            return;
-        }
-        // The write timestamp lives in the document header — the index does
-        // not carry it.
-        let Ok(Some(bytes)) = storage.read_pointer_shared(ptr) else { return; };
-        let Some(view) = HakoDocView::new(&bytes) else { return; };
-        values.clear();
-        let decoded = crate::index::composite::key_encoder::decode_composite_values(
-            cover.def,
-            key,
-            &cover.wanted,
-            values,
-        );
-        // The index encodes ServerTimestamp as Null (the same fallback the
-        // secondary index uses), so a Null in the key cannot tell the two
-        // apart — that row comes from the document.
-        let ambiguous_null = decoded && values.iter().any(|v| matches!(v, Value::Null));
-        if !decoded || ambiguous_null {
-            // The key does not carry the value losslessly — fall back to the
-            // document for this row.
-            if let Some(doc) = crate::query::executor::worker::unified_match_projected_doc(
-                doc_id, &bytes, plan, &cover.prefixes, &mut crate::query::executor::worker::BlobCtx::new(storage.blob_manager.as_ref()),
-            ) {
-                out.push((doc_id.to_string(), doc));
+        let value = match crate::index::index_key::decode_scalar(key) {
+            Some(v) if !matches!(v, Value::Null) => v,
+            _ => {
+                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id, out);
+                return;
             }
+        };
+        let Some(time) = Self::covering_live_time(storage, doc_id) else {
             return;
-        }
+        };
         let mut fields = Vec::with_capacity(cover.names.len());
-        for (k, name) in cover.names.iter().enumerate() {
-            let slot = cover.slot_of_field[k];
-            let value = std::mem::replace(&mut values[slot], Value::Null);
+        if let Some(name) = cover.names.first() {
             fields.push((name.clone(), value));
         }
-        out.push((doc_id.to_string(), HakoDoc { fields, _time: view._time }));
+        out.push((doc_id.to_string(), HakoDoc { fields, _time: time }));
+    }
+
+    /// The per-row document fallback for a key that does not carry the value
+    /// losslessly (`#388`). Returns true when a document was appended.
+    fn covering_doc_fallback(
+        storage: &StorageEngine,
+        plan: &QueryPlan,
+        cover: &CoveringScan<'_>,
+        doc_id: &str,
+        out: &mut Vec<(String, HakoDoc)>,
+    ) -> bool {
+        let Some(ptr) = storage.index.get(doc_id) else { return false; };
+        if matches!(ptr, Pointer::Deleted { .. }) {
+            return false;
+        }
+        let Ok(Some(bytes)) = storage.read_pointer_shared(ptr) else { return false; };
+        if let Some(doc) = crate::query::executor::worker::unified_match_projected_doc(
+            doc_id,
+            &bytes,
+            plan,
+            &cover.prefixes,
+            &mut crate::query::executor::worker::BlobCtx::new(storage.blob_manager.as_ref()),
+        ) {
+            out.push((doc_id.to_string(), doc));
+            true
+        } else {
+            false
+        }
     }
 }
 
