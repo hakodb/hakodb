@@ -159,6 +159,43 @@ impl PlanCache {
     /// documents that CARRY the field, so its walk answers the collection's
     /// row set only while it covers every document (or the query rejects
     /// the documents without the field).
+    /// #661: does the cached plan's ORDER BY claim ride an index that now
+    /// holds a blob key? Then its walk is the link/tag order, not the value
+    /// order - replan (fail closed to the sweep).
+    fn order_claim_blob_backed(
+        plan: &QueryPlan,
+        indexes: &IndexManager,
+    ) -> bool {
+        let composite_has_order_field = |index_id: u32| {
+            indexes.composite.get(index_id).is_some_and(|idx| {
+                idx.has_blob_key()
+                    && plan
+                        .order_by
+                        .iter()
+                        .any(|o| idx.definition.fields.iter().any(|f| f.field == o.field))
+            })
+        };
+        match &plan.scan {
+            crate::query::plan::ScanType::SecondaryIndexRange { field, .. } => indexes
+                .secondary
+                .get(&plan.collection)
+                .and_then(|m| m.get(field.as_str()))
+                .is_some_and(|sec| sec.has_blob_key()),
+            crate::query::plan::ScanType::CompositeIndex { index_id, .. }
+            | crate::query::plan::ScanType::CompositeIndexRange { index_id, .. } => {
+                composite_has_order_field(*index_id)
+            }
+            crate::query::plan::ScanType::UnionIndex { scans } => scans.iter().any(|s| {
+                matches!(
+                    s,
+                    crate::query::plan::ScanType::CompositeIndex { index_id, .. }
+                        if composite_has_order_field(*index_id)
+                )
+            }),
+            _ => false,
+        }
+    }
+
     fn plan_still_valid(
         plan: &QueryPlan,
         indexes: &IndexManager,
@@ -176,6 +213,14 @@ impl PlanCache {
                 &plan.filters,
                 &plan.or_groups,
             )
+        {
+            return false;
+        }
+        // #661: a blob key that landed after the plan was cached turns the
+        // cached ORDER BY claim into the link/tag order - expire it.
+        if !plan.order_by.is_empty()
+            && plan.order_by_satisfied
+            && Self::order_claim_blob_backed(plan, indexes)
         {
             return false;
         }

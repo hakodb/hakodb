@@ -5459,6 +5459,11 @@ impl Hako {
             .secondary
             .get(&query.collection)?
             .get(distinct.as_str())?;
+        // #661: a blob-keyed index walks the link offset order, not the
+        // value order - the document path sorts by resolved bytes.
+        if d_index.has_blob_key() {
+            return None;
+        }
         let filter = match query.filters.as_slice() {
             [] => None,
             [f] if matches!(f.op, crate::query::filter::Operator::Eq) => Some(f),
@@ -5738,42 +5743,54 @@ impl Hako {
             }
             results.push((hit.id, hit.doc));
         }
-        if !plan.order_by.is_empty() {
-            results.sort_by(|(id_a, doc_a), (id_b, doc_b)| {
-                for order in &plan.order_by {
-                    let cmp = match order.field.as_str() {
-                        "id" => id_a.cmp(id_b),
-                        "_time" => doc_a._time.cmp(&doc_b._time),
-                        _ => {
-                            // #496: a dotted ORDER BY names a NESTED value.
-                            // The flat lookup found nothing, every row
-                            // compared equal and the page kept the walk
-                            // order - the decoded path reads the path.
-                            let av = doc_a.get_path(&order.field);
-                            let bv = doc_b.get_path(&order.field);
-                            av.cmp(&bv)
+        if !plan.order_by.is_empty() || plan.cursor_window.is_some() {
+            // #661: resolve blob-backed sort keys to their bytes (same rule
+            // as `inflate_blobs`); the traverse docs are already inflated by
+            // `find_paths`, so the helper is a no-op for normal rows.
+            let sort_blobs = self.try_get_shard_on_disk(&plan.collection)?
+                .and_then(|shard| shard.read().unwrap().blob_manager.clone());
+            if !plan.order_by.is_empty() {
+                results.sort_by(|(id_a, doc_a), (id_b, doc_b)| {
+                    for order in &plan.order_by {
+                        let cmp = match order.field.as_str() {
+                            "id" => id_a.cmp(id_b),
+                            "_time" => doc_a._time.cmp(&doc_b._time),
+                            _ => {
+                                // #496: a dotted ORDER BY names a NESTED value.
+                                // The flat lookup found nothing, every row
+                                // compared equal and the page kept the walk
+                                // order - the decoded path reads the path.
+                                crate::query::executor::worker::cmp_sort_keys(
+                                    doc_a.get_path(&order.field),
+                                    doc_b.get_path(&order.field),
+                                    sort_blobs.as_deref(),
+                                )
+                            }
+                        };
+                        if cmp != std::cmp::Ordering::Equal {
+                            return if order.ascending { cmp } else { cmp.reverse() };
                         }
-                    };
-                    if cmp != std::cmp::Ordering::Equal {
-                        return if order.ascending { cmp } else { cmp.reverse() };
                     }
-                }
-                std::cmp::Ordering::Equal
-            });
-        }
-        if let Some(window) = &plan.cursor_window {
-            // #486: the cursor window over the ORDER BY key space. The
-            // traverse path never walks the index scan the planner baked
-            // the bounds into, so the window is applied here - after the
-            // sort, before the offset/limit.
-            window.apply(&plan.order_by, &mut results, |field, id, doc| match field {
-                "id" => Value::String(id.clone()),
-                "_time" => Value::Int(doc._time),
-                // #496: the window lives in the ORDER BY key space, so
-                // it reads the ORDER BY value the same way the sort
-                // does - a dotted path names a nested value.
-                _ => doc.get_path(field).cloned().unwrap_or(Value::Null),
-            });
+                    std::cmp::Ordering::Equal
+                });
+            }
+            if let Some(window) = &plan.cursor_window {
+                // #486: the cursor window over the ORDER BY key space. The
+                // traverse path never walks the index scan the planner baked
+                // the bounds into, so the window is applied here - after the
+                // sort, before the offset/limit.
+                window.apply(&plan.order_by, &mut results, |field, id, doc| match field {
+                    "id" => Value::String(id.clone()),
+                    "_time" => Value::Int(doc._time),
+                    // #496: the window lives in the ORDER BY key space, so
+                    // it reads the ORDER BY value the same way the sort
+                    // does - a dotted path names a nested value.
+                    _ => crate::query::executor::worker::resolve_sort_key(
+                        doc.get_path(field).cloned().unwrap_or(Value::Null),
+                        sort_blobs.as_deref(),
+                    ),
+                });
+            }
         }
         let offset = plan.offset.unwrap_or(0);
         if offset > 0 {

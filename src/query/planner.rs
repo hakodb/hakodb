@@ -654,6 +654,16 @@ impl QueryPlanner {
                 if !Self::composite_def_usable(&idx.definition, query) {
                     continue;
                 }
+                // #661: a composite tree holding a blob key walks tag 11,
+                // not the blob's value order - it cannot serve the ORDER BY.
+                if idx.has_blob_key()
+                    && query
+                        .order_by
+                        .iter()
+                        .any(|o| idx.definition.fields.iter().any(|f| f.field == o.field))
+                {
+                    continue;
+                }
                 if !idx.definition.fields.is_empty() && idx.definition.fields[0].field == first_order.field {
                     let mut matches_all = true;
                     let mut reverse_scan = false;
@@ -832,8 +842,12 @@ impl QueryPlanner {
                     // #661's own bug. The route stays as it is: this fix
                     // is about the FILTER claim, and changing the ORDER BY
                     // plan here would change the row order of that lane.
+                    // #661: a blob-keyed secondary index walks the link's
+                    // offset order, not the value order - it cannot serve
+                    // the ORDER BY (the sweep sorts by resolved bytes).
                     if (covers_all || rejects_missing || Self::has_cursor_bounds(query))
                         && !index.has_mixed_numeric_keys()
+                        && !index.has_blob_key()
                     {
                     // #250 follow-up: derive index bounds from filter
                     // ranges on the order field (e.g. `score BETWEEN a AND b
@@ -2037,7 +2051,14 @@ impl QueryPlanner {
             // Direction: composite range scans ascending; matching ascending
             // order is satisfied, descending would need a reverse scan (not
             // yet supported for composite ranges) so leave order unsatisfied.
-            let order_ok = first_order.ascending && idx.definition.fields[order_pos].direction == SortDirection::Asc;
+            // #661: a blob-holding composite cannot serve the value order.
+            let order_ok = first_order.ascending
+                && idx.definition.fields[order_pos].direction == SortDirection::Asc
+                && !(idx.has_blob_key()
+                    && query
+                        .order_by
+                        .iter()
+                        .any(|o| idx.definition.fields.iter().any(|f| f.field == o.field)));
             let mut range_query = query.clone();
             // Reuse P4's range construction on a query limited to the eq + range filters.
             range_query.filters = query.filters.iter()
@@ -2457,8 +2478,15 @@ impl QueryPlanner {
 
                     // 3. Sorting Logic: Does the index cover the ORDER BY clause?
                     if !query.order_by.is_empty() {
+                        // #661: a blob-holding composite walks tag 11, not
+                        // the blob's value order - never claim the sort.
+                        let blob_order = idx.has_blob_key()
+                            && query
+                                .order_by
+                                .iter()
+                                .any(|o| idx.definition.fields.iter().any(|f| f.field == o.field));
                         let start_idx = matched_fields.len();
-                        let mut matches_all_sorts = true;
+                        let mut matches_all_sorts = !blob_order;
                         
                         for (i, q_order) in query.order_by.iter().enumerate() {
                             if let Some(idx_f) = idx.definition.fields.get(start_idx + i) {

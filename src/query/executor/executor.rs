@@ -19,7 +19,7 @@ use super::super::plan::QueryPlan;
 // use super::result_stream::QueryResults;
 use super::scheduler::shard_tasks;
 use super::task::QueryTask;
-use super::worker::{matches_filters_view, run_task, run_task_projected};
+use super::worker::{cmp_sort_keys, matches_filters_view, run_task, run_task_projected};
 
 /// TopN lane firings since process start: operational visibility and test
 /// engagement proof (the parity suite asserts this moves). One Relaxed
@@ -690,7 +690,12 @@ fn cmp_top(a: &TopEntry, b: &TopEntry, orders: &[OrderBy]) -> std::cmp::Ordering
 
 /// Pull one ORDER BY slot per doc from the view: header time, id compare
 /// needs nothing, fields decode a single value (never the whole doc).
-fn top_keys(view: &HakoDocView, orders: &[OrderBy]) -> Vec<TopKey> {
+/// #661: a blob-backed field's link resolves to its bytes for the sort key.
+fn top_keys(
+    view: &HakoDocView,
+    orders: &[OrderBy],
+    blob_manager: Option<&crate::storage::blob::BlobManager>,
+) -> Vec<TopKey> {
     orders
         .iter()
         .map(|o| match o.field.as_str() {
@@ -698,14 +703,18 @@ fn top_keys(view: &HakoDocView, orders: &[OrderBy]) -> Vec<TopKey> {
             "_time" => TopKey::Time(view._time),
             // Dotted ORDER BY (hakodb#71 F2): nested walk off the raw
             // view, Map-only descent, fail-closed absent.
-            f if f.contains('.') => TopKey::Field(view.get_path(f)),
-            f => TopKey::Field(
-                view.iter()
+            f if f.contains('.') => {
+                TopKey::Field(crate::query::executor::worker::resolve_opt_sort_key(view.get_path(f), blob_manager))
+            }
+            f => {
+                let value = view
+                    .iter()
                     .find(|(k, _, _)| *k == f)
                     .and_then(|(_, tag, data)| {
                         crate::document::hako_doc::decode_value(tag, data)
-                    }),
-            ),
+                    });
+                TopKey::Field(crate::query::executor::worker::resolve_opt_sort_key(value, blob_manager))
+            }
         })
         .collect()
 }
@@ -1261,7 +1270,10 @@ impl ParallelQueryExecutor {
                     match field {
                         "id" => crate::document::value::Value::String(id.clone()),
                         "_time" => crate::document::value::Value::Int(doc._time),
-                        _ => doc.get_path(field).cloned().unwrap_or(crate::document::value::Value::Null),
+                        _ => crate::query::executor::worker::resolve_sort_key(
+                            doc.get_path(field).cloned().unwrap_or(crate::document::value::Value::Null),
+                            blob_manager.map(|b| b.as_ref()),
+                        ),
                     }
                 });
             }
@@ -1272,7 +1284,11 @@ impl ParallelQueryExecutor {
                         let cmp = match order.field.as_str() {
                             "id" => id_a.cmp(id_b),
                             "_time" => doc_a._time.cmp(&doc_b._time),
-                            _ => doc_a.get_path(&order.field).cmp(&doc_b.get_path(&order.field)),
+                            _ => cmp_sort_keys(
+                                doc_a.get_path(&order.field),
+                                doc_b.get_path(&order.field),
+                                blob_manager.map(|b| b.as_ref()),
+                            ),
                         };
                         if cmp != std::cmp::Ordering::Equal {
                             return if order.ascending { cmp } else { cmp.reverse() };
@@ -1437,6 +1453,9 @@ impl ParallelQueryExecutor {
 
         // 6. PHASE 6: FINAL SORTING & SLICING
         Self::check_cancel(cancel)?;
+        // #661: ORDER BY sort keys resolve blob links to their bytes (the
+        // same rule `inflate_blobs` applies to the returned docs).
+        let sort_blobs = storage_arc.read().ok().and_then(|g| g.blob_manager.clone());
         // #482: the cursor window, applied before the sort (the window
         // lives in the ORDER BY key space).
         if let Some(window) = &plan.cursor_window {
@@ -1444,7 +1463,10 @@ impl ParallelQueryExecutor {
                 match field {
                     "id" => crate::document::value::Value::String(id.clone()),
                     "_time" => crate::document::value::Value::Int(doc._time),
-                    _ => doc.get_path(field).cloned().unwrap_or(crate::document::value::Value::Null),
+                    _ => crate::query::executor::worker::resolve_sort_key(
+                        doc.get_path(field).cloned().unwrap_or(crate::document::value::Value::Null),
+                        sort_blobs.as_deref(),
+                    ),
                 }
             });
         }
@@ -1458,9 +1480,11 @@ impl ParallelQueryExecutor {
                     _ => {
                         // Dotted ORDER BY (hakodb#71 F2) rides the fetch
                         // hook; single segments behave like `get`.
-                        let av = doc_a.get_path(&order.field);
-                        let bv = doc_b.get_path(&order.field);
-                        av.cmp(&bv)
+                        cmp_sort_keys(
+                            doc_a.get_path(&order.field),
+                            doc_b.get_path(&order.field),
+                            sort_blobs.as_deref(),
+                        )
                     }
                     };
 
@@ -1537,6 +1561,7 @@ impl ParallelQueryExecutor {
         // #532: the guard moves above the closure so the matcher lanes can
         // resolve blob links to their bytes (it was acquired just below).
         let storage = storage_arc.read().unwrap();
+        let sort_blobs = storage.blob_manager.as_deref();
         let filter_match = |id: &str, bytes: &[u8]| -> bool {
             if !need_match || (trust_scan && !stale()) {
                 return true;
@@ -1562,7 +1587,7 @@ impl ParallelQueryExecutor {
                     continue;
                 }
                 let entry = TopEntry {
-                    keys: top_keys(&view, orders),
+                    keys: top_keys(&view, orders, sort_blobs),
                     seq,
                     id: id.clone(),
                     ptr: ptr.clone(),
@@ -1612,7 +1637,7 @@ impl ParallelQueryExecutor {
                         return Ok(true);
                     }
                     let entry = TopEntry {
-                        keys: top_keys(&view, orders),
+                        keys: top_keys(&view, orders, sort_blobs),
                         seq,
                         id: id.to_string(),
                         ptr: ptr.clone(),
@@ -1657,6 +1682,7 @@ impl ParallelQueryExecutor {
             }) else {
                 continue;
             };
+
             if skipped < offset {
                 skipped += 1;
                 continue;
@@ -4514,6 +4540,8 @@ impl ParallelQueryExecutor {
             for handle in handles { results.extend(handle.join().unwrap_or_default()); }
         }
 
+        // #661: ORDER BY sort keys resolve blob links to their bytes.
+        let sort_blobs = storage_arc.read().ok().and_then(|g| g.blob_manager.clone());
         // #482: the cursor window, applied before the sort (the window
         // lives in the ORDER BY key space). The ORDER BY fields ride the
         // projection (see the note above), so the row carries them.
@@ -4521,9 +4549,12 @@ impl ParallelQueryExecutor {
             window.apply(&plan.order_by, &mut results, |field, id, fields| {
                 match field {
                     "id" => crate::document::value::Value::String(id.clone()),
-                    _ => projected_order_value(fields, field)
-                        .cloned()
-                        .unwrap_or(crate::document::value::Value::Null),
+                    _ => crate::query::executor::worker::resolve_sort_key(
+                        projected_order_value(fields, field)
+                            .cloned()
+                            .unwrap_or(crate::document::value::Value::Null),
+                        sort_blobs.as_deref(),
+                    ),
                 }
             });
         }
@@ -4539,11 +4570,11 @@ impl ParallelQueryExecutor {
                         // finds it. This arm used to compare the id - a
                         // placeholder - so the projected path sorted by id
                         // while the decoded path sorted by time.
-                        _ => {
-                            let av = projected_order_value(fields_a, &order.field);
-                            let bv = projected_order_value(fields_b, &order.field);
-                            av.cmp(&bv)
-                        }
+                        _ => crate::query::executor::worker::cmp_sort_keys(
+                            projected_order_value(fields_a, &order.field),
+                            projected_order_value(fields_b, &order.field),
+                            sort_blobs.as_deref(),
+                        ),
                     };
                     if cmp != std::cmp::Ordering::Equal {
                         return if order.ascending { cmp } else { cmp.reverse() };
