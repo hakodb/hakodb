@@ -2677,6 +2677,7 @@ impl ParallelQueryExecutor {
         indexes: &IndexManager,
         plan: &QueryPlan,
         ops: &[AggregateOp],
+        collection_rows: usize,
     ) -> Option<HashMap<String, f64>> {
         if plan.filters.is_empty()
             || plan.has_cursor_bounds
@@ -2759,6 +2760,17 @@ impl ParallelQueryExecutor {
         let prefix_len = values.len();
         for idx in indexes.indexes_for_collection(&plan.collection) {
             if idx.definition.fields.len() <= prefix_len {
+                continue;
+            }
+            // A filtered (partial) index holds only the matching documents -
+            // it cannot answer an unfiltered COUNT/SUM over the Eq prefix.
+            if idx.definition.filter.is_some() {
+                continue;
+            }
+            // A sparse composite drops documents missing any indexed field;
+            // COUNT/SUM over the prefix must see every document (fail closed
+            // unless the tree covers the collection).
+            if idx.doc_count() != collection_rows {
                 continue;
             }
             let fields: Vec<&str> = idx
@@ -3238,6 +3250,18 @@ impl ParallelQueryExecutor {
             if let Some(res) = Self::range_aggregation(indexes, &plan, ops) {
                 return Ok(res);
             }
+            // #779: the composite covering lane answers Eq-prefix shapes from
+            // key bytes and never needs the secondary filter ids collected
+            // below - try it first so Step A's posting lookup/hash set is
+            // skipped when it can answer.
+            if let Some(res) = Self::composite_covering_aggregation_numeric(
+                indexes,
+                &plan,
+                ops,
+                storage_arc.read().unwrap().count_prefix(""),
+            ) {
+                return Ok(res);
+            }
             // Determine if the operation is eligible for RAM-only execution
             let mut filter_ids: Option<hashbrown::HashSet<std::sync::Arc<str>>> = None;
             let mut can_use_fast_path = true;
@@ -3265,17 +3289,7 @@ impl ParallelQueryExecutor {
                 }
             }
 
-            if can_use_fast_path {
-                // Composite covering lane: an Eq prefix plus every aggregate
-                // field lives in one index. Decode only numeric target values
-                // from the tree keys - no document read and no per-row Value.
-                if let Some(res) =
-                    Self::composite_covering_aggregation_numeric(indexes, &plan, ops)
-                {
-                    return Ok(res);
-                }
-
-                if ops.len() == 1 {
+            if can_use_fast_path && ops.len() == 1 {
                 let op = &ops[0];
                 match op {
                     // #720: answered before the fast path.
@@ -3376,7 +3390,6 @@ impl ParallelQueryExecutor {
                             }
                         }
                     }
-                }
                 }
             }
         }

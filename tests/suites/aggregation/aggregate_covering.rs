@@ -332,3 +332,133 @@ fn the_covering_path_counts_each_op_once_when_ops_share_a_field() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// #779: a FILTERED composite index only holds its predicate's documents -
+/// it must not answer the unfiltered COUNT/SUM for an Eq prefix (the old
+/// gate required a secondary lookup first; the covering lane now runs
+/// before it, so the guard is load-bearing).
+#[test]
+fn filtered_composite_does_not_answer_the_unfiltered_aggregation() {
+    use hakodb::index::composite::definition::SortDirection;
+    use hakodb::query::filter::{Filter, FilterGroup, FilterLogic};
+
+    let d = dir("filtered");
+    let cfg = HakoConfig {
+        durability_mode: DurabilityMode::Manual,
+        ..Default::default()
+    };
+    let db = Hako::open(&d, cfg).expect("open");
+    let mut batch = Vec::new();
+    for i in 0..300usize {
+        let mut doc = HakoDoc::default();
+        doc.insert("category", Value::String(format!("cat-{}", i % 5)));
+        doc.insert("score", Value::Int((i % 97) as i64));
+        batch.push(BatchMutation::Put {
+            collection: "records".into(),
+            doc_id: format!("r{i:04}"),
+            doc,
+        });
+    }
+    db.write_batch(batch).expect("seed");
+    db.create_composite_index_ex(
+        "records",
+        vec![
+            ("category".into(), SortDirection::Asc),
+            ("score".into(), SortDirection::Asc),
+        ],
+        false,
+        true,
+        Some(FilterGroup {
+            logic: FilterLogic::And,
+            filters: vec![Filter {
+                field: "category".into(),
+                op: Operator::Eq,
+                value: Value::String("cat-1".into()),
+            }],
+        }),
+    )
+    .expect("filtered composite");
+    while !db.is_indexes_ready() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(db.await_quiescent(std::time::Duration::from_secs(30)));
+
+    // Query a DIFFERENT category: the filtered tree holds no cat-0 rows.
+    let q = Query::new("records")
+        .where_filter("category", Operator::Eq, Value::String("cat-0".into()));
+    let sweep = db.query(q.clone()).expect("sweep");
+    let want_count = sweep.len() as f64;
+    let want_sum: f64 = sweep
+        .iter()
+        .filter_map(|(_, doc)| match doc.get("score") {
+            Some(Value::Int(v)) => Some(*v as f64),
+            _ => None,
+        })
+        .sum();
+    let mut agg_q = q;
+    agg_q = agg_q.aggregate(AggregateOp::Count);
+    agg_q = agg_q.aggregate(AggregateOp::Sum("score".into()));
+    let got = db.execute_aggregation(agg_q).expect("aggregate");
+    assert_eq!(got.get("count").copied(), Some(want_count), "count must match the sweep");
+    assert!(
+        (got.get("sum_score").copied().unwrap_or(f64::NAN) - want_sum).abs() < 1e-9,
+        "sum must match the sweep"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #779: a sparse composite drops documents missing an indexed field; the
+/// covering COUNT/SUM must see every document in the Eq prefix, so the lane
+/// declines unless the tree covers the whole collection.
+#[test]
+fn sparse_composite_partial_coverage_declines_the_aggregation() {
+    use hakodb::index::composite::definition::SortDirection;
+    let d = dir("sparse-partial");
+    let cfg = HakoConfig {
+        durability_mode: DurabilityMode::Manual,
+        ..Default::default()
+    };
+    let db = Hako::open(&d, cfg).expect("open");
+    let mut batch = Vec::new();
+    for i in 0..200usize {
+        let mut doc = HakoDoc::default();
+        doc.insert("category", Value::String("cat-1".into()));
+        if i % 2 == 0 {
+            doc.insert("score", Value::Int(i as i64));
+        }
+        batch.push(BatchMutation::Put {
+            collection: "records".into(),
+            doc_id: format!("r{i:04}"),
+            doc,
+        });
+    }
+    db.write_batch(batch).expect("seed");
+    db.create_index("records", "category").expect("secondary");
+    db.create_composite_index(
+        "records",
+        vec![
+            ("category".into(), SortDirection::Asc),
+            ("score".into(), SortDirection::Asc),
+        ],
+    )
+    .expect("composite");
+    while !db.is_indexes_ready() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(db.await_quiescent(std::time::Duration::from_secs(30)));
+
+    let q = Query::new("records")
+        .where_filter("category", Operator::Eq, Value::String("cat-1".into()));
+    let want_count = db.query(q.clone()).expect("sweep").len() as f64;
+    let want_sum: f64 = (0..200usize).step_by(2).map(|i| i as f64).sum();
+    let mut agg_q = q;
+    agg_q = agg_q.aggregate(AggregateOp::Count);
+    agg_q = agg_q.aggregate(AggregateOp::Sum("score".into()));
+    let got = db.execute_aggregation(agg_q).expect("aggregate");
+    assert_eq!(got.get("count").copied(), Some(want_count), "count sees docs missing score");
+    assert!(
+        (got.get("sum_score").copied().unwrap_or(f64::NAN) - want_sum).abs() < 1e-9,
+        "sum sees every score"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
