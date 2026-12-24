@@ -1082,6 +1082,57 @@ fn compare_default_filter (doc_id: &str, op: &Operator, filter_val: &Value) -> b
     crate::query::filter::compare_values(&id_val, op, filter_val)
 }
 
+/// #661: resolve one ORDER BY sort key the same way `inflate_blobs` resolves
+/// a document field: a `BlobLink` sorts by its bytes (`String` for valid
+/// UTF-8, `Binary` otherwise). A missing manager or failed read leaves the
+/// link as-is (never fabricates an order).
+pub(crate) fn resolve_sort_key(
+    value: Value,
+    blob_manager: Option<&crate::storage::blob::BlobManager>,
+) -> Value {
+    let Value::BlobLink { offset, len } = value else {
+        return value;
+    };
+    let Some(bm) = blob_manager else {
+        return Value::BlobLink { offset, len };
+    };
+    let Ok(data) = bm.read_at(offset, len) else {
+        return Value::BlobLink { offset, len };
+    };
+    match String::from_utf8(data) {
+        Ok(s) => Value::String(s),
+        Err(e) => Value::Binary(e.into_bytes()),
+    }
+}
+
+/// `Option`-preserving wrapper for the ORDER BY comparators that compare
+/// `Option<Value>` (missing sorts before any value).
+pub(crate) fn resolve_opt_sort_key(
+    value: Option<Value>,
+    blob_manager: Option<&crate::storage::blob::BlobManager>,
+) -> Option<Value> {
+    value.map(|v| resolve_sort_key(v, blob_manager))
+}
+
+/// #661: compare two ORDER BY values, resolving a `BlobLink` side by its
+/// bytes. The non-blob path compares the borrowed values (no clone), so the
+/// common sweep sort stays allocation-free.
+pub(crate) fn cmp_sort_keys(
+    a: Option<&Value>,
+    b: Option<&Value>,
+    blob_manager: Option<&crate::storage::blob::BlobManager>,
+) -> std::cmp::Ordering {
+    let a_blob = matches!(a, Some(Value::BlobLink { .. }));
+    let b_blob = matches!(b, Some(Value::BlobLink { .. }));
+    if a_blob || b_blob {
+        let av = a.map(|v| resolve_sort_key(v.clone(), blob_manager));
+        let bv = b.map(|v| resolve_sort_key(v.clone(), blob_manager));
+        av.cmp(&bv)
+    } else {
+        a.cmp(&b)
+    }
+}
+
 /// Remaining logic (inflate_blobs, matches_filters_view, etc.) kept for internal use.
 pub(crate) fn inflate_blobs(doc: &mut HakoDoc, blob_manager: &crate::storage::blob::BlobManager) -> Result<(), crate::error::HakoError> {
     let links: Vec<&mut Value> = doc.fields.iter_mut()

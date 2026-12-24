@@ -27,6 +27,8 @@ mod id_numeric_semantics;
 mod int_float_range_order;
 #[path = "suites/filters/null_exists_ops.rs"]
 mod null_exists_ops;
+#[path = "suites/filters/order_by_blob.rs"]
+mod order_by_blob;
 #[path = "suites/filters/null_ordering.rs"]
 mod null_ordering;
 #[path = "suites/filters/string_bound_range.rs"]
