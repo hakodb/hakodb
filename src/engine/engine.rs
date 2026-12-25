@@ -35,6 +35,16 @@ use std::cell::RefCell;
 
 static RAYON_INIT: Once = Once::new();
 
+/// #777: the effective query worker count. The residual scan's serial walk
+/// caps the useful parallelism at 4 workers (#712: 4 -> 8 buys nothing and
+/// on a 4-thread host 8 workers measured 1.87x SLOWER than 4), so the pool
+/// and the executor use at most 4.
+const MAX_QUERY_WORKERS: usize = 4;
+
+fn effective_query_workers(requested: usize) -> usize {
+    requested.clamp(1, MAX_QUERY_WORKERS)
+}
+
 /// #462 test hook: the touch path parks here (right before it asks for
 /// the index lock) so the test can look at the shard lock at exactly that
 /// moment. `cfg(test)` only - a release build never sees it. The
@@ -1460,14 +1470,21 @@ impl Hako {
     /// This is lock-free: two handles to one directory are allowed, but two
     /// concurrent writers are not. Use [`Self::open_exclusive`] to enforce a
     /// single writer at the OS level.
-    pub fn open(path: impl AsRef<Path>, config: HakoConfig) -> Result<Self> {
-        let query_threads = config.query_workers.clamp(1, 8);
+    pub fn open(path: impl AsRef<Path>, mut config: HakoConfig) -> Result<Self> {
+        config.query_workers = effective_query_workers(config.query_workers);
+        let query_threads = config.query_workers;
         RAYON_INIT.call_once(|| {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(query_threads)
                 .thread_name(|i| format!("fl-query-{}", i))
                 .build_global()
                 .unwrap();
+            // #777: start the worker threads once at open so the first query
+            // does not pay the pool's first-dispatch wake-up.
+            use rayon::iter::{IntoParallelIterator, ParallelIterator};
+            (0..query_threads)
+                .into_par_iter()
+                .for_each(|_: usize| std::hint::black_box(()));
         });
 
         let root_path = path.as_ref().to_path_buf();
@@ -14872,4 +14889,15 @@ mod upsert_overlay_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// #777: the effective query worker count is capped at 4 (8 workers on a
+/// 4-thread host oversubscribes; the serial walk caps the useful count).
+#[test]
+fn effective_query_workers_caps_at_four() {
+    assert_eq!(effective_query_workers(1), 1);
+    assert_eq!(effective_query_workers(4), 4);
+    assert_eq!(effective_query_workers(8), 4);
+    assert_eq!(effective_query_workers(64), 4);
+    assert_eq!(effective_query_workers(0), 1);
 }

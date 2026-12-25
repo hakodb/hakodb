@@ -478,6 +478,11 @@ impl<'a> ResidualCtx<'a> {
     /// costs more than the filter work it would spread.
     const PAR_MIN_ROWS: usize = 256;
 
+    /// The smallest winner page worth a second parallel dispatch for the
+    /// build pass (#777): a small page (the common LIMIT shape) builds
+    /// sequentially, saving a wake-up per chunk.
+    const PAR_BUILD_MIN_ROWS: usize = 256;
+
     /// The next chunk's row count, from the selectivity the last chunk showed.
     ///
     /// A sparse page needs many candidates per winner, a dense one few: the
@@ -549,13 +554,15 @@ impl<'a> ResidualCtx<'a> {
                     break;
                 }
             }
-            let winners: Vec<Option<(String, T)>> = page
-                .par_iter()
-                .map(|i| {
-                    self.build_row(&chunk[*i], build)
-                        .map(|value| (chunk[*i].0.to_string(), value))
-                })
-                .collect();
+            let build_one = |i: &usize| {
+                self.build_row(&chunk[*i], build)
+                    .map(|value| (chunk[*i].0.to_string(), value))
+            };
+            let winners: Vec<Option<(String, T)>> = if page.len() >= Self::PAR_BUILD_MIN_ROWS {
+                page.par_iter().map(build_one).collect()
+            } else {
+                page.iter().map(build_one).collect()
+            };
             for winner in winners.into_iter().flatten() {
                 *matched += 1;
                 out.push(winner);
