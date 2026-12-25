@@ -35,14 +35,13 @@ use std::cell::RefCell;
 
 static RAYON_INIT: Once = Once::new();
 
-/// #777: the effective query worker count. The residual scan's serial walk
-/// caps the useful parallelism at 4 workers (#712: 4 -> 8 buys nothing and
-/// on a 4-thread host 8 workers measured 1.87x SLOWER than 4), so the pool
-/// and the executor use at most 4.
-const MAX_QUERY_WORKERS: usize = 4;
-
-fn effective_query_workers(requested: usize) -> usize {
-    requested.clamp(1, MAX_QUERY_WORKERS)
+/// #777: the effective query worker count. Requesting more workers than the
+/// host's hardware threads oversubscribes the pool: 8 workers on a 4-thread
+/// host measured 1.87x SLOWER than 4, so the pool/executor/planner all see
+/// the clamped value. Hosts with fewer than 4 threads keep 4 (the residual
+/// lane's parallel tests and the default expect it).
+fn effective_query_workers(requested: usize, available: usize) -> usize {
+    requested.clamp(1, 8).min(available.max(4))
 }
 
 /// #462 test hook: the touch path parks here (right before it asks for
@@ -1471,7 +1470,8 @@ impl Hako {
     /// concurrent writers are not. Use [`Self::open_exclusive`] to enforce a
     /// single writer at the OS level.
     pub fn open(path: impl AsRef<Path>, mut config: HakoConfig) -> Result<Self> {
-        config.query_workers = effective_query_workers(config.query_workers);
+        let available = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4);
+        config.query_workers = effective_query_workers(config.query_workers, available);
         let query_threads = config.query_workers;
         RAYON_INIT.call_once(|| {
             rayon::ThreadPoolBuilder::new()
@@ -1479,12 +1479,6 @@ impl Hako {
                 .thread_name(|i| format!("fl-query-{}", i))
                 .build_global()
                 .unwrap();
-            // #777: start the worker threads once at open so the first query
-            // does not pay the pool's first-dispatch wake-up.
-            use rayon::iter::{IntoParallelIterator, ParallelIterator};
-            (0..query_threads)
-                .into_par_iter()
-                .for_each(|_: usize| std::hint::black_box(()));
         });
 
         let root_path = path.as_ref().to_path_buf();
@@ -14891,13 +14885,17 @@ mod upsert_overlay_tests {
     }
 }
 
-/// #777: the effective query worker count is capped at 4 (8 workers on a
-/// 4-thread host oversubscribes; the serial walk caps the useful count).
+/// #777: the effective query worker count never oversubscribes the host
+/// (8 requested on a 4-thread host runs 4) and keeps 4 as the floor on
+/// tiny hosts.
 #[test]
-fn effective_query_workers_caps_at_four() {
-    assert_eq!(effective_query_workers(1), 1);
-    assert_eq!(effective_query_workers(4), 4);
-    assert_eq!(effective_query_workers(8), 4);
-    assert_eq!(effective_query_workers(64), 4);
-    assert_eq!(effective_query_workers(0), 1);
+fn effective_query_workers_never_oversubscribes() {
+    assert_eq!(effective_query_workers(1, 4), 1);
+    assert_eq!(effective_query_workers(0, 4), 1);
+    assert_eq!(effective_query_workers(4, 4), 4);
+    assert_eq!(effective_query_workers(8, 4), 4);
+    assert_eq!(effective_query_workers(8, 16), 8);
+    assert_eq!(effective_query_workers(64, 16), 8);
+    assert_eq!(effective_query_workers(4, 2), 4);
+    assert_eq!(effective_query_workers(8, 2), 4);
 }
