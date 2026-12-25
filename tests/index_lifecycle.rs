@@ -36,3 +36,6 @@ mod incremental_update;
 
 #[path = "suites/index_lifecycle/doc_slot_handles.rs"]
 mod doc_slot_handles;
+
+#[path = "suites/index_lifecycle/doc_slot_wire.rs"]
+mod doc_slot_wire;
