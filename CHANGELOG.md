@@ -2,6 +2,40 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.26.12 - read-path round: covering range/cursor/offset, dispatch worker cap, projected winner decode, blob-backed index fail-closed
+
+The **patch** release that carries the rounds merged since v0.26.11:
+
+**Bug fixes**
+
+* **#662** (PR #772) - a composite index over a blob-backed field (indexed
+  under its link bytes) could claim an equality filter it cannot answer;
+  the planner now fails closed to a sweep.
+* **#661** (PR #773) - `ORDER BY` over a blob-backed field sorted by the
+  link instead of the resolved value.
+
+**Query performance**
+
+* **#774** (PR #780) - covering reads extended to range scans
+  (`CompositeIndexRange`, `SecondaryIndexRange`) and the projected lane,
+  plus a header-only covering timestamp (`_time` parsed without decoding the
+  document) and covering reported in `EXPLAIN`. `RUST_COVERING=both`
+  `cursor`/`offset`/`projected_offset` ~1.5-1.9x; default lanes flat.
+* **#779** (PR #781) - the composite covering aggregation answers an
+  Eq-prefix `COUNT+SUM` before building the secondary posting `HashSet`;
+  `aggregation` 0.108 -> 0.062 ms warm (1.74x), 0.192 -> 0.120 ms cold
+  (1.62x).
+* **#777** (PR #782) - effective query workers capped to the host's
+  hardware threads (`clamp(1,8).min(max(4, available_parallelism))`):
+  8-worker `full_scan` 0.68x, `projected_scan` 0.80x, `projected_offset`
+  0.81x; 1- and 4-worker flat.
+* **#778** (PR #783) - residual projected winner decode skips re-running
+  the filter match and hoists projection prefixes; warm `projected_scan`
+  0.97x, cold 0.96x.
+
+No API break; no FFI change (`hakodb.h` unchanged since v0.26.10,
+`90BABF79...4A61D21`).
+
 ### v0.26.11 - HQL DDL/EXPLAIN/expressions, index-DDL parity, raw-Between composite fix, faster batch overwrites
 
 The **patch** release that carries the rounds merged since v0.26.10:
