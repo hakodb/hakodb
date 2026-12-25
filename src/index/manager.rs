@@ -226,6 +226,20 @@ impl IndexManager {
     }
 
     pub fn index_document(&mut self, collection: &str, doc_id: &str, doc: &HakoDoc) {
+        self.index_document_with_handle(collection, doc_id, doc, crate::index::secondary_index::DocHandle::NONE);
+    }
+
+    /// #776: index one document and stamp its secondary postings with the
+    /// derived doc-slot handle. Live writes get the handle from the shard
+    /// write guard; a backfill passes the handle it captured while the shard
+    /// was locked (`NONE` when unresolved - scans fall back to the map).
+    pub fn index_document_with_handle(
+        &mut self,
+        collection: &str,
+        doc_id: &str,
+        doc: &HakoDoc,
+        handle: crate::index::secondary_index::DocHandle,
+    ) {
         // 1. Update Composite
         self.composite.index_document(collection, doc_id, doc);
 
@@ -259,7 +273,7 @@ impl IndexManager {
                     } else {
                         continue;
                     }
-                    index.insert_borrowed(&enc, id_shared.clone());
+                    index.insert_borrowed_with_handle(&enc, id_shared.clone(), handle);
                 }
             });
         }
@@ -315,6 +329,25 @@ impl IndexManager {
         old: &HakoDoc,
         new: &HakoDoc,
     ) -> Vec<(u32, crate::index::composite::composite_index::KeyBytes, bool)> {
+        self.update_document_with_handle(
+            collection,
+            doc_id,
+            old,
+            new,
+            crate::index::secondary_index::DocHandle::NONE,
+        )
+    }
+
+    /// #776: [`Self::update_document`] stamping the new secondary postings
+    /// with the doc's derived slot handle.
+    pub fn update_document_with_handle(
+        &mut self,
+        collection: &str,
+        doc_id: &str,
+        old: &HakoDoc,
+        new: &HakoDoc,
+        handle: crate::index::secondary_index::DocHandle,
+    ) -> Vec<(u32, crate::index::composite::composite_index::KeyBytes, bool)> {
         let log = self.composite.update_document(collection, doc_id, old, new);
 
         if let Some(fields) = self.fts.get_mut(collection) {
@@ -350,13 +383,19 @@ impl IndexManager {
                 let old_has = Self::encode_index_field(old, doc_id, field, &mut old_enc);
                 let new_has = Self::encode_index_field(new, doc_id, field, &mut new_enc);
                 if old_has == new_has && (!old_has || old_enc == new_enc) {
+                    // #776: the posting stays, but its handle follows the
+                    // document's current slot (a doc re-inserted after a
+                    // removal gets a fresh slot/gen).
+                    if old_has && !handle.is_none() {
+                        index.set_handle(&old_enc, doc_id, handle);
+                    }
                     continue;
                 }
                 if old_has {
                     index.remove(&old_enc, doc_id);
                 }
                 if new_has {
-                    index.insert_borrowed(&new_enc, id_shared.clone());
+                    index.insert_borrowed_with_handle(&new_enc, id_shared.clone(), handle);
                 }
             }
         }

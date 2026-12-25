@@ -1028,6 +1028,9 @@ pub(crate) struct IndexPut {
     /// The replaced document's stored bytes (shared, never copied): the
     /// worker decodes them to compute the postings that must go.
     pub old: Option<Arc<Vec<u8>>>,
+    /// #776: the doc's derived posting-slot handle, stamped by the write
+    /// path while it holds the shard write guard (`NONE` when unresolved).
+    pub handle: crate::index::secondary_index::DocHandle,
 }
 
 /// One index update, in the batch's order (#619). The worker applies the
@@ -1627,11 +1630,14 @@ impl Hako {
                                     // #749: an overwrite updates only the postings whose
                                     // value changed (unchanged keys are neither rewritten
                                     // nor logged). Decode/absent old keeps the full
-                                    // unput+put below.
+                                    // unput+put below. #776: the posting slot handle
+                                    // rides the op (stamped under the shard write guard).
                                     let updated = if has_postings {
                                         put.old.as_ref().and_then(|old_bytes| {
                                             HakoDoc::decode(old_bytes).map(|old| {
-                                                mgr.update_document(&collection, id, &old, doc_ref)
+                                                mgr.update_document_with_handle(
+                                                    &collection, id, &old, doc_ref, put.handle,
+                                                )
                                             })
                                         })
                                     } else {
@@ -1670,7 +1676,9 @@ impl Hako {
                                                     }
                                                 }
                                             }
-                                            IndexingService::apply_put(&mut mgr, &collection, id, doc_ref);
+                                            IndexingService::apply_put_with_handle(
+                                                &mut mgr, &collection, id, doc_ref, put.handle,
+                                            );
                                             for idx in mgr.indexes_for_collection(&collection) {
                                                 // Filtered defs only log/serve matching docs
                                                 // (hakodb#71) - the log must mirror the tree.
@@ -2226,7 +2234,12 @@ impl Hako {
                                     };
                                     if let Some(doc) = doc {
                                         // doc_id is already the naked ID
-                                        mgr.index_document(&col_name, &doc_id, &doc);
+                                        // #776: the slot handle captured from
+                                        // this storage (same doc_id + gen
+                                        // guard in resolve; a mismatch falls
+                                        // back to the primary map).
+                                        let handle = storage.doc_handle(&doc_id);
+                                        mgr.index_document_with_handle(&col_name, &doc_id, &doc, handle);
                                     }
                                 }
                                 // hakodb#71: rescan rebuilt this collection's
@@ -2259,6 +2272,53 @@ impl Hako {
                         // (recovery is async, so this race was always possible
                         // under Manual durability where writes never fsync).
                         shards.entry(col_name.clone()).or_insert_with(|| Arc::new(RwLock::new(storage)));
+                    }
+                }
+            }
+
+            // --- STEP C1b (#776): hydrate the derived posting handles of
+            // snapshot-imported secondary indexes. The wire carries only the
+            // doc ids; the handles are rebuilt from the open shards' slot
+            // tables here (no decode, no I/O beyond the shard read). A
+            // collection that was rescanned in STEP C already stamped its
+            // own handles; refreshing again is idempotent. Collections
+            // touched after open were skipped by the snapshot import, so a
+            // live write's handle is never overwritten by a stale map.
+            {
+                let cols: Vec<String> = match indexes_ptr.read() {
+                    Ok(mgr) => mgr.secondary.keys().cloned().collect(),
+                    Err(_) => Vec::new(),
+                };
+                for col in cols {
+                    let Some(shard_arc) = shards_ptr
+                        .read()
+                        .ok()
+                        .and_then(|shards| shards.get(&col).cloned())
+                    else {
+                        continue;
+                    };
+                    let handles: HashMap<String, crate::index::secondary_index::DocHandle> = {
+                        let storage = match shard_arc.read() {
+                            Ok(g) => g,
+                            Err(_) => continue,
+                        };
+                        storage
+                            .index
+                            .keys()
+                            .map(|id| (id.clone(), storage.doc_handle(id)))
+                            .collect()
+                    };
+                    if let Ok(mut mgr) = indexes_ptr.write() {
+                        if let Some(fields) = mgr.secondary.get_mut(&col) {
+                            for idx in fields.values_mut() {
+                                idx.fill_unresolved_handles(&|id| {
+                                    handles
+                                        .get(id)
+                                        .copied()
+                                        .unwrap_or(crate::index::secondary_index::DocHandle::NONE)
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -2633,13 +2693,21 @@ impl Hako {
                     // pointer check runs under the index lock, so it cannot
                     // race the op application (the worker takes the same
                     // lock) - the same shape as #444 and #459.
+                    let handles: Vec<crate::index::secondary_index::DocHandle>;
                     {
                         let storage = shard_arc.read().unwrap();
                         decoded_docs.retain(|(key, ptr, _)| storage.pointer_is_current(key, ptr));
+                        // #776: the posting handle is the doc's current slot
+                        // handle (same lock as the current-pointer check).
+                        handles = decoded_docs.iter().map(|(id, _, _)| storage.doc_handle(id)).collect();
                     }
                     let refs: Vec<(&str, &HakoDoc)> =
                         decoded_docs.iter().map(|(id, _, d)| (*id, d)).collect();
-                    IndexingService::backfill_secondary(&mut mgr, &collection, refs.iter().copied());
+                    let with_handles: Vec<(&str, &HakoDoc, crate::index::secondary_index::DocHandle)> =
+                        refs.iter().zip(handles.iter()).map(|((id, d), h)| (*id, *d, *h)).collect();
+                    IndexingService::backfill_secondary_with_handles(
+                        &mut mgr, &collection, with_handles,
+                    );
                     IndexingService::backfill_fts(&mut mgr, &collection, refs.iter().copied());
                     IndexingService::backfill_composite(&mut mgr, &collection, refs.iter().copied());
                 }
@@ -2787,20 +2855,28 @@ impl Hako {
             // Borrowed secondary fast path when it covers the
             // whole job (secondary-only collection); otherwise
             // the owned path below (identical entries).
+            // #776: the posting handles are the docs' current slot handles,
+            // captured under the same storage lock as the current check.
+            let handles: Vec<crate::index::secondary_index::DocHandle> = {
+                let storage = shard_arc.read().unwrap();
+                rows.iter().map(|(doc_id, _, _)| storage.doc_handle(doc_id)).collect()
+            };
             let data: Vec<(String, Vec<u8>)> = rows
                 .into_iter()
                 .map(|(doc_id, bytes, _)| (doc_id, bytes))
                 .collect();
-            if !IndexingService::backfill_secondary_borrowed(&mut mgr, collection, &data) {
+            if !IndexingService::backfill_secondary_borrowed_with_handles(
+                &mut mgr, collection, &data, &handles,
+            ) {
                 let wanted = Self::indexed_fields_for(&mgr, collection);
                 // ponytail: no registered indexes = nothing to fill
                 // (composites ride the dedicated spawner below).
                 if wanted.is_empty() {
                     return;
                 }
-                for (doc_id, bytes) in &data {
+                for ((doc_id, bytes), handle) in data.iter().zip(handles.iter()) {
                     if let Some(doc) = HakoDoc::decode_projected(bytes, &wanted) {
-                        mgr.index_document(collection, doc_id, &doc);
+                        mgr.index_document_with_handle(collection, doc_id, &doc, *handle);
                     }
                 }
                 // Owned refill flowed through the HNSW hook â€” the
@@ -3111,6 +3187,7 @@ impl Hako {
                         id: rec_key.to_string(),
                         doc: rec_doc,
                         old: None,
+                        handle: crate::index::secondary_index::DocHandle::NONE,
                     });
                     rw.keys.push(rec_key.clone());
                     rw.deleted.remove(rec_key.as_ref());
@@ -3195,6 +3272,7 @@ impl Hako {
                 id: doc_id,
                 doc: Arc::clone(&doc_arc),
                 old: None,
+                handle: crate::index::secondary_index::DocHandle::NONE,
             });
             work.keys.push(key_arc.clone());
             // #390: an empty tombstone set (the common put/patch batch) skips
@@ -3324,6 +3402,9 @@ impl Hako {
                             // scans; see #718).
                             let ptr = Pointer::Inlined(Arc::new(value.clone()));
                             shard.update_index_entry_deferred(put.id.clone(), Some(ptr), &mut pending_sorted);
+                            // #776: stamp the posting-slot handle under the
+                            // shard write guard that just landed the pointer.
+                            put.handle = shard.doc_handle(&put.id);
                             index_entries.push(IndexEntry::Put(put));
                         }
                     } else if let WalOp::PatchFields { key, value, .. } = op {
@@ -3677,6 +3758,7 @@ impl Hako {
             // postings). No index-lock read here - the write path must
             // not wait on the index worker.
             let old_dest: Option<Arc<Vec<u8>>>;
+            let moved_handle: crate::index::secondary_index::DocHandle;
             {
                 let mut shard = dst_arc.write().unwrap();
                 old_dest = shard.get_shared(id).ok().flatten();
@@ -3688,6 +3770,7 @@ impl Hako {
                     false,
                 )?;
                 shard.update_index_entry(id.clone(), Some(Pointer::Inlined(Arc::new(skeleton))));
+                moved_handle = shard.doc_handle(id);
                 let mut b_bytes = 0usize;
                 for b in blob_work {
                     if let BlobWork::PutRaw { len, .. } = &b {
@@ -3714,6 +3797,7 @@ impl Hako {
                     id: id.clone(),
                     doc: Arc::clone(&doc_arc),
                     old: old_dest,
+                    handle: moved_handle,
                 })]),
             );
             {
@@ -9575,25 +9659,30 @@ impl Hako {
                 // a row that moved away. The pointer check runs under the
                 // index lock, so it cannot race the op application (the
                 // worker takes the same lock).
+                let handles: Vec<crate::index::secondary_index::DocHandle>;
                 {
                     let storage = shard_arc.read().unwrap();
                     decoded_docs.retain(|(key, ptr, _)| storage.pointer_is_current(key, ptr));
+                    handles = decoded_docs.iter().map(|(id, _, _)| storage.doc_handle(id)).collect();
                 }
-            IndexingService::backfill_secondary(
-                &mut mgr,
-                &col_name,
+            // #446: the virtual fields ("id"/"_time") are NOT doc fields -
+            // they resolve from the key and the metadata (the insert path
+            // maps them the same way). The filter must let them through: it
+            // dropped EVERY document, so an index on a virtual field created
+            // after the docs came up empty.
+            let with_handles: Vec<(&str, &HakoDoc, crate::index::secondary_index::DocHandle)> =
                 decoded_docs
                     .iter()
-                    .map(|(doc_id, _, doc)| (doc_id.as_str(), doc))
-                    // #446: the virtual fields ("id"/"_time") are NOT doc
-                    // fields - they resolve from the key and the metadata
-                    // (the insert path maps them the same way). The filter
-                    // must let them through: it dropped EVERY document, so
-                    // an index on a virtual field created after the docs
-                    // came up empty.
-                    .filter(|(_, doc)| {
+                    .zip(handles.iter())
+                    .filter(|((_, _, doc), _)| {
                         f_name == "id" || f_name == "_time" || doc.get(&f_name).is_some()
-                    }),
+                    })
+                    .map(|((doc_id, _, doc), h)| (doc_id.as_str(), doc, *h))
+                    .collect();
+            IndexingService::backfill_secondary_with_handles(
+                &mut mgr,
+                &col_name,
+                with_handles,
             );
             thread::yield_now();
         }
@@ -9672,6 +9761,7 @@ impl Hako {
                     }
                 }
                 let mut mgr = idx_mgr.write().unwrap();
+                let handles: Vec<crate::index::secondary_index::DocHandle>;
                 {
                     // #444: a document may have been rewritten while the
                     // backfill was reading it. Its index op carries the
@@ -9682,12 +9772,23 @@ impl Hako {
                     // application (the worker takes the same lock).
                     let storage = shard_arc.read().unwrap();
                     decoded_docs.retain(|(key, ptr, _)| storage.pointer_is_current(key, ptr));
+                    // #776: derived posting handles, captured with the same
+                    // lock that proved the pointer current.
+                    handles = decoded_docs.iter().map(|(id, _, _)| storage.doc_handle(id)).collect();
                 }
+                let with_handles: Vec<(&str, &HakoDoc, crate::index::secondary_index::DocHandle)> =
+                    decoded_docs
+                        .iter()
+                        .zip(handles.iter())
+                        .map(|((id, _, doc), h)| (id.as_str(), doc, *h))
+                        .collect();
+                IndexingService::backfill_secondary_with_handles(
+                    &mut mgr, &col_name, with_handles,
+                );
                 let docs: Vec<(&str, &HakoDoc)> = decoded_docs
                     .iter()
                     .map(|(id, _, doc)| (id.as_str(), doc))
                     .collect();
-                IndexingService::backfill_secondary(&mut mgr, &col_name, docs.iter().copied());
                 IndexingService::backfill_composite(&mut mgr, &col_name, docs.iter().copied());
                 thread::yield_now();
             }
@@ -13561,6 +13662,7 @@ mod profile_tests {
                 id: "d1".into(),
                 doc: Arc::new(doc),
                 old: None,
+                handle: crate::index::secondary_index::DocHandle::NONE,
             })]),
         ));
         assert!(
@@ -14667,6 +14769,7 @@ mod upsert_overlay_tests {
                     id: "doc-1".to_string(),
                     doc: Arc::new(doc_with_key("V2")),
                     old: None,
+                    handle: crate::index::secondary_index::DocHandle::NONE,
                 })]));
         }
         // The old value: the queued write moved the doc away - the index
@@ -14749,6 +14852,7 @@ mod upsert_overlay_tests {
                 id: id.to_string(),
                 doc: Arc::new(doc),
                 old: None,
+                handle: crate::index::secondary_index::DocHandle::NONE,
             })]));
     }
 

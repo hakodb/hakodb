@@ -17,6 +17,17 @@ impl IndexingService {
         manager.index_document(collection, doc_id, doc);
     }
 
+    /// #776: apply_put with the doc's derived slot handle (index worker).
+    pub fn apply_put_with_handle(
+        manager: &mut IndexManager,
+        collection: &str,
+        doc_id: &str,
+        doc: &HakoDoc,
+        handle: crate::index::secondary_index::DocHandle,
+    ) {
+        manager.index_document_with_handle(collection, doc_id, doc, handle);
+    }
+
     pub fn apply_delete(
         manager: &mut IndexManager,
         collection: &str,
@@ -95,6 +106,36 @@ impl IndexingService {
         }
     }
 
+    /// #776: backfill with derived slot handles. Each item carries the doc id,
+    /// the document and the slot handle captured while the shard was locked
+    /// (`DocHandle::NONE` when unresolved - scans fall back to the map).
+    pub fn backfill_secondary_with_handles<'a, I>(manager: &mut IndexManager, collection: &str, docs: I)
+    where
+        I: IntoIterator<Item = (&'a str, &'a HakoDoc, crate::index::secondary_index::DocHandle)>,
+    {
+        for (doc_id, doc, handle) in docs {
+            if let Some(sec_map) = manager.secondary.get_mut(collection) {
+                for (field_name, index) in sec_map.iter_mut() {
+                    let val_opt = match field_name.as_str() {
+                        "id" => Some(Value::String(doc_id.to_string())),
+                        "_time" => Some(Value::Int(doc._time)),
+                        _ => doc.get(field_name).cloned(),
+                    };
+
+                    if let Some(val) = val_opt {
+                        index.insert_with_handle(
+                            crate::index::index_key::IndexKey::from(
+                                crate::index::index_key::encode_scalar(&val),
+                            ),
+                            std::sync::Arc::from(doc_id),
+                            handle,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     pub fn backfill_fts<'a, I>(manager: &mut IndexManager, collection: &str, docs: I)
     where
         I: IntoIterator<Item = (&'a str, &'a HakoDoc)>,
@@ -120,6 +161,17 @@ impl IndexingService {
         manager: &mut IndexManager,
         collection: &str,
         docs: &[(String, Vec<u8>)],
+    ) -> bool {
+        Self::backfill_secondary_borrowed_with_handles(manager, collection, docs, &[])
+    }
+
+    /// #776: the borrowed backfill with the derived slot handle per doc
+    /// (`handles.len() == docs.len()`; an empty slice means unresolved).
+    pub fn backfill_secondary_borrowed_with_handles(
+        manager: &mut IndexManager,
+        collection: &str,
+        docs: &[(String, Vec<u8>)],
+        handles: &[crate::index::secondary_index::DocHandle],
     ) -> bool {
         if manager.fts.contains_key(collection) {
             return false;
@@ -156,7 +208,7 @@ impl IndexingService {
         let want_time = fields.iter().any(|f| f == "_time");
         crate::index::index_key::ENC_SCRATCH.with(|scratch| {
             let mut enc = scratch.borrow_mut();
-            for (doc_id, bytes) in docs {
+            for (di, (doc_id, bytes)) in docs.iter().enumerate() {
                 let Some(view) = crate::document::hako_doc::HakoDocView::new(bytes)
                 else {
                     continue;
@@ -221,9 +273,13 @@ impl IndexingService {
                         staged.push((pos, enc.clone()));
                     }
                 }
+                let handle = handles
+                    .get(di)
+                    .copied()
+                    .unwrap_or(crate::index::secondary_index::DocHandle::NONE);
                 for (pos, key) in staged {
                     if let Some(sec) = sec_map.get_mut(fields[pos].as_str()) {
-                        sec.insert_borrowed(&key, id_shared.clone());
+                        sec.insert_borrowed_with_handle(&key, id_shared.clone(), handle);
                     }
                 }
             }

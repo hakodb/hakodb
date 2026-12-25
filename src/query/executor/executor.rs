@@ -2270,14 +2270,15 @@ impl ParallelQueryExecutor {
                 if let Some(sec_map) = indexes.secondary.get(collection) {
                     if let Some(index) = sec_map.get(field) {
                         if let Some(doc_ids) = index.get_map().get(value) {
-                            for doc_id in doc_ids {
-                                // The id is borrowed from the index (the old
-                                // `make_key` copied it per row); the lookup and
-                                // the walk both want the same bytes.
+                            for (doc_id, handle) in doc_ids.iter() {
                                 let key = doc_id.as_ref();
-                                // The primary lookup rides the consumer (#399
-                                // P2c): it needs the pointer anyway.
-                                if !visit(key, None)? {
+                                // #776: the posting's derived slot handle
+                                // resolves the pointer without a primary-map
+                                // lookup; a stale handle falls back to it.
+                                let Some(ptr) = storage.resolve_doc_handle(handle, key) else {
+                                    continue;
+                                };
+                                if !visit(key, Some(ptr))? {
                                     return Ok(false);
                                 }
                             }
@@ -2296,18 +2297,22 @@ impl ParallelQueryExecutor {
                         let range_iter = index.get_map().range((start.clone(), end.clone()));
                         if *reverse {
                             for (_, ids) in range_iter.rev() {
-                                for doc_id in ids.iter().rev() {
-                                    // The primary lookup rides the consumer
-                                    // (#399 P2c).
-                                    if !visit(doc_id.as_ref(), None)? {
+                                for (doc_id, handle) in ids.iter_rev() {
+                                    let Some(ptr) = storage.resolve_doc_handle(handle, doc_id.as_ref()) else {
+                                        continue;
+                                    };
+                                    if !visit(doc_id.as_ref(), Some(ptr))? {
                                         return Ok(false);
                                     }
                                 }
                             }
                         } else {
                             for (_, ids) in range_iter {
-                                for doc_id in ids {
-                                    if !visit(doc_id.as_ref(), None)? {
+                                for (doc_id, handle) in ids.iter() {
+                                    let Some(ptr) = storage.resolve_doc_handle(handle, doc_id.as_ref()) else {
+                                        continue;
+                                    };
+                                    if !visit(doc_id.as_ref(), Some(ptr))? {
                                         return Ok(false);
                                     }
                                 }
@@ -3081,7 +3086,7 @@ impl ParallelQueryExecutor {
                         let mut count = 0usize;
                         for ids in sec.get_map().values() {
                             let present = match &candidates {
-                                Some(allowed) => ids.iter().any(|id| allowed.contains(id)),
+                                Some(allowed) => ids.ids().any(|id| allowed.contains(id)),
                                 None => !ids.is_empty(),
                             };
                             if present {
@@ -3321,7 +3326,7 @@ impl ParallelQueryExecutor {
                                         let match_count = if let Some(ref allowed_ids) = filter_ids
                                         {
                                             doc_ids
-                                                .iter()
+                                                .ids()
                                                 .filter(|id| allowed_ids.contains(*id))
                                                 .count()
                                         } else {
@@ -3361,7 +3366,7 @@ impl ParallelQueryExecutor {
                                 for (val_bytes, doc_ids) in index.get_map() {
                                     let match_count = if let Some(ref allowed_ids) = filter_ids {
                                         doc_ids
-                                            .iter()
+                                            .ids()
                                             .filter(|id| allowed_ids.contains(*id))
                                             .count()
                                     } else {
@@ -5002,14 +5007,13 @@ impl ParallelQueryExecutor {
                             // costs a fetch, never a wrong row and never a
                             // short page.
                             let live = LiveCheck::new(plan, storage);
-                            for doc_id in doc_ids {
+                            for (doc_id, handle) in doc_ids.iter() {
                                 let key = Self::make_key(collection, doc_id);
-                                let Some(ptr) = storage.index.get(&key) else {
+                                // #776: derived slot handle first, primary
+                                // map fallback on any mismatch.
+                                let Some(ptr) = storage.resolve_doc_handle(handle, &key) else {
                                     continue;
                                 };
-                                if matches!(ptr, Pointer::Deleted { .. }) {
-                                    continue;
-                                }
                                 if let Some(live) = &live {
                                     if !live.accepts(&key, ptr) {
                                         continue;
@@ -5206,7 +5210,9 @@ impl ParallelQueryExecutor {
                         // prefix without touching the storage (the skipped
                         // postings are not read, so they cost nothing).
                         let live = LiveCheck::new(plan, storage);
-                        let mut push = |doc_id: &Arc<str>| -> bool {
+                        let mut push = |doc_id: &Arc<str>,
+                                        handle: crate::index::secondary_index::DocHandle|
+                         -> bool {
                             if out.len() >= max_ids {
                                 return false;
                             }
@@ -5214,12 +5220,9 @@ impl ParallelQueryExecutor {
                                 skipped += 1;
                                 return true;
                             }
-                            let Some(ptr) = storage.index.get(doc_id.as_ref()) else {
+                            let Some(ptr) = storage.resolve_doc_handle(handle, doc_id.as_ref()) else {
                                 return true;
                             };
-                            if matches!(ptr, Pointer::Deleted { .. }) {
-                                return true;
-                            }
                             if let Some(live) = &live {
                                 if !live.accepts(doc_id.as_ref(), ptr) {
                                     return true;
@@ -5232,8 +5235,8 @@ impl ParallelQueryExecutor {
                         let mut full = false;
                         if *reverse {
                             for (_, ids) in range_iter.rev() {
-                                for doc_id in ids.iter().rev() {
-                                    if !push(doc_id) {
+                                for (doc_id, handle) in ids.iter_rev() {
+                                    if !push(doc_id, handle) {
                                         full = true;
                                         break;
                                     }
@@ -5242,8 +5245,8 @@ impl ParallelQueryExecutor {
                             }
                         } else {
                             for (_, ids) in range_iter {
-                                for doc_id in ids {
-                                    if !push(doc_id) {
+                                for (doc_id, handle) in ids.iter() {
+                                    if !push(doc_id, handle) {
                                         full = true;
                                         break;
                                     }
@@ -5570,23 +5573,36 @@ impl ParallelQueryExecutor {
                 if !Self::range_is_empty(start, end) {
                     let range_iter = sec.get_map().range((start.clone(), end.clone()));
                     let mut visit = |key: &crate::index::index_key::IndexKey,
-                                     ids: &std::collections::BTreeSet<Arc<str>>,
+                                     ids: &crate::index::secondary_index::Postings,
                                      reverse_ids: bool|
                      -> bool {
-                        let mut seen: Vec<&Arc<str>> = ids.iter().collect();
                         if reverse_ids {
-                            seen.reverse();
-                        }
-                        for doc_id in seen {
-                            if skipped < skip_in_scan {
-                                skipped += 1;
-                                continue;
+                            for (doc_id, handle) in ids.iter_rev() {
+                                if skipped < skip_in_scan {
+                                    skipped += 1;
+                                    continue;
+                                }
+                                let ptr = storage.resolve_doc_handle(handle, doc_id);
+                                Self::covering_secondary_row(
+                                    &storage, plan, &cover, key.as_bytes(), doc_id, ptr, &mut out,
+                                );
+                                if out.len() >= max_ids {
+                                    return false;
+                                }
                             }
-                            Self::covering_secondary_row(
-                                &storage, plan, &cover, key.as_bytes(), doc_id, &mut out,
-                            );
-                            if out.len() >= max_ids {
-                                return false;
+                        } else {
+                            for (doc_id, handle) in ids.iter() {
+                                if skipped < skip_in_scan {
+                                    skipped += 1;
+                                    continue;
+                                }
+                                let ptr = storage.resolve_doc_handle(handle, doc_id);
+                                Self::covering_secondary_row(
+                                    &storage, plan, &cover, key.as_bytes(), doc_id, ptr, &mut out,
+                                );
+                                if out.len() >= max_ids {
+                                    return false;
+                                }
                             }
                         }
                         true
@@ -5631,7 +5647,13 @@ impl ParallelQueryExecutor {
     /// the timestamp is parsed from the document header bytes; liveness is
     /// the primary map's tombstone check.
     fn covering_live_time(storage: &StorageEngine, doc_id: &str) -> Option<i64> {
-        let ptr = storage.index.get(doc_id)?;
+        Self::covering_live_time_from(storage, storage.index.get(doc_id), doc_id)
+    }
+
+    /// #776: the same check from an already-resolved pointer (the secondary
+    /// posting's slot handle): no primary-map lookup per row on that lane.
+    fn covering_live_time_from(storage: &StorageEngine, ptr: Option<&Pointer>, _doc_id: &str) -> Option<i64> {
+        let ptr = ptr?;
         if matches!(ptr, Pointer::Deleted { .. }) {
             return None;
         }
@@ -5702,6 +5724,7 @@ impl ParallelQueryExecutor {
         cover: &CoveringScan<'_>,
         key: &[u8],
         doc_id: &str,
+        ptr: Option<&Pointer>,
         out: &mut Vec<(String, HakoDoc)>,
     ) {
         let value = match crate::index::index_key::decode_scalar(key) {
@@ -5711,7 +5734,7 @@ impl ParallelQueryExecutor {
                 return;
             }
         };
-        let Some(time) = Self::covering_live_time(storage, doc_id) else {
+        let Some(time) = Self::covering_live_time_from(storage, ptr, doc_id) else {
             return;
         };
         let mut fields = Vec::with_capacity(cover.names.len());

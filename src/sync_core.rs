@@ -201,6 +201,9 @@ pub async fn apply_replicated_batch(
     // same order as the puts in `accepted_ops` (a batch may carry the same
     // key twice: each put must carry the state it replaced).
     let mut old_states: Vec<Option<Arc<Vec<u8>>>> = Vec::new();
+    // #776: the posting-slot handle per accepted put, stamped under the shard
+    // write guard (same order as old_states, which mirrors the PUT ops).
+    let mut put_handles: Vec<crate::index::secondary_index::DocHandle> = Vec::new();
     {
         let mut shard = shard_arc.write().unwrap();
 
@@ -226,10 +229,12 @@ pub async fn apply_replicated_batch(
                 old_states.push(shard.get_shared(&key).ok().flatten());
 
                 if has_blob {
-                    shard.update_index_entry_deferred(key, Some(Pointer::BlobPending(Arc::new(doc))), &mut pending_sorted);
+                    shard.update_index_entry_deferred(key.clone(), Some(Pointer::BlobPending(Arc::new(doc))), &mut pending_sorted);
                 } else {
-                    shard.update_index_entry_deferred(key, Some(Pointer::Inlined(Arc::new(doc.encode()))), &mut pending_sorted);
+                    shard.update_index_entry_deferred(key.clone(), Some(Pointer::Inlined(Arc::new(doc.encode()))), &mut pending_sorted);
                 }
+                // #776: derived posting handle for this put (same lock).
+                put_handles.push(shard.doc_handle(&key));
             } else {
                 // Delete: find its timestamp from the accepted batch.
                 let ts = accepted_ops.iter().find_map(|o| {
@@ -272,11 +277,16 @@ pub async fn apply_replicated_batch(
             // can drop the old postings (the local write path captures it
             // the same way).
             let old = old_states.get(put_idx).cloned().flatten();
+            let handle = put_handles
+                .get(put_idx)
+                .copied()
+                .unwrap_or(crate::index::secondary_index::DocHandle::NONE);
             put_idx += 1;
             HakoDoc::decode(value).map(|d| crate::engine::engine::IndexPut {
                 id: doc_id,
                 doc: Arc::new(d),
                 old,
+                handle,
             })
         } else {
             None

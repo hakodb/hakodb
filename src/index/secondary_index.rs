@@ -4,6 +4,134 @@ use std::ops::Bound;
 use std::sync::Arc;
 use serde::{Serialize, Deserialize};
 
+/// #776: a posting's derived handle into `StorageEngine`'s doc-slot table
+/// (`slot` = array index, `gen` = the slot's generation). `NONE` means
+/// unresolved (snapshot import, unit-test postings without a shard); every
+/// scan falls back to the primary map for an unresolved handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DocHandle {
+    pub slot: u32,
+    pub gen: u64,
+}
+
+impl DocHandle {
+    pub const NONE: Self = Self { slot: u32::MAX, gen: 0 };
+    #[inline]
+    pub fn is_none(self) -> bool {
+        self.slot == u32::MAX
+    }
+}
+
+impl Default for DocHandle {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+/// #776: one posting bucket - doc id -> its derived doc-slot handle.
+///
+/// The bytes on the wire stay the old `BTreeSet<Arc<str>>` (a sequence of
+/// id strings): `Serialize` writes the ids alone and `Deserialize` yields
+/// unresolved handles, so snapshots stay byte-compatible and the handles
+/// are rebuilt lazily/at backfill. Order is doc-id order, identical to the
+/// BTreeSet it replaces.
+#[derive(Default, Clone)]
+pub struct Postings {
+    map: BTreeMap<Arc<str>, DocHandle>,
+}
+
+impl std::fmt::Debug for Postings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Same shape as the BTreeSet it replaces (diagnostics only).
+        f.debug_set().entries(self.map.keys().map(|id| id.as_ref())).finish()
+    }
+}
+
+impl Postings {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// Insert a posting; updates the stored handle when the id is already
+    /// present. Returns true when the id was newly added.
+    pub fn insert(&mut self, id: Arc<str>, handle: DocHandle) -> bool {
+        if let Some(existing) = self.map.get_mut(&id) {
+            if !handle.is_none() {
+                *existing = handle;
+            }
+            return false;
+        }
+        self.map.insert(id, handle);
+        true
+    }
+
+    /// Ids in reverse document-order (for descending range walks).
+    #[inline]
+    pub fn iter_rev(&self) -> impl Iterator<Item = (&Arc<str>, DocHandle)> + '_ {
+        self.map.iter().rev().map(|(id, h)| (id, *h))
+    }
+
+    /// Update only when the id is present (no posting is created).
+    pub fn set_handle(&mut self, id: &str, handle: DocHandle) {
+        if handle.is_none() {
+            return;
+        }
+        if let Some(existing) = self.map.get_mut(id) {
+            *existing = handle;
+        }
+    }
+
+    pub fn remove(&mut self, id: &str) -> bool {
+        self.map.remove(id).is_some()
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = (&Arc<str>, DocHandle)> + '_ {
+        self.map.iter().map(|(id, h)| (id, *h))
+    }
+
+    #[inline]
+    pub fn ids(&self) -> impl Iterator<Item = &Arc<str>> + '_ {
+        self.map.keys()
+    }
+
+    #[inline]
+    pub fn contains_id(&self, id: &str) -> bool {
+        self.map.contains_key(id)
+    }
+
+    #[inline]
+    pub fn handle_of(&self, id: &str) -> DocHandle {
+        self.map.get(id).copied().unwrap_or(DocHandle::NONE)
+    }
+}
+
+impl Serialize for Postings {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.map.len()))?;
+        for id in self.map.keys() {
+            seq.serialize_element(id.as_ref())?;
+        }
+        seq.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Postings {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let set = BTreeSet::<Arc<str>>::deserialize(deserializer)?;
+        Ok(Self {
+            map: set.into_iter().map(|id| (id, DocHandle::NONE)).collect(),
+        })
+    }
+}
+
 #[derive(Default, Debug, Serialize)]
 pub struct SecondaryIndex {
     /// The postings, keyed by the encoded value. The map orders the keys by
@@ -11,7 +139,7 @@ pub struct SecondaryIndex {
     /// order put the negative Ints after the positives and sorted the
     /// Strings by length first, so a range pushdown and an ORDER BY that
     /// rode the index answered with the wrong rows.
-    map: BTreeMap<IndexKey, BTreeSet<Arc<str>>>,
+    map: BTreeMap<IndexKey, Postings>,
     /// The number of documents in the postings (#476). The index holds only
     /// the documents that CARRY the field, so this count is what tells the
     /// planner whether the index covers the whole collection - without it
@@ -138,7 +266,7 @@ fn is_bridge_int_key(bytes: &[u8]) -> bool {
 /// snapshot written before the count existed still loads.
 impl<'de> Deserialize<'de> for SecondaryIndex {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let map = BTreeMap::<IndexKey, BTreeSet<Arc<str>>>::deserialize(deserializer)?;
+        let map = BTreeMap::<IndexKey, Postings>::deserialize(deserializer)?;
         let doc_count = map.values().map(|ids| ids.len()).sum();
         let (mut has_noncanonical_numeric_string, mut has_numeric_string, mut has_bool_key) =
             (false, false, false);
@@ -174,8 +302,30 @@ impl<'de> Deserialize<'de> for SecondaryIndex {
 
 impl SecondaryIndex {
 
-    pub fn get_map(&self) -> &BTreeMap<IndexKey, BTreeSet<Arc<str>>> {
+    pub fn get_map(&self) -> &BTreeMap<IndexKey, Postings> {
         &self.map
+    }
+
+    /// #776: stamp only the unresolved postings (snapshot import leaves them
+    /// `NONE`) from `handle_of`. A posting that already carries a handle is
+    /// never overwritten - a live write's handle stays authoritative. The
+    /// engine calls this once after snapshot import / recovery rescan.
+    pub fn fill_unresolved_handles(&mut self, handle_of: &dyn Fn(&str) -> DocHandle) {
+        for postings in self.map.values_mut() {
+            for (id, handle) in postings.map.iter_mut() {
+                if handle.is_none() {
+                    *handle = handle_of(id.as_ref());
+                }
+            }
+        }
+    }
+
+    /// #776: stamp the handle of one doc id if the postings already carry it.
+    pub fn set_handle(&mut self, key: &[u8], doc_id: &str, handle: DocHandle) {
+        let probe = IndexKey::from_bytes(key);
+        if let Some(p) = self.map.get_mut(&probe) {
+            p.set_handle(doc_id, handle);
+        }
     }
 
     /// The number of documents in the postings (#476): the index holds one
@@ -248,22 +398,32 @@ impl SecondaryIndex {
     }
 
     pub fn insert(&mut self, key: IndexKey, doc_id: String) {
+        self.insert_with_handle(key, Arc::from(doc_id), DocHandle::NONE);
+    }
+
+    /// #776: insert with the doc's derived slot handle (from the storage
+    /// write path / backfill). Unresolved callers pass `DocHandle::NONE`.
+    pub fn insert_with_handle(&mut self, key: IndexKey, doc_id: Arc<str>, handle: DocHandle) {
         self.note_key(key.as_bytes());
-        if self.map.entry(key).or_default().insert(Arc::from(doc_id)) {
+        if self.map.entry(key).or_default().insert(doc_id, handle) {
             self.doc_count += 1;
         }
     }
 
-    /// ponytail: borrow the key — hot values (tenant-2, active=true) hit the
+    /// ponytail: borrow the key - hot values (tenant-2, active=true) hit the
     /// existing entry and never allocate a key Vec (the probe is inline up
     /// to 32 bytes). The doc id rides an Arc shared across every secondary
     /// field of the same doc.
     pub fn insert_borrowed(&mut self, key: &[u8], doc_id: Arc<str>) {
+        self.insert_borrowed_with_handle(key, doc_id, DocHandle::NONE);
+    }
+
+    pub fn insert_borrowed_with_handle(&mut self, key: &[u8], doc_id: Arc<str>, handle: DocHandle) {
         self.note_key(key);
         let probe = IndexKey::from_bytes(key);
         let added = match self.map.get_mut(&probe) {
-            Some(ids) => ids.insert(doc_id),
-            None => self.map.entry(probe).or_default().insert(doc_id),
+            Some(ids) => ids.insert(doc_id, handle),
+            None => self.map.entry(probe).or_default().insert(doc_id, handle),
         };
         if added {
             self.doc_count += 1;
@@ -288,7 +448,7 @@ impl SecondaryIndex {
                 Bound::Included(IndexKey::from_bytes(start)),
                 Bound::Included(IndexKey::from_bytes(end)),
             ))
-            .flat_map(|(_, ids)| ids.iter().cloned())
+            .flat_map(|(_, ids)| ids.ids().cloned())
             .collect()
     }
 
@@ -358,9 +518,14 @@ mod tests {
         index.insert(key.clone(), "d1".into());
         assert_eq!(index.doc_count(), 3);
 
-        // The bytes are the map's bytes: the old shape (a plain map) and
-        // the new one (the struct with the skipped count) agree.
-        let map: BTreeMap<IndexKey, BTreeSet<Arc<str>>> = index.get_map().clone();
+        // The bytes are the map's bytes: the old shape (a plain map of id
+        // sets) and the new one (the struct with the skipped count and the
+        // non-persisted doc-slot handles) agree.
+        let map: BTreeMap<IndexKey, BTreeSet<Arc<str>>> = index
+            .get_map()
+            .iter()
+            .map(|(k, p)| (k.clone(), p.ids().cloned().collect()))
+            .collect();
         assert_eq!(
             bincode::serialize(&index).expect("serialize"),
             bincode::serialize(&map).expect("serialize"),

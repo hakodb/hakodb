@@ -735,6 +735,7 @@ impl CloudSync {
                                 id: key.clone(),
                                 doc: Arc::new(doc),
                                 old: None,
+                                handle: crate::index::secondary_index::DocHandle::NONE,
                             });
                         }
                         // Hybrid-clock watermark (issue #80): accepted
@@ -905,6 +906,13 @@ impl CloudSync {
                         }
                         put_idx += 1;
                         shard.update_index_entry_deferred(key.clone(), Some(Pointer::Inlined(Arc::new(value.clone()))), &mut pending_sorted);
+                        // #776: the posting-slot handle is stamped under the
+                        // shard write guard that landed this pointer.
+                        if let Some(put) = index_puts.get_mut(put_idx - 1) {
+                            if put.id == *key {
+                                put.handle = shard.doc_handle(key);
+                            }
+                        }
                     }
                     WalOp::Delete { key, timestamp } => {
                         shard.update_index_entry_deferred(key.clone(), Some(Pointer::Deleted { timestamp: *timestamp }), &mut pending_sorted);
@@ -2297,6 +2305,7 @@ mod tests {
                 id: "k".into(),
                 doc: Arc::new(remote),
                 old: None,
+                handle: crate::index::secondary_index::DocHandle::NONE,
             }],
             vec![Arc::from("k")],
         );

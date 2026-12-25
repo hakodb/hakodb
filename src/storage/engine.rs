@@ -62,6 +62,117 @@ Compare against the source directory before writing anything.",
 }
 
 
+use crate::index::secondary_index::DocHandle;
+
+struct DocSlot {
+    id: Option<Arc<str>>,
+    pointer: Option<Pointer>,
+    gen: u64,
+}
+
+impl DocSlot {
+    #[inline]
+    fn handle(&self, slot: u32) -> DocHandle {
+        DocHandle { slot, gen: self.gen }
+    }
+}
+
+/// #776: stable doc-slot table. Owned by StorageEngine and mutated under the
+/// same shard write guard as the primary `index` map: every pointer
+/// replacement updates the slot **in place** (same slot/gen, new pointer),
+/// so a posting's handle stays valid across ordinary updates. A slot is
+/// freed only when its key leaves `index` (hard delete / tombstone purge /
+/// clear); a stale handle then fails the doc_id or gen check and falls back
+/// to the primary map.
+#[derive(Default)]
+pub(crate) struct DocSlots {
+    slots: Vec<DocSlot>,
+    free: Vec<u32>,
+    slot_of: HashMap<Arc<str>, u32>,
+    next_gen: u64,
+}
+
+impl DocSlots {
+    #[inline]
+    fn handle_of(&self, key: &str) -> DocHandle {
+        self.slot_of
+            .get(key)
+            .map(|&i| self.slots[i as usize].handle(i))
+            .unwrap_or(DocHandle::NONE)
+    }
+
+    /// Mirror one primary-map mutation into the slot table. A live update
+    /// keeps the slot AND its generation (postings hold the handle; the
+    /// pointer behind the slot is what changed). A removal frees the slot
+    /// and bumps the generation so a stale handle can never resolve to a
+    /// recycled slot.
+    fn set_pointer(&mut self, key: &str, pointer: Option<&Pointer>) -> DocHandle {
+        match pointer {
+            Some(p) => {
+                if let Some(&idx) = self.slot_of.get(key) {
+                    let slot = &mut self.slots[idx as usize];
+                    slot.pointer = Some(p.clone());
+                    return slot.handle(idx);
+                }
+                let gen = self.next_gen;
+                self.next_gen = self.next_gen.wrapping_add(1);
+                let idx = match self.free.pop() {
+                    Some(i) => i,
+                    None => {
+                        self.slots.push(DocSlot { id: None, pointer: None, gen: 0 });
+                        (self.slots.len() - 1) as u32
+                    }
+                };
+                let id: Arc<str> = Arc::from(key);
+                self.slots[idx as usize] = DocSlot {
+                    id: Some(Arc::clone(&id)),
+                    pointer: Some(p.clone()),
+                    gen,
+                };
+                self.slot_of.insert(id, idx);
+                DocHandle { slot: idx, gen }
+            }
+            None => {
+                if let Some(idx) = self.slot_of.remove(key) {
+                    if let Some(slot) = self.slots.get_mut(idx as usize) {
+                        slot.id = None;
+                        slot.pointer = None;
+                    }
+                    self.free.push(idx);
+                }
+                DocHandle::NONE
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.free.clear();
+        self.slot_of.clear();
+    }
+
+    /// Drop slots whose key no longer exists in the primary map (tombstone
+    /// purge / any retain-style removal): a pending purge that removes a
+    /// tombstone frees its slot; live keys keep theirs untouched.
+    fn retain_present(&mut self, index: &HashMap<String, Pointer>) {
+        let gone: Vec<Arc<str>> = self
+            .slot_of
+            .keys()
+            .filter(|k| !index.contains_key(k.as_ref()))
+            .cloned()
+            .collect();
+        for k in gone {
+            if let Some(idx) = self.slot_of.remove(&k) {
+                if let Some(slot) = self.slots.get_mut(idx as usize) {
+                    slot.id = None;
+                    slot.pointer = None;
+                }
+                self.free.push(idx);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)] 
 pub enum Pointer {
     Segment {
@@ -140,6 +251,37 @@ impl StorageEngine {
     pub(crate) fn pointer_is_current(&self, key: &str, ptr: &Pointer) -> bool {
         self.index.get(key).is_some_and(|cur| cur.same_as(ptr))
     }
+
+    /// #776: the derived handle a secondary posting carries for `key`.
+    pub fn doc_handle(&self, key: &str) -> DocHandle {
+        self.doc_slots.handle_of(key)
+    }
+
+    /// #776: the primary pointer through a posting's derived handle.
+    ///
+    /// O(1) array index + two integer checks instead of a hash map lookup.
+    /// Any mismatch (unresolved handle, recycled slot, doc replaced by a
+    /// different id or deleted) fails closed to the primary map - the exact
+    /// behaviour before the handle existed. `None` means the row is gone or
+    /// tombstoned (the same rule every scan arm applies, so the caller needs
+    /// no second `Deleted` check).
+    #[inline]
+    pub fn resolve_doc_handle(&self, handle: DocHandle, doc_id: &str) -> Option<&Pointer> {
+        if !handle.is_none() {
+            if let Some(slot) = self.doc_slots.slots.get(handle.slot as usize) {
+                if slot.gen == handle.gen
+                    && slot.id.as_ref().is_some_and(|id| id.as_ref() == doc_id)
+                {
+                    if let Some(p) = slot.pointer.as_ref() {
+                        return if matches!(p, Pointer::Deleted { .. }) { None } else { Some(p) };
+                    }
+                }
+            }
+        }
+        self.index
+            .get(doc_id)
+            .filter(|p| !matches!(p, Pointer::Deleted { .. }))
+    }
 }
 
 struct SegmentMeta {
@@ -167,6 +309,9 @@ pub struct StorageEngine {
     // Primary index: O(1) hash lookup. Ordered by insertion only when iterated
     // explicitly via `index.iter()`; reads use `get(key)` which is hash-based.
     pub index: HashMap<String, Pointer>,
+    /// #776: stable doc-slot table mirrored from `index` under the same shard
+    /// write guard. Secondary postings carry a derived handle into it.
+    doc_slots: DocSlots,
     // Sorted key view for offset/cursor. Maintained on every index write under
     // the same exclusive lock that owns `index` (caller holds &mut StorageEngine
     // when calling update_index_entry), so no extra synchronisation needed.
@@ -382,6 +527,7 @@ impl StorageEngine {
             next_segment_id: max_id + 1,
             wal,
             index: HashMap::new(),
+            doc_slots: DocSlots::default(),
             next_tx_id: 1,
             compaction_threshold_bytes: cfg.auto_compaction_threshold_bytes,
             encryption: encryption.clone(),
@@ -576,6 +722,7 @@ impl StorageEngine {
             Pointer::BlobPendingData { skeleton, .. } => { self.inlined_bytes += skeleton.len(); }
             _ => {}
         }
+        self.doc_slots.set_pointer(&key, Some(&new_pointer));
         if let Some(old) = self.index.insert(key, new_pointer) {
             match old {
                 Pointer::Inlined(d) => { self.inlined_bytes = self.inlined_bytes.saturating_sub(d.len()); }
@@ -613,6 +760,10 @@ impl StorageEngine {
         } else {
             self.index.remove(key)
         };
+        // #776: the slot table mirrors the map under the same write guard.
+        // A live pointer update keeps the slot/gen (a posting holds the
+        // handle); a removal frees it.
+        self.doc_slots.set_pointer(key, new_pointer);
 
         // ponytail: liveness computed before the move below.
         let old_was_live = old_p.as_ref().map(|v| !matches!(v, Pointer::Deleted { .. })).unwrap_or(false);
@@ -1001,6 +1152,7 @@ impl StorageEngine {
             }
         }
         self.index.clear();
+        self.doc_slots.clear();
         self.write_version.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.sorted_keys.clear();
         self.projected_sidecar.lock().clear();
@@ -1253,7 +1405,9 @@ impl StorageEngine {
                             if *segment_id == prep.s1 || *segment_id == prep.s2
                     );
                     if still_merged {
-                        storage.index.insert(k, p);
+                        // #776: keep the slot table in lockstep (same slot,
+                        // new segment pointer; the posting's handle survives).
+                        storage.apply_pointer(&k, Some(&p));
                     }
                 }
                 storage.segments.insert(
@@ -1625,7 +1779,11 @@ impl StorageEngine {
                 level: 1, 
                 segment: target 
             });
-        for (k, p) in rebuilt_index_subset { self.index.insert(k, p); }
+        for (k, p) in rebuilt_index_subset {
+            // #776: mirrored into the slot table (same path as every
+            // pointer mutation).
+            self.apply_pointer(&k, Some(&p));
+        }
         
         self.rewrite_wal_snapshot()?;
         Ok(())
@@ -1767,6 +1925,8 @@ impl StorageEngine {
                 true // Keep all real documents
             }
         });
+        // #776: freed slots follow the retained key set.
+        self.doc_slots.retain_present(&self.index);
     }
 
     /// #177 sweeper primitive: durable storage-level removal (WAL-first,
@@ -1786,6 +1946,7 @@ impl StorageEngine {
         self.wal.append_batch_fast(tx_id, &ops, false)?;
         for k in keys {
             self.index.remove(k);
+            self.doc_slots.set_pointer(k, None);
         }
         Ok(keys.len() as u64)
     }
@@ -1808,6 +1969,7 @@ fn parse_segment_name(name: &str) -> Option<(u32, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::secondary_index::DocHandle;
     use crate::storage::wal::WalOp;
 
     fn tmp(label: &str) -> std::path::PathBuf {
@@ -2168,5 +2330,68 @@ mod tests {
         assert_eq!(eng2.count_prefix("q"), 0, "documented zero state");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&copy_dir);
+    }
+
+    /// #776: posting slot handles - a live update keeps the slot/gen, a
+    /// mismatched gen or doc id fails closed to the primary map, and a
+    /// removal/reuse never resolves to the recycled slot.
+    #[test]
+    fn doc_slot_handle_lifecycle_and_fallback() {
+        let dir = tmp("docslots");
+        let mut eng = StorageEngine::open(&dir, &cfg_for(DurabilityMode::Interval), "c".into(), None)
+            .unwrap();
+        eng.put("a".into(), b"one").unwrap();
+        let h1 = eng.doc_handle("a");
+        assert!(!h1.is_none());
+        assert!(eng.resolve_doc_handle(h1, "a").is_some());
+
+        // A pointer rewrite keeps the handle valid (same slot/gen).
+        eng.put("a".into(), b"two").unwrap();
+        assert_eq!(eng.doc_handle("a"), h1, "update keeps the slot handle");
+        assert_eq!(
+            eng.resolve_doc_handle(h1, "a").and_then(|p| eng.read_pointer(p).ok().flatten()),
+            Some(b"two".to_vec()),
+            "the handle resolves to the rewritten pointer"
+        );
+
+        // Generation mismatch: fall back to the map (same pointer).
+        let mut wrong = h1;
+        wrong.gen = wrong.gen.wrapping_add(1);
+        assert!(eng.resolve_doc_handle(wrong, "a").is_some());
+        // Doc-id mismatch: the fallback map has no "b" yet.
+        assert!(eng.resolve_doc_handle(h1, "zzz").is_none());
+
+        // Delete leaves a tombstone under the same key: the slot stays, and
+        // the handle resolves to None (the row is absent) - a re-insert
+        // under the same id keeps the handle valid.
+        eng.delete("a").unwrap();
+        assert!(eng.resolve_doc_handle(h1, "a").is_none(), "tombstone is absent");
+        eng.put("a".into(), b"three").unwrap();
+        let h2 = eng.doc_handle("a");
+        assert_eq!(h1, h2, "same doc id keeps its slot handle across delete/re-put");
+        assert_eq!(
+            eng.resolve_doc_handle(h2, "a").and_then(|p| eng.read_pointer(p).ok().flatten()),
+            Some(b"three".to_vec()),
+            "the handle resolves to the re-inserted pointer"
+        );
+
+        // A hard delete removes the key: the slot is freed and a later
+        // insert of the same id gets a fresh generation, so a stale posting
+        // handle never resolves to the recycled slot.
+        eng.hard_delete_keys(&["a".to_string()]).unwrap();
+        assert!(eng.resolve_doc_handle(h1, "a").is_none(), "hard-deleted row absent");
+        eng.put("a".into(), b"four").unwrap();
+        let h3 = eng.doc_handle("a");
+        assert_ne!(h1.gen, h3.gen, "recycled slot gets a fresh generation");
+        assert_eq!(
+            eng.resolve_doc_handle(h3, "a").and_then(|p| eng.read_pointer(p).ok().flatten()),
+            Some(b"four".to_vec()),
+            "the fresh handle resolves to the re-inserted pointer"
+        );
+
+        // Unresolved handle = the old primary-map lookup.
+        assert!(eng.resolve_doc_handle(DocHandle::NONE, "a").is_some());
+        assert!(eng.resolve_doc_handle(DocHandle::NONE, "absent").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

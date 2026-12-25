@@ -33,3 +33,6 @@ mod selectivity;
 
 #[path = "suites/index_lifecycle/incremental_update.rs"]
 mod incremental_update;
+
+#[path = "suites/index_lifecycle/doc_slot_handles.rs"]
+mod doc_slot_handles;
