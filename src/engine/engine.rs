@@ -35,6 +35,15 @@ use std::cell::RefCell;
 
 static RAYON_INIT: Once = Once::new();
 
+/// #777: the effective query worker count. Requesting more workers than the
+/// host's hardware threads oversubscribes the pool: 8 workers on a 4-thread
+/// host measured 1.87x SLOWER than 4, so the pool/executor/planner all see
+/// the clamped value. Hosts with fewer than 4 threads keep 4 (the residual
+/// lane's parallel tests and the default expect it).
+fn effective_query_workers(requested: usize, available: usize) -> usize {
+    requested.clamp(1, 8).min(available.max(4))
+}
+
 /// #462 test hook: the touch path parks here (right before it asks for
 /// the index lock) so the test can look at the shard lock at exactly that
 /// moment. `cfg(test)` only - a release build never sees it. The
@@ -1460,8 +1469,10 @@ impl Hako {
     /// This is lock-free: two handles to one directory are allowed, but two
     /// concurrent writers are not. Use [`Self::open_exclusive`] to enforce a
     /// single writer at the OS level.
-    pub fn open(path: impl AsRef<Path>, config: HakoConfig) -> Result<Self> {
-        let query_threads = config.query_workers.clamp(1, 8);
+    pub fn open(path: impl AsRef<Path>, mut config: HakoConfig) -> Result<Self> {
+        let available = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4);
+        config.query_workers = effective_query_workers(config.query_workers, available);
+        let query_threads = config.query_workers;
         RAYON_INIT.call_once(|| {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(query_threads)
@@ -14872,4 +14883,19 @@ mod upsert_overlay_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// #777: the effective query worker count never oversubscribes the host
+/// (8 requested on a 4-thread host runs 4) and keeps 4 as the floor on
+/// tiny hosts.
+#[test]
+fn effective_query_workers_never_oversubscribes() {
+    assert_eq!(effective_query_workers(1, 4), 1);
+    assert_eq!(effective_query_workers(0, 4), 1);
+    assert_eq!(effective_query_workers(4, 4), 4);
+    assert_eq!(effective_query_workers(8, 4), 4);
+    assert_eq!(effective_query_workers(8, 16), 8);
+    assert_eq!(effective_query_workers(64, 16), 8);
+    assert_eq!(effective_query_workers(4, 2), 4);
+    assert_eq!(effective_query_workers(8, 2), 4);
 }
