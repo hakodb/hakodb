@@ -1898,13 +1898,11 @@ impl ParallelQueryExecutor {
             )
         };
         // The winner is decoded by the worker that filters the candidate.
-        let build = |id: &str, bytes: &[u8]| {
+        let build = |_id: &str, bytes: &[u8]| {
             crate::query::executor::worker::residual_build(
-                id,
                 bytes,
                 ctx.optimized,
                 &ctx.proj_prefixes,
-                &mut crate::query::executor::worker::BlobCtx::new(ctx.storage.blob_manager.as_ref()),
             )
             .map(RowRef::Owned)
         };
@@ -4401,10 +4399,12 @@ impl ParallelQueryExecutor {
                 // is read once in each pass (cached within the pass);
                 // rejected rows read once. Sharing one ctx across the
                 // split needs visit_scan_rows to own it per row.
-                let build = |id: &str, bytes: &[u8]| -> Option<Option<Vec<(String, Value)>>> {
-                    Some(crate::query::executor::worker::unified_match_projected(
-                        id, bytes, &plan,
-                        &mut crate::query::executor::worker::BlobCtx::new(storage.blob_manager.as_ref()),
+                let build_prefixes = &ctx.proj_prefixes;
+                let build = |_id: &str, bytes: &[u8]| -> Option<Option<Vec<(String, Value)>>> {
+                    // #778: the match pass already accepted these bytes -
+                    // decode the winner's projection without re-matching.
+                    Some(crate::query::executor::worker::matched_projected_fields(
+                        bytes, &plan, build_prefixes,
                     ))
                 };
                 let mut winners: Vec<(String, Option<Vec<(String, Value)>>)> =

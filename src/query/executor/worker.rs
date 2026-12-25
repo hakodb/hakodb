@@ -839,17 +839,75 @@ pub(crate) fn unified_match_projected_doc<'a>(
     })?;
     // _time is carried in HakoDoc._time; do not duplicate it as a field.
     fields.retain(|(key, _)| key.as_ref() != "_time");
+    pull_order_fields(&view, plan, &mut fields);
+    Some(HakoDoc { fields, _time: view._time })
+}
+
+/// #778: the winner projection decode for a row the matcher already accepted.
+/// Skips the filter re-run `unified_match_projected_doc` pays (the residual
+/// lane matched the same bytes in its match pass) and takes the hoisted
+/// projection prefixes instead of rebuilding them per winner.
+pub(crate) fn matched_projected_doc<'a>(
+    bytes: &[u8],
+    plan: &'a crate::query::plan::QueryPlan,
+    prefixes: &[&'a str],
+) -> Option<HakoDoc> {
+    let view = HakoDocView::new(bytes)?;
+    let mut fields: Vec<(std::sync::Arc<str>, Value)> = Vec::with_capacity(plan.projection.len());
+    if plan.projection.iter().any(|p| p == "_time") {
+        fields.push((crate::document::hako_doc::intern_field("_time"), Value::Int(view._time)));
+    }
+    for (key_bytes, tag, data) in view.iter_raw() {
+        if !prefixes.iter().any(|p| name_bytes_eq(key_bytes, p.as_bytes())) {
+            continue;
+        }
+        let Some(key) = std::str::from_utf8(key_bytes).ok() else { continue; };
+        let val = crate::document::hako_doc::decode_value(tag, data)?;
+        if let Some(pruned) = projected_value(val, plan, key) {
+            fields.push((crate::document::hako_doc::intern_field(key), pruned));
+        }
+    }
+    fields.retain(|(key, _)| key.as_ref() != "_time");
+    pull_order_fields(&view, plan, &mut fields);
+    Some(HakoDoc { fields, _time: view._time })
+}
+
+/// #778: same for the FFI projected-row shape (owned `String` keys).
+pub(crate) fn matched_projected_fields<'a>(
+    bytes: &[u8],
+    plan: &'a crate::query::plan::QueryPlan,
+    prefixes: &[&'a str],
+) -> Option<Vec<(String, Value)>> {
+    let view = HakoDocView::new(bytes)?;
+    let mut fields: Vec<(String, Value)> = Vec::with_capacity(plan.projection.len());
+    if plan.projection.iter().any(|p| p == "_time") {
+        fields.push(("_time".to_string(), Value::Int(view._time)));
+    }
+    for (key_bytes, tag, data) in view.iter_raw() {
+        if !prefixes.iter().any(|p| name_bytes_eq(key_bytes, p.as_bytes())) {
+            continue;
+        }
+        let Some(key) = std::str::from_utf8(key_bytes).ok() else { continue; };
+        let val = crate::document::hako_doc::decode_value(tag, data)?;
+        if let Some(pruned) = projected_value(val, plan, key) {
+            fields.push((key.to_string(), pruned));
+        }
+    }
+    Some(fields)
+}
+
+/// #467/#397: the ORDER BY fields the projection did not carry. The row keeps
+/// them whole at their sorted position so the sort comparator finds them.
+fn pull_order_fields(
+    view: &HakoDocView,
+    plan: &crate::query::plan::QueryPlan,
+    fields: &mut Vec<(std::sync::Arc<str>, Value)>,
+) {
     for order in &plan.order_by {
         let name = order.field.as_str();
         if name == "id" || name == "_time" {
             continue;
         }
-        // #467: a dotted ORDER BY names a NESTED value. The row carries the
-        // top-level field (`profile`), not the path (`profile.nick`), so the
-        // sort's `doc.get_path(name)` found nothing and every row compared
-        // equal - the rows kept the scan order. The top-level field has to
-        // be in the row WHOLE: a projection that pruned it to other
-        // subpaths does not carry the ORDER BY value either.
         let top = order_field_prefix(name);
         let have = if top.len() == name.len() {
             fields.iter().any(|(key, _)| key.as_ref() == name)
@@ -865,21 +923,12 @@ pub(crate) fn unified_match_projected_doc<'a>(
         if have {
             continue;
         }
-        // The field is not in the projection: pull it from the body.
         let found = view
             .iter_raw()
             .find(|(key, _, _)| *key == top.as_bytes())
             .and_then(|(_, tag, data)| crate::document::hako_doc::decode_value(tag, data));
         if let Some(value) = found {
-            // #397: `HakoDoc.fields` is sorted by name (`HakoDoc::get` /
-            // `get_path` look a field up with a binary search). The ORDER
-            // BY field belongs at its sorted position - appended, the
-            // lookup missed a field that IS there, every row compared
-            // equal in the executor's final sort and the rows kept the
-            // scan order.
             if let Some(pos) = fields.iter().position(|(key, _)| key.as_ref() == top) {
-                // The field is there, but pruned to the projection's
-                // subpaths: replace it with the whole body value.
                 fields[pos].1 = value;
             } else {
                 let pos = fields.partition_point(|(key, _)| key.as_ref() < top);
@@ -887,7 +936,6 @@ pub(crate) fn unified_match_projected_doc<'a>(
             }
         }
     }
-    Some(HakoDoc { fields, _time: view._time })
 }
 
 /// The top-level field an ORDER BY path needs in the row: the path's first
@@ -1355,16 +1403,16 @@ pub(crate) fn matches_filters_view_cached(
 /// not the decode). `matches_filters_view_cached` is the match;
 /// `residual_build` is this one.
 pub(crate) fn residual_build(
-    doc_id: &str,
     bytes: &[u8],
     optimized_plan: &crate::query::plan::QueryPlan,
     proj_prefixes: &[&str],
-    blob_ctx: &mut BlobCtx<'_>,
 ) -> Option<HakoDoc> {
     if optimized_plan.projection.is_empty() {
         HakoDoc::decode(bytes)
     } else {
-        unified_match_projected_doc(doc_id, bytes, optimized_plan, proj_prefixes, blob_ctx)
+        // #778: the match already accepted these bytes - decode the winner
+        // without re-running the filter pass.
+        matched_projected_doc(bytes, optimized_plan, proj_prefixes)
     }
 }
 
