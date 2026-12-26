@@ -188,6 +188,7 @@ pub struct StorageEngine {
     projected_sidecar: parking_lot::Mutex<HashMap<String, HashMap<String, Value>>>,
     projected_sidecar_ready: std::sync::atomic::AtomicBool,
     /// #790: lazy row-addressed dense per-field columns with pointer proofs.
+    #[allow(dead_code)] // consumed by #785/#786
     row_columns: parking_lot::Mutex<super::row_columns::RowColumns>,
     /// Dense columnar sidecar (#337): derived per-field arrays in scan order.
     /// One sidecar per **scan field**: the arrays are in that field's sort
@@ -568,6 +569,7 @@ impl StorageEngine {
     /// unsupported pointer, missing/unsupported value kind, dotted/`_time`/`id`
     ///, corrupt bytes, or read failure - callers fall back to the document
     /// path.
+    #[allow(dead_code)] // consumed by #785/#786
     pub(crate) fn column_value(&self, doc_id: &str, field: &str) -> Option<Value> {
         use super::row_columns::{extract_field, ExtractOutcome};
         if field.is_empty() || field == "_time" || field == "id" || field.contains('.') {

@@ -9,6 +9,8 @@
 //! open. Only scalar top-level values are claimed; everything else fails
 //! closed (`None`) to the caller's document path.
 
+#![allow(dead_code)] // consumed by #785/#786; tested in-module meanwhile
+
 use std::sync::{Arc, Weak};
 
 use hashbrown::HashMap;
@@ -97,7 +99,7 @@ pub(crate) fn extract_field(bytes: &[u8], field: &str) -> ExtractOutcome {
     };
     let mut iter = view.iter();
     let mut found: Option<Value> = None;
-    while let Some((key, tag, data)) = iter.next() {
+    for (key, tag, data) in iter.by_ref() {
         if key == field && found.is_none() {
             let borrow = BorrowedValue { tag, data };
             let Some(value) = borrow.to_owned_value() else {
@@ -106,7 +108,7 @@ pub(crate) fn extract_field(bytes: &[u8], field: &str) -> ExtractOutcome {
             found = Some(value);
         }
     }
-    if iter.remaining() != 0 {
+    if iter.remaining() != 0 || iter.position() != bytes.len() {
         return ExtractOutcome::Unreadable;
     }
     match found {
