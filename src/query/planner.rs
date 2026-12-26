@@ -1175,6 +1175,7 @@ impl QueryPlanner {
             in_buckets: std::sync::Arc::new(std::sync::OnceLock::new()),
             // #444: the engine attaches the pending index-op counter; the
             // planner itself knows nothing about the write queue.
+            index_overlay: None,
             index_pending: None,
             // #723: the hint is attached by plan_with_hint after the plan is
             // built (the unhinted path always starts with these defaulted).

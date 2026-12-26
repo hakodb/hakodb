@@ -8,6 +8,39 @@ use super::filter::{Filter, Operator};
 use super::order::OrderBy;
 use super::query::ElemMatch;
 
+type OverlayRead = dyn Fn(&str) -> Option<Vec<String>> + Send + Sync;
+
+/// #788: the pending-op overlay: reads the doc ids touched by a collection's
+/// queued index ops. The closure reads the engine's live queue, so callers
+/// that hold the storage read lock see a queue consistent with the storage
+/// rows (writes enqueue inside the shard write lock).
+#[derive(Clone)]
+pub struct IndexOverlay {
+    read: std::sync::Arc<OverlayRead>,
+}
+
+impl std::fmt::Debug for IndexOverlay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IndexOverlay")
+    }
+}
+
+impl IndexOverlay {
+    pub fn new(
+        read: impl Fn(&str) -> Option<Vec<String>> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            read: std::sync::Arc::new(read),
+        }
+    }
+
+    /// The sorted, deduplicated ids a collection's queued ops touch. `None`
+    /// when no op is queued (or the queue cannot be read).
+    pub fn ids(&self, collection: &str) -> Option<Vec<String>> {
+        (self.read)(collection)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScanType {
     FullCollection,
@@ -166,6 +199,12 @@ pub struct QueryPlan {
     pub(crate) in_buckets: std::sync::Arc<
         std::sync::OnceLock<crate::query::filter::InBuckets>,
     >,
+    /// #788: the doc ids touched by index ops still queued when the plan was
+    /// built. While this is present the executor reads the index with the
+    /// overlay: index candidates for touched ids are dropped and their
+    /// current stored rows are folded in, through the full matcher and sort,
+    /// so the plan stays usable instead of falling back to a sweep.
+    pub index_overlay: Option<IndexOverlay>,
     /// #444: the per-collection counter of index updates still in flight
     /// (the handle, not the value - the scan reads it at scan time).
     ///
@@ -173,7 +212,7 @@ pub struct QueryPlan {
     /// been applied yet, so the tree can still carry a row's PREVIOUS value:
     /// an index-backed scan must verify the row it returns. Zero (the
     /// common case) means the tree matches the documents, and the scan
-    /// trusts it — the index is the whole point of the lane.
+    /// trusts it - the index is the whole point of the lane.
     pub index_pending: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     /// #723: the requested index hint (None = no hint). `honored` tells
     /// whether the chosen scan actually rides that index; `required` means
