@@ -331,6 +331,11 @@ pub(crate) struct RowColumns {
     /// cheaper than hashing the field name per row on hot paths.
     columns: Vec<(String, Column)>,
     string_bytes: usize,
+    /// Two-touch admission filter over pointer identity: a cold single-pass
+    /// scan touches each row once, so caching it would pay slot/column
+    /// bookkeeping for nothing. A row is admitted on its second touch.
+    /// 16 KiB fixed bitset, bounded.
+    seen: Option<Box<[u64; 2048]>>,
 }
 
 impl RowColumns {
@@ -340,7 +345,38 @@ impl RowColumns {
             proofs: Vec::new(),
             columns: Vec::new(),
             string_bytes: 0,
+            seen: None,
         }
+    }
+
+    /// Returns true when this pointer identity was already seen (the row may
+    /// then be admitted to the dense cache).
+    fn seen_before(&mut self, ptr: &Pointer) -> bool {
+        let bits = self.seen.get_or_insert_with(|| Box::new([0u64; 2048]));
+        let key: u64 = match ptr {
+            Pointer::Inlined(bytes) => Arc::as_ptr(bytes) as usize as u64,
+            Pointer::Segment {
+                segment_id,
+                offset,
+                len,
+            } => {
+                let mut h = *segment_id;
+                h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ offset;
+                h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (*len as u64)
+            }
+            _ => return true,
+        };
+        let h1 = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let h1 = h1 ^ (h1 >> 29);
+        let h2 = h1.rotate_left(31).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let i1 = (h1 as usize) & (2048 * 64 - 1);
+        let i2 = (h2 as usize) & (2048 * 64 - 1);
+        let (w1, b1) = (i1 / 64, 1u64 << (i1 % 64));
+        let (w2, b2) = (i2 / 64, 1u64 << (i2 % 64));
+        let was = bits[w1] & b1 != 0 && bits[w2] & b2 != 0;
+        bits[w1] |= b1;
+        bits[w2] |= b2;
+        was
     }
 
     fn invalidate_slot(&mut self, slot: usize) {
@@ -420,6 +456,12 @@ impl RowColumns {
     where
         F: FnOnce() -> ExtractOutcome,
     {
+        if !self.seen_before(ptr) {
+            return match extract() {
+                ExtractOutcome::Value(value) => Some(value),
+                _ => None,
+            };
+        }
         let slot = self.slot_for(doc_id, shared_id, ptr)?;
         let col_idx = self.columns.iter().position(|(n, _)| n == field);
         if let Some(idx) = col_idx {
@@ -520,6 +562,8 @@ mod tests {
             ("ratio", Value::Float(1.5)),
             ("bin", Value::Binary(vec![1, 2, 3])),
         ]));
+        // First touch admits the row; the cached pass runs from here.
+        assert_eq!(lookup(&mut cols, "a", "score", &p), Some(Value::Int(7)));
         assert_eq!(lookup(&mut cols, "a", "score", &p), Some(Value::Int(7)));
         assert_eq!(
             lookup(&mut cols, "a", "name", &p),
@@ -551,12 +595,14 @@ mod tests {
             ("name", Value::String("alice".into())),
         ]));
         assert_eq!(lookup(&mut cols, "a", "score", &p1), Some(Value::Int(7)));
+        assert_eq!(lookup(&mut cols, "a", "score", &p1), Some(Value::Int(7)));
         assert_eq!(cols.slotted_rows(), 1);
 
         let p2 = Pointer::Inlined(encoded(&[
             ("score", Value::Int(9)),
             ("name", Value::String("bob".into())),
         ]));
+        assert_eq!(lookup(&mut cols, "a", "score", &p2), Some(Value::Int(9)));
         assert_eq!(lookup(&mut cols, "a", "score", &p2), Some(Value::Int(9)));
         assert_eq!(
             lookup(&mut cols, "a", "name", &p2),
@@ -567,6 +613,7 @@ mod tests {
         // Dropping p1's strong ref makes the old Weak proof fail closed,
         // never matching p2 even if allocator reuses the address.
         let p3 = Pointer::Inlined(encoded(&[("name", Value::String("cy".into()))]));
+        assert_eq!(lookup(&mut cols, "a", "score", &p3), None);
         assert_eq!(lookup(&mut cols, "a", "score", &p3), None);
         assert_eq!(
             lookup(&mut cols, "a", "name", &p3),
@@ -582,14 +629,32 @@ mod tests {
             lookup(&mut cols, "a", "name", &p1),
             Some(Value::String("longer-value".into()))
         );
+        assert_eq!(
+            lookup(&mut cols, "a", "name", &p1),
+            Some(Value::String("longer-value".into()))
+        );
         let before = cols.string_bytes();
         let p2 = Pointer::Inlined(encoded(&[("name", Value::String("short".into()))]));
         assert_eq!(
             lookup(&mut cols, "a", "name", &p2),
             Some(Value::String("short".into()))
         );
+        assert_eq!(
+            lookup(&mut cols, "a", "name", &p2),
+            Some(Value::String("short".into()))
+        );
         assert_eq!(cols.string_bytes(), before, "shorter update reuses the span");
         assert!(cols.memory_bytes() > 0);
+    }
+
+    #[test]
+    fn first_touch_extracts_without_sloting_second_touch_caches() {
+        let mut cols = RowColumns::new();
+        let p = Pointer::Inlined(encoded(&[("score", Value::Int(7))]));
+        assert_eq!(lookup(&mut cols, "a", "score", &p), Some(Value::Int(7)));
+        assert_eq!(cols.slotted_rows(), 0, "cold first touch does not allocate a slot");
+        assert_eq!(lookup(&mut cols, "a", "score", &p), Some(Value::Int(7)));
+        assert_eq!(cols.slotted_rows(), 1, "second touch admits the row to the cache");
     }
 
     #[test]
