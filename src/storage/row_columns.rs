@@ -93,14 +93,18 @@ pub(crate) enum ExtractOutcome {
 
 /// Extract exactly one top-level scalar field without decoding the rest.
 /// Validates the full framing so a corrupt buffer never produces a value.
+/// The raw framing walk skips the UTF-8 validation of unrelated field names
+/// (the same rule as the projected decoder); the selected value is decoded
+/// strictly and trailing bytes fail closed.
 pub(crate) fn extract_field(bytes: &[u8], field: &str) -> ExtractOutcome {
     let Some(view) = HakoDocView::new(bytes) else {
         return ExtractOutcome::Unreadable;
     };
-    let mut iter = view.iter();
+    let mut iter = view.iter_raw();
     let mut found: Option<Value> = None;
+    let needle = field.as_bytes();
     for (key, tag, data) in iter.by_ref() {
-        if key == field && found.is_none() {
+        if key == needle && found.is_none() {
             let borrow = BorrowedValue { tag, data };
             let Some(value) = borrow.to_owned_value() else {
                 return ExtractOutcome::Unreadable;
@@ -583,6 +587,21 @@ mod tests {
         );
         assert_eq!(cols.string_bytes(), before, "shorter update reuses the span");
         assert!(cols.memory_bytes() > 0);
+    }
+
+    #[test]
+    fn extract_field_rejects_truncated_and_trailing_bytes() {
+        let bytes = encoded(&[("score", Value::Int(7)), ("name", Value::String("x".into()))]);
+        assert!(matches!(
+            extract_field(&bytes[..bytes.len() - 1], "score"),
+            ExtractOutcome::Unreadable
+        ));
+        let mut trailing = (*bytes).clone();
+        trailing.push(0);
+        assert!(matches!(
+            extract_field(&trailing, "score"),
+            ExtractOutcome::Unreadable
+        ));
     }
 
     #[test]
