@@ -2,6 +2,37 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.26.13 - read-path round: dense postings, lazy row columns, OFFSET/cursor covering, pending-op overlay
+
+The **patch** release that carries the rounds merged since v0.26.12:
+
+**Query performance**
+
+* **#787** (PR #791) - the secondary index's posting buckets are a sorted
+  contiguous `PostingList` (`SmallVec`) instead of a per-key `BTreeSet`;
+  snapshot bytes, order and semantics are unchanged. Residual `full_scan`
+  ~0.95x warm / 0.92x cold, `projected_offset` ~0.93x / 0.87x.
+* **#790** (PR #792) - lazy row-addressed dense per-field column foundation
+  (`src/storage/row_columns.rs`, `StorageEngine::column_value`), pointer
+  proof invalidation (#393), no eager write maintenance, fail closed on
+  unsupported/stale rows. All standard lanes flat.
+* **#786** (PR #793) - cover an OFFSET window over a single-field secondary
+  index projecting the scan field plus one additional scalar field (key
+  bytes + dense row column); OFFSET `0.84x` warm, `0.89x` cold;
+  `full_scan` flat.
+* **#785** (PR #794) - cover a keyset cursor window over a single-field
+  secondary index with one extra projected field (`field > anchor` range
+  filter or `start_after`/`end_before`, ascending and descending);
+  cursor `0.87x` warm, `0.83x` cold; `full_scan` flat.
+* **#788** (PR #795) - keep index-backed plans usable while index ops are in
+  flight: the plan carries a live pending-op overlay, the executor drops
+  stale index rows for touched ids and folds their current storage rows in
+  through the matcher and sort. Read-your-writes immediately after a write
+  ~100x faster (single put) / ~30x (200 queued ops); standard lanes flat.
+
+No API break; no FFI change (`hakodb.h` unchanged since v0.26.10,
+`90BABF79...4A61D21`).
+
 ### v0.26.12 - read-path round: covering range/cursor/offset, dispatch worker cap, projected winner decode, blob-backed index fail-closed
 
 The **patch** release that carries the rounds merged since v0.26.11:
