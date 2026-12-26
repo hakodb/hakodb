@@ -980,6 +980,17 @@ fn secondary_offset_falls_back_and_skips_deleted_rows() {
     // Delete one row before the window and one inside it.
     db.delete(COLL, "k00010").expect("delete before");
     db.delete(COLL, "k00032").expect("delete inside");
+    let before = db
+        .query(
+            Query::new(COLL)
+                .order_by("key", true)
+                .select_fields(vec!["key".into(), "score".into()]),
+        )
+        .expect("before-delete");
+    assert!(
+        !before.iter().any(|(id, _)| id == "k00010" || id == "k00032"),
+        "deleted rows must not answer the covering range"
+    );
     assert!(db.await_quiescent(Duration::from_secs(30)));
     let q = Query::new(COLL)
         .order_by("key", true)
@@ -1078,6 +1089,25 @@ fn secondary_offset_extra_field_fails_closed_outside_scope() {
         before,
         "a cursor window is #785's scope, not #786"
     );
+    // Three projected names (two extra fields) fail closed too.
+    let q = Query::new(COLL)
+        .order_by("key", true)
+        .limit(5)
+        .offset(3)
+        .select_fields(vec!["key".into(), "score".into(), "name".into()]);
+    let before = covering_read_runs();
+    let _ = db.query(q).expect("query");
+    assert_eq!(covering_read_runs(), before, "more than one extra field must fail closed");
+    // A field that is not the scan field plus one extra (e.g. projection
+    // only of two non-scan fields) stays on the pointer path.
+    let q = Query::new(COLL)
+        .order_by("key", true)
+        .limit(5)
+        .offset(3)
+        .select_fields(vec!["score".into(), "name".into()]);
+    let before = covering_read_runs();
+    let _ = db.query(q).expect("query");
+    assert_eq!(covering_read_runs(), before, "projection without the scan field must fail closed");
     // Dotted projection keeps the pointer path.
     let q = Query::new(COLL)
         .order_by("key", true)
