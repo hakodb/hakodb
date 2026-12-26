@@ -747,9 +747,12 @@ enum CoveringSource {
         /// the decoded values.
         slot_of_field: Vec<usize>,
     },
-    /// A secondary range key carries only the indexed field; the projection
-    /// must be a subset of it.
-    Secondary,
+    /// A secondary range key carries the indexed field; an OFFSET window may
+    /// also project one additional top-level scalar field from the dense row
+    /// column (#786).
+    Secondary {
+        extra: Option<Arc<str>>,
+    },
 }
 
 /// The per-query setup of a covering read (hakodb#388, #774).
@@ -831,9 +834,20 @@ fn prepare_covering<'a>(
             }
         }
         ScanType::SecondaryIndexRange { field, .. } => {
-            if names.len() > 1 || (names.len() == 1 && names[0] != field.as_str()) {
-                return None;
-            }
+            let extra = match names.as_slice() {
+                [] => None,
+                [n] if *n == field.as_str() => None,
+                [a, b] if *a == field.as_str() || *b == field.as_str() => {
+                    // #786: only a plain OFFSET window claims the extra
+                    // field; the cursor shape is #785's own effort.
+                    if plan.offset.is_none() || plan.has_cursor_bounds {
+                        return None;
+                    }
+                    let extra = if *a == field.as_str() { *b } else { *a };
+                    Some(crate::document::hako_doc::intern_field(extra))
+                }
+                _ => return None,
+            };
             let sec = indexes
                 .secondary
                 .get(&plan.collection)?
@@ -843,7 +857,7 @@ fn prepare_covering<'a>(
             if sec.has_blob_key() {
                 return None;
             }
-            CoveringSource::Secondary
+            CoveringSource::Secondary { extra }
         }
         _ => return None,
     };
@@ -5517,7 +5531,7 @@ impl ParallelQueryExecutor {
         let mut out: Vec<(String, HakoDoc)> = Vec::new();
         let mut values: Vec<Value> = Vec::with_capacity(match &cover.source {
             CoveringSource::Composite { wanted, .. } => wanted.len(),
-            CoveringSource::Secondary => 0,
+            CoveringSource::Secondary { .. } => 0,
         });
         let mut skipped = 0usize;
         match &plan.scan {
@@ -5569,38 +5583,32 @@ impl ParallelQueryExecutor {
                 let sec = indexes.secondary.get(&plan.collection)?.get(field.as_str())?;
                 if !Self::range_is_empty(start, end) {
                     let range_iter = sec.get_map().range((start.clone(), end.clone()));
-                    let mut visit = |key: &crate::index::index_key::IndexKey,
-                                     ids: &crate::index::secondary_index::PostingList,
-                                     reverse_ids: bool|
+                    let mut push = |key: &crate::index::index_key::IndexKey,
+                                    doc_id: &Arc<str>|
                      -> bool {
-                        let mut seen: Vec<&Arc<str>> = ids.iter().collect();
-                        if reverse_ids {
-                            seen.reverse();
+                        if skipped < skip_in_scan {
+                            skipped += 1;
+                            return true;
                         }
-                        for doc_id in seen {
-                            if skipped < skip_in_scan {
-                                skipped += 1;
-                                continue;
-                            }
-                            Self::covering_secondary_row(
-                                &storage, plan, &cover, key.as_bytes(), doc_id, &mut out,
-                            );
-                            if out.len() >= max_ids {
-                                return false;
-                            }
-                        }
-                        true
+                        Self::covering_secondary_row(
+                            &storage, plan, &cover, key.as_bytes(), doc_id, &mut out,
+                        );
+                        out.len() < max_ids
                     };
                     if *reverse {
-                        for (key, ids) in range_iter.rev() {
-                            if !visit(key, ids, true) {
-                                break;
+                        'scan: for (key, ids) in range_iter.rev() {
+                            for doc_id in ids.iter().rev() {
+                                if !push(key, doc_id) {
+                                    break 'scan;
+                                }
                             }
                         }
                     } else {
-                        for (key, ids) in range_iter {
-                            if !visit(key, ids, false) {
-                                break;
+                        'scan: for (key, ids) in range_iter {
+                            for doc_id in ids.iter() {
+                                if !push(key, doc_id) {
+                                    break 'scan;
+                                }
                             }
                         }
                     }
@@ -5632,6 +5640,10 @@ impl ParallelQueryExecutor {
     /// the primary map's tombstone check.
     fn covering_live_time(storage: &StorageEngine, doc_id: &str) -> Option<i64> {
         let ptr = storage.index.get(doc_id)?;
+        Self::covering_live_time_of(storage, ptr)
+    }
+
+    fn covering_live_time_of(storage: &StorageEngine, ptr: &Pointer) -> Option<i64> {
         if matches!(ptr, Pointer::Deleted { .. }) {
             return None;
         }
@@ -5701,22 +5713,65 @@ impl ParallelQueryExecutor {
         plan: &QueryPlan,
         cover: &CoveringScan<'_>,
         key: &[u8],
-        doc_id: &str,
+        doc_id: &Arc<str>,
         out: &mut Vec<(String, HakoDoc)>,
     ) {
         let value = match crate::index::index_key::decode_scalar(key) {
             Some(v) if !matches!(v, Value::Null) => v,
             _ => {
-                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id, out);
+                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), out);
                 return;
             }
         };
-        let Some(time) = Self::covering_live_time(storage, doc_id) else {
+        let extra = match &cover.source {
+            CoveringSource::Secondary { extra } => extra.as_deref(),
+            CoveringSource::Composite { .. } => {
+                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), out);
+                return;
+            }
+        };
+        // One primary-map lookup per retained row: liveness, timestamp and
+        // the dense column's pointer proof share it (#786).
+        let Some(ptr) = storage.index.get(doc_id.as_ref()) else {
             return;
         };
+        if matches!(ptr, Pointer::Deleted { .. }) {
+            return;
+        }
+        let time = match Self::covering_live_time_of(storage, ptr) {
+            Some(t) => t,
+            None => {
+                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), out);
+                return;
+            }
+        };
+        let scan_field = match &plan.scan {
+            ScanType::SecondaryIndexRange { field, .. } => field.as_str(),
+            _ => {
+                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), out);
+                return;
+            }
+        };
+        let mut scan_value = Some(value);
         let mut fields = Vec::with_capacity(cover.names.len());
-        if let Some(name) = cover.names.first() {
-            fields.push((name.clone(), value));
+        for name in &cover.names {
+            if name.as_ref() == scan_field {
+                let Some(v) = scan_value.take() else {
+                    let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), out);
+                    return;
+                };
+                fields.push((name.clone(), v));
+            } else if extra.is_some_and(|e| e == name.as_ref()) {
+                let Some(v) = storage.column_value_shared(doc_id, name, ptr) else {
+                    let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), out);
+                    return;
+                };
+                fields.push((name.clone(), v));
+            } else {
+                // Name outside the claimed key + column source: fail closed.
+                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), out);
+                return;
+            }
         }
         out.push((doc_id.to_string(), HakoDoc { fields, _time: time }));
     }
@@ -5803,6 +5858,49 @@ mod tests {
             index_hint_required: false,
             index_hint_honored: false,
         }
+    }
+
+    /// #786: the secondary OFFSET covering gate accepts exactly the claimed
+    /// shape and declines pending index updates, cursor windows and extra
+    /// fields outside the claim.
+    #[test]
+    fn secondary_offset_covering_gate_is_fail_closed() {
+        let mut indexes = crate::index::manager::IndexManager::default();
+        indexes.create_secondary_index("records", "key");
+        let mut plan = residual_plan(vec!["key".into(), "score".into()]);
+        plan.scan = ScanType::SecondaryIndexRange {
+            field: "key".into(),
+            start: Bound::Unbounded,
+            end: Bound::Unbounded,
+            reverse: false,
+        };
+        plan.filters.clear();
+        plan.limit = Some(10);
+        plan.offset = Some(5);
+        plan.scan_limit = Some(15);
+        plan.order_by_satisfied = true;
+        plan.filters_satisfied_by_index = true;
+        assert!(covering_scan_available(&plan, &indexes));
+        // Pending index ops decline the whole covering path (#444/#711).
+        plan.index_pending = Some(std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)));
+        assert!(!covering_scan_available(&plan, &indexes));
+        plan.index_pending = Some(std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        assert!(covering_scan_available(&plan, &indexes));
+        // Cursor bounds are #785's shape, not claimed here.
+        plan.has_cursor_bounds = true;
+        assert!(!covering_scan_available(&plan, &indexes));
+        plan.has_cursor_bounds = false;
+        // An extra dotted projection / third field fails closed.
+        plan.projection = vec!["key".into(), "profile.city".into()];
+        assert!(!covering_scan_available(&plan, &indexes));
+        plan.projection = vec!["key".into(), "score".into(), "tenant".into()];
+        assert!(!covering_scan_available(&plan, &indexes));
+        // Without an OFFSET window only the #774 key subset is covered.
+        plan.projection = vec!["key".into(), "score".into()];
+        plan.offset = None;
+        assert!(!covering_scan_available(&plan, &indexes));
+        plan.offset = Some(5);
+        assert!(covering_scan_available(&plan, &indexes));
     }
 
     /// #399: a projected residual page rides the fused lane (it used to

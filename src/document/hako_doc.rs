@@ -1240,6 +1240,19 @@ pub struct HakoDocRawIter<'a> {
     remaining: u16,
 }
 
+impl<'a> HakoDocRawIter<'a> {
+    /// Fields not yet consumed (same strict framing rule as
+    /// [`HakoDocIter::remaining`]).
+    pub(crate) fn remaining(&self) -> u16 {
+        self.remaining
+    }
+    /// Byte offset after the last consumed value; a well-formed buffer is
+    /// consumed exactly.
+    pub(crate) fn position(&self) -> usize {
+        self.pos
+    }
+}
+
 impl<'a> Iterator for HakoDocRawIter<'a> {
     type Item = (&'a [u8], u8, &'a [u8]);
     /// ponytail: inline into the matcher loop - as a separate call this cost

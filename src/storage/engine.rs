@@ -571,7 +571,6 @@ impl StorageEngine {
     /// path.
     #[allow(dead_code)] // consumed by #785/#786
     pub(crate) fn column_value(&self, doc_id: &str, field: &str) -> Option<Value> {
-        use super::row_columns::{extract_field, ExtractOutcome};
         if field.is_empty() || field == "_time" || field == "id" || field.contains('.') {
             return None;
         }
@@ -580,14 +579,43 @@ impl StorageEngine {
             return None;
         }
         let mut cols = self.row_columns.lock();
-        cols.value(doc_id, field, ptr, || match ptr {
+        cols.value(doc_id, field, ptr, || self.extract_column_field(ptr, field))
+    }
+
+    /// #786 covering read: same lookup as [`Self::column_value`] with the
+    /// posting's shared id and an already-resolved pointer, so a covering row
+    /// pays no id allocation and no second primary-map lookup (#786).
+    #[allow(dead_code)] // consumed by #785
+    pub(crate) fn column_value_shared(
+        &self,
+        doc_id: &Arc<str>,
+        field: &str,
+        ptr: &Pointer,
+    ) -> Option<Value> {
+        if field.is_empty() || field == "_time" || field == "id" || field.contains('.') {
+            return None;
+        }
+        if !matches!(ptr, Pointer::Inlined(_) | Pointer::Segment { .. }) {
+            return None;
+        }
+        let mut cols = self.row_columns.lock();
+        cols.value_shared(doc_id, field, ptr, || self.extract_column_field(ptr, field))
+    }
+
+    fn extract_column_field(
+        &self,
+        ptr: &Pointer,
+        field: &str,
+    ) -> super::row_columns::ExtractOutcome {
+        use super::row_columns::{extract_field, ExtractOutcome};
+        match ptr {
             Pointer::Inlined(shared) => extract_field(shared, field),
             Pointer::Segment { .. } => match self.read_pointer_shared(ptr) {
                 Ok(Some(bytes)) => extract_field(&bytes, field),
                 _ => ExtractOutcome::Unreadable,
             },
             _ => ExtractOutcome::Unreadable,
-        })
+        }
     }
 
     /// Bulk replay path: map insert + inlined-bytes accounting only.

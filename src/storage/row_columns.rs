@@ -93,14 +93,18 @@ pub(crate) enum ExtractOutcome {
 
 /// Extract exactly one top-level scalar field without decoding the rest.
 /// Validates the full framing so a corrupt buffer never produces a value.
+/// The raw framing walk skips the UTF-8 validation of unrelated field names
+/// (the same rule as the projected decoder); the selected value is decoded
+/// strictly and trailing bytes fail closed.
 pub(crate) fn extract_field(bytes: &[u8], field: &str) -> ExtractOutcome {
     let Some(view) = HakoDocView::new(bytes) else {
         return ExtractOutcome::Unreadable;
     };
-    let mut iter = view.iter();
+    let mut iter = view.iter_raw();
     let mut found: Option<Value> = None;
+    let needle = field.as_bytes();
     for (key, tag, data) in iter.by_ref() {
-        if key == field && found.is_none() {
+        if key == needle && found.is_none() {
             let borrow = BorrowedValue { tag, data };
             let Some(value) = borrow.to_owned_value() else {
                 return ExtractOutcome::Unreadable;
@@ -321,29 +325,72 @@ impl Column {
 }
 
 pub(crate) struct RowColumns {
-    slots: HashMap<String, u32>,
+    slots: HashMap<Arc<str>, u32, fxhash::FxBuildHasher>,
     proofs: Vec<Proof>,
-    columns: HashMap<String, Column>,
+    /// Few columns (bounded by `MAX_FIELDS`) - a linear field-name scan is
+    /// cheaper than hashing the field name per row on hot paths.
+    columns: Vec<(String, Column)>,
     string_bytes: usize,
+    /// Two-touch admission filter over pointer identity: a cold single-pass
+    /// scan touches each row once, so caching it would pay slot/column
+    /// bookkeeping for nothing. A row is admitted on its second touch.
+    /// 16 KiB fixed bitset, bounded.
+    seen: Option<Box<[u64; 2048]>>,
 }
 
 impl RowColumns {
     pub(crate) fn new() -> Self {
         Self {
-            slots: HashMap::new(),
+            slots: HashMap::with_hasher(fxhash::FxBuildHasher::default()),
             proofs: Vec::new(),
-            columns: HashMap::new(),
+            columns: Vec::new(),
             string_bytes: 0,
+            seen: None,
         }
     }
 
+    /// Returns true when this pointer identity was already seen (the row may
+    /// then be admitted to the dense cache).
+    fn seen_before(&mut self, ptr: &Pointer) -> bool {
+        let bits = self.seen.get_or_insert_with(|| Box::new([0u64; 2048]));
+        let key: u64 = match ptr {
+            Pointer::Inlined(bytes) => Arc::as_ptr(bytes) as usize as u64,
+            Pointer::Segment {
+                segment_id,
+                offset,
+                len,
+            } => {
+                let mut h = *segment_id;
+                h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ offset;
+                h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (*len as u64)
+            }
+            _ => return true,
+        };
+        let h1 = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let h1 = h1 ^ (h1 >> 29);
+        let h2 = h1.rotate_left(31).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let i1 = (h1 as usize) & (2048 * 64 - 1);
+        let i2 = (h2 as usize) & (2048 * 64 - 1);
+        let (w1, b1) = (i1 / 64, 1u64 << (i1 % 64));
+        let (w2, b2) = (i2 / 64, 1u64 << (i2 % 64));
+        let was = bits[w1] & b1 != 0 && bits[w2] & b2 != 0;
+        bits[w1] |= b1;
+        bits[w2] |= b2;
+        was
+    }
+
     fn invalidate_slot(&mut self, slot: usize) {
-        for column in self.columns.values_mut() {
+        for (_, column) in self.columns.iter_mut() {
             column.clear(slot);
         }
     }
 
-    fn slot_for(&mut self, doc_id: &str, ptr: &Pointer) -> Option<usize> {
+    fn slot_for(
+        &mut self,
+        doc_id: &str,
+        shared_id: Option<&Arc<str>>,
+        ptr: &Pointer,
+    ) -> Option<usize> {
         if let Some(&slot) = self.slots.get(doc_id) {
             let slot = slot as usize;
             if !self.proofs[slot].matches(ptr) {
@@ -359,10 +406,11 @@ impl RowColumns {
         }
         let slot = self.proofs.len();
         self.proofs.push(proof);
-        for column in self.columns.values_mut() {
+        for (_, column) in self.columns.iter_mut() {
             column.push_unset();
         }
-        self.slots.insert(doc_id.to_string(), slot as u32);
+        let key: Arc<str> = shared_id.cloned().unwrap_or_else(|| Arc::from(doc_id));
+        self.slots.insert(key, slot as u32);
         Some(slot)
     }
 
@@ -379,10 +427,46 @@ impl RowColumns {
     where
         F: FnOnce() -> ExtractOutcome,
     {
-        let slot = self.slot_for(doc_id, ptr)?;
-        if let Some(column) = self.columns.get(field) {
-            match column.tag(slot) {
-                TAG_PRESENT => return column.get(slot),
+        self.value_impl(doc_id, None, field, ptr, extract)
+    }
+
+    /// Same as [`Self::value`] for an id already owned by a posting list:
+    /// the slot key reuses the `Arc<str>` (no per-row String allocation).
+    pub(crate) fn value_shared<F>(
+        &mut self,
+        doc_id: &Arc<str>,
+        field: &str,
+        ptr: &Pointer,
+        extract: F,
+    ) -> Option<Value>
+    where
+        F: FnOnce() -> ExtractOutcome,
+    {
+        self.value_impl(doc_id.as_ref(), Some(doc_id), field, ptr, extract)
+    }
+
+    fn value_impl<F>(
+        &mut self,
+        doc_id: &str,
+        shared_id: Option<&Arc<str>>,
+        field: &str,
+        ptr: &Pointer,
+        extract: F,
+    ) -> Option<Value>
+    where
+        F: FnOnce() -> ExtractOutcome,
+    {
+        if !self.seen_before(ptr) {
+            return match extract() {
+                ExtractOutcome::Value(value) => Some(value),
+                _ => None,
+            };
+        }
+        let slot = self.slot_for(doc_id, shared_id, ptr)?;
+        let col_idx = self.columns.iter().position(|(n, _)| n == field);
+        if let Some(idx) = col_idx {
+            match self.columns[idx].1.tag(slot) {
+                TAG_PRESENT => return self.columns[idx].1.get(slot),
                 TAG_UNSUPPORTED => return None,
                 _ => {}
             }
@@ -390,21 +474,21 @@ impl RowColumns {
         match extract() {
             ExtractOutcome::Unreadable => None,
             ExtractOutcome::Unsupported => {
-                if let Some(column) = self.columns.get_mut(field) {
-                    column.mark_unsupported(slot);
+                if let Some(idx) = col_idx {
+                    self.columns[idx].1.mark_unsupported(slot);
                 }
                 None
             }
             ExtractOutcome::Value(value) => {
                 let budget = MAX_STRING_BYTES.saturating_sub(self.string_bytes);
-                if let Some(column) = self.columns.get_mut(field) {
-                    match column.set_value(slot, &value, budget) {
+                if let Some(idx) = col_idx {
+                    match self.columns[idx].1.set_value(slot, &value, budget) {
                         SetOutcome::Stored(appended) => {
                             self.string_bytes += appended;
                             Some(value)
                         }
                         SetOutcome::TypeMismatch | SetOutcome::Overflow => {
-                            column.mark_unsupported(slot);
+                            self.columns[idx].1.mark_unsupported(slot);
                             None
                         }
                     }
@@ -415,7 +499,7 @@ impl RowColumns {
                     match column.set_value(slot, &value, budget) {
                         SetOutcome::Stored(appended) => {
                             self.string_bytes += appended;
-                            self.columns.insert(field.to_string(), column);
+                            self.columns.push((field.to_string(), column));
                             Some(value)
                         }
                         _ => None,
@@ -440,10 +524,10 @@ impl RowColumns {
         self.proofs.capacity() * std::mem::size_of::<Proof>()
             + self
                 .columns
-                .values()
-                .map(Column::memory_bytes)
+                .iter()
+                .map(|(_, c)| c.memory_bytes())
                 .sum::<usize>()
-            + self.slots.capacity() * (std::mem::size_of::<String>() + 8)
+            + self.slots.capacity() * (std::mem::size_of::<Arc<str>>() + 8)
     }
 }
 
@@ -478,6 +562,8 @@ mod tests {
             ("ratio", Value::Float(1.5)),
             ("bin", Value::Binary(vec![1, 2, 3])),
         ]));
+        // First touch admits the row; the cached pass runs from here.
+        assert_eq!(lookup(&mut cols, "a", "score", &p), Some(Value::Int(7)));
         assert_eq!(lookup(&mut cols, "a", "score", &p), Some(Value::Int(7)));
         assert_eq!(
             lookup(&mut cols, "a", "name", &p),
@@ -509,12 +595,14 @@ mod tests {
             ("name", Value::String("alice".into())),
         ]));
         assert_eq!(lookup(&mut cols, "a", "score", &p1), Some(Value::Int(7)));
+        assert_eq!(lookup(&mut cols, "a", "score", &p1), Some(Value::Int(7)));
         assert_eq!(cols.slotted_rows(), 1);
 
         let p2 = Pointer::Inlined(encoded(&[
             ("score", Value::Int(9)),
             ("name", Value::String("bob".into())),
         ]));
+        assert_eq!(lookup(&mut cols, "a", "score", &p2), Some(Value::Int(9)));
         assert_eq!(lookup(&mut cols, "a", "score", &p2), Some(Value::Int(9)));
         assert_eq!(
             lookup(&mut cols, "a", "name", &p2),
@@ -525,6 +613,7 @@ mod tests {
         // Dropping p1's strong ref makes the old Weak proof fail closed,
         // never matching p2 even if allocator reuses the address.
         let p3 = Pointer::Inlined(encoded(&[("name", Value::String("cy".into()))]));
+        assert_eq!(lookup(&mut cols, "a", "score", &p3), None);
         assert_eq!(lookup(&mut cols, "a", "score", &p3), None);
         assert_eq!(
             lookup(&mut cols, "a", "name", &p3),
@@ -540,14 +629,47 @@ mod tests {
             lookup(&mut cols, "a", "name", &p1),
             Some(Value::String("longer-value".into()))
         );
+        assert_eq!(
+            lookup(&mut cols, "a", "name", &p1),
+            Some(Value::String("longer-value".into()))
+        );
         let before = cols.string_bytes();
         let p2 = Pointer::Inlined(encoded(&[("name", Value::String("short".into()))]));
         assert_eq!(
             lookup(&mut cols, "a", "name", &p2),
             Some(Value::String("short".into()))
         );
+        assert_eq!(
+            lookup(&mut cols, "a", "name", &p2),
+            Some(Value::String("short".into()))
+        );
         assert_eq!(cols.string_bytes(), before, "shorter update reuses the span");
         assert!(cols.memory_bytes() > 0);
+    }
+
+    #[test]
+    fn first_touch_extracts_without_sloting_second_touch_caches() {
+        let mut cols = RowColumns::new();
+        let p = Pointer::Inlined(encoded(&[("score", Value::Int(7))]));
+        assert_eq!(lookup(&mut cols, "a", "score", &p), Some(Value::Int(7)));
+        assert_eq!(cols.slotted_rows(), 0, "cold first touch does not allocate a slot");
+        assert_eq!(lookup(&mut cols, "a", "score", &p), Some(Value::Int(7)));
+        assert_eq!(cols.slotted_rows(), 1, "second touch admits the row to the cache");
+    }
+
+    #[test]
+    fn extract_field_rejects_truncated_and_trailing_bytes() {
+        let bytes = encoded(&[("score", Value::Int(7)), ("name", Value::String("x".into()))]);
+        assert!(matches!(
+            extract_field(&bytes[..bytes.len() - 1], "score"),
+            ExtractOutcome::Unreadable
+        ));
+        let mut trailing = (*bytes).clone();
+        trailing.push(0);
+        assert!(matches!(
+            extract_field(&trailing, "score"),
+            ExtractOutcome::Unreadable
+        ));
     }
 
     #[test]
