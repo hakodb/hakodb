@@ -877,6 +877,256 @@ fn range_offset_reading_is_covered() {
     );
 }
 
+/// #786: an OFFSET window over a single-field secondary index with one
+/// additional projected scalar field rides the index key + dense row column.
+#[test]
+fn secondary_offset_window_covers_second_projected_field() {
+    let _guard = serial();
+    let db = secondary_only(&dir("sec-offset"), 500);
+    let q = Query::new(COLL)
+        .order_by("key", true)
+        .limit(10)
+        .offset(25);
+    let plan = db.explain(q.clone()).expect("explain");
+    assert!(
+        matches!(plan.scan, ScanType::SecondaryIndexRange { .. }),
+        "expected the secondary range on key, got {:?}",
+        plan.scan
+    );
+    let rep = db
+        .explain_report(q.clone().select_fields(vec!["key".into(), "score".into()]))
+        .expect("explain_report");
+    assert!(rep.covering, "the OFFSET window must report covering: {rep}");
+    let before = covering_read_runs();
+    let rows = db
+        .query(q.clone().select_fields(vec!["key".into(), "score".into()]))
+        .expect("query");
+    assert_eq!(covering_read_runs(), before + 1, "the covering read must fire");
+    assert_eq!(rows.len(), 10);
+    let plain = db
+        .query(q.clone().select_fields(vec!["key".into(), "score".into(), "tenant".into()]))
+        .expect("pointer");
+    assert_eq!(rows.len(), plain.len());
+    for ((id_a, doc_a), (id_b, doc_b)) in rows.iter().zip(plain.iter()) {
+        assert_eq!(id_a, id_b);
+        assert_eq!(doc_a.get("key"), doc_b.get("key"));
+        assert_eq!(doc_a.get("score"), doc_b.get("score"));
+        assert_eq!(doc_a._time, doc_b._time);
+        let names: Vec<&str> = doc_a.fields.iter().map(|(k, _)| k.as_ref()).collect();
+        assert_eq!(names, vec!["key", "score"]);
+    }
+    assert_eq!(rows.first().map(|(id, _)| id.as_str()), Some("k00025"));
+
+    // The projected lane answers the same OFFSET window from the same cover.
+    let before = covering_read_runs();
+    let projected = db
+        .query_projected(q, &["key".into(), "score".into()])
+        .expect("projected");
+    assert_eq!(covering_read_runs(), before + 1, "the projected lane must cover");
+    assert_eq!(
+        projected.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+        rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        projected[0].1.iter().find(|(k, _)| k == "score").map(|(_, v)| v),
+        rows[0].1.get("score")
+    );
+
+    // Range bound + OFFSET window on the scan field.
+    let q = Query::new(COLL)
+        .where_filter("key", Operator::Gte, Value::String("k00100".into()))
+        .order_by("key", true)
+        .limit(10)
+        .offset(7);
+    let before = covering_read_runs();
+    let rows = db
+        .query(q.clone().select_fields(vec!["key".into(), "score".into()]))
+        .expect("query");
+    assert_eq!(covering_read_runs(), before + 1, "range + offset must cover");
+    let plain = db
+        .query(q.select_fields(vec!["key".into(), "score".into(), "tenant".into()]))
+        .expect("pointer");
+    assert_eq!(rows.len(), plain.len());
+    for ((id_a, doc_a), (id_b, doc_b)) in rows.iter().zip(plain.iter()) {
+        assert_eq!(id_a, id_b);
+        assert_eq!(doc_a.get("key"), doc_b.get("key"));
+        assert_eq!(doc_a.get("score"), doc_b.get("score"));
+    }
+    assert_eq!(rows.first().map(|(id, _)| id.as_str()), Some("k00107"));
+
+    // A write between two queries invalidates the row's cached column entry.
+    let mut updated = doc(26);
+    updated.insert("score", Value::Int(777));
+    db.put(COLL, "k00026", &updated).expect("put");
+    assert!(db.await_quiescent(Duration::from_secs(30)));
+    let q = Query::new(COLL)
+        .order_by("key", true)
+        .limit(10)
+        .offset(25);
+    let rows = db
+        .query(q.select_fields(vec!["key".into(), "score".into()]))
+        .expect("query");
+    let row = rows.iter().find(|(id, _)| id == "k00026").expect("updated row");
+    assert_eq!(row.1.get("score"), Some(&Value::Int(777)));
+}
+
+/// #786: a deleted row before or inside the OFFSET window never answers the
+/// page and the page matches the pointer path; a missing/unsupported second
+/// field falls back per row to the document path without losing shape.
+#[test]
+fn secondary_offset_falls_back_and_skips_deleted_rows() {
+    let _guard = serial();
+    let db = secondary_only(&dir("sec-offset-deleted"), 400);
+    // Delete one row before the window and one inside it.
+    db.delete(COLL, "k00010").expect("delete before");
+    db.delete(COLL, "k00032").expect("delete inside");
+    assert!(db.await_quiescent(Duration::from_secs(30)));
+    let q = Query::new(COLL)
+        .order_by("key", true)
+        .limit(10)
+        .offset(25);
+    let rows = db
+        .query(q.clone().select_fields(vec!["key".into(), "score".into()]))
+        .expect("query");
+    let plain = db
+        .query(q.select_fields(vec!["key".into(), "score".into(), "tenant".into()]))
+        .expect("pointer");
+    assert_eq!(
+        rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+        plain.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>()
+    );
+    assert!(!rows.iter().any(|(id, _)| id == "k00010" || id == "k00032"));
+
+    // Unsupported second field (a Map) and a row missing the field: the
+    // covering read falls back per row and keeps the pointer-path shape.
+    let db2 = Hako::open(
+        dir("sec-offset-fallback"),
+        HakoConfig {
+            background_maintenance: false,
+            ..Default::default()
+        },
+    )
+    .expect("open");
+    let mut batch = Vec::new();
+    for i in 0..60 {
+        let mut d = doc(i);
+        if i == 30 {
+            d.insert("score", Value::Map(vec![(std::sync::Arc::from("k"), Value::Int(1))]));
+        }
+        if i == 31 {
+            let mut only_key = HakoDoc::default();
+            only_key.insert("key", Value::String(format!("k{i:05}")));
+            d = only_key;
+        }
+        batch.push(BatchMutation::Put {
+            collection: COLL.to_string(),
+            doc_id: format!("k{i:05}"),
+            doc: d,
+        });
+    }
+    db2.write_batch(batch).expect("seed");
+    db2.ensure_indexes(&IndexSchema {
+        secondary: vec![(COLL.to_string(), "key".into())],
+        composite: vec![],
+        fts: vec![],
+        vector: vec![],
+        tracked: vec![],
+    })
+    .expect("indexes");
+    assert!(db2.await_quiescent(Duration::from_secs(30)));
+    let q = Query::new(COLL)
+        .order_by("key", true)
+        .limit(10)
+        .offset(25);
+    let before = covering_read_runs();
+    let rows = db2
+        .query(q.clone().select_fields(vec!["key".into(), "score".into()]))
+        .expect("query");
+    assert_eq!(covering_read_runs(), before + 1, "the covering read must fire");
+    let plain = db2
+        .query(q.select_fields(vec!["key".into(), "score".into(), "tenant".into()]))
+        .expect("pointer");
+    for ((id_a, doc_a), (id_b, doc_b)) in rows.iter().zip(plain.iter()) {
+        assert_eq!(id_a, id_b);
+        assert_eq!(doc_a.get("key"), doc_b.get("key"));
+        assert_eq!(doc_a.get("score"), doc_b.get("score"));
+        assert_eq!(doc_a._time, doc_b._time);
+    }
+    // A Map in the second field survives the fallback; a missing field
+    // stays absent.
+    let map_row = rows.iter().find(|(id, _)| id == "k00030").expect("map row");
+    assert!(matches!(map_row.1.get("score"), Some(Value::Map(_))));
+    let missing_row = rows.iter().find(|(id, _)| id == "k00031").expect("missing row");
+    assert_eq!(missing_row.1.get("score"), None);
+}
+
+/// #786: dotted / `_time` projections and cursor windows stay on existing
+/// paths (fail closed; cursor covering is #785).
+#[test]
+fn secondary_offset_extra_field_fails_closed_outside_scope() {
+    let _guard = serial();
+    let db = secondary_only(&dir("sec-offset-failclosed"), 200);
+    // Cursor bound + offset keeps the pointer path.
+    let mut q = Query::new(COLL).order_by("key", true).limit(10).offset(5);
+    q.start_after = Some(vec![Value::String("k00010".into())]);
+    let before = covering_read_runs();
+    let _ = db
+        .query(q.select_fields(vec!["key".into(), "score".into()]))
+        .expect("query");
+    assert_eq!(
+        covering_read_runs(),
+        before,
+        "a cursor window is #785's scope, not #786"
+    );
+    // Dotted projection keeps the pointer path.
+    let q = Query::new(COLL)
+        .order_by("key", true)
+        .limit(5)
+        .offset(3)
+        .select_fields(vec!["key".into(), "profile.city".into()]);
+    let before = covering_read_runs();
+    let _ = db.query(q).expect("query");
+    assert_eq!(covering_read_runs(), before, "dotted projection must fail closed");
+    // `_time` projection keeps the pointer path.
+    let q = Query::new(COLL)
+        .order_by("key", true)
+        .limit(5)
+        .offset(3)
+        .select_fields(vec!["key".into(), "_time".into()]);
+    let before = covering_read_runs();
+    let _ = db.query(q).expect("query");
+    assert_eq!(covering_read_runs(), before, "_time projection must fail closed");
+}
+
+fn secondary_only(dir: &std::path::Path, n: usize) -> Hako {
+    let db = Hako::open(
+        dir,
+        HakoConfig {
+            background_maintenance: false,
+            ..Default::default()
+        },
+    )
+    .expect("open");
+    let batch: Vec<_> = (0..n)
+        .map(|i| BatchMutation::Put {
+            collection: COLL.to_string(),
+            doc_id: format!("k{i:05}"),
+            doc: doc(i),
+        })
+        .collect();
+    db.write_batch(batch).expect("seed");
+    db.ensure_indexes(&IndexSchema {
+        secondary: vec![(COLL.to_string(), "key".into())],
+        composite: vec![],
+        fts: vec![],
+        vector: vec![],
+        tracked: vec![],
+    })
+    .expect("indexes");
+    assert!(db.await_quiescent(Duration::from_secs(30)));
+    db
+}
+
 /// #774: a real cursor window (`start_after`) on the covering composite is
 /// answered from the key bytes through `query_projected` too.
 #[test]
