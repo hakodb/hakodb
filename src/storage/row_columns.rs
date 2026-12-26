@@ -321,7 +321,7 @@ impl Column {
 }
 
 pub(crate) struct RowColumns {
-    slots: HashMap<String, u32>,
+    slots: HashMap<Arc<str>, u32>,
     proofs: Vec<Proof>,
     columns: HashMap<String, Column>,
     string_bytes: usize,
@@ -343,7 +343,12 @@ impl RowColumns {
         }
     }
 
-    fn slot_for(&mut self, doc_id: &str, ptr: &Pointer) -> Option<usize> {
+    fn slot_for(
+        &mut self,
+        doc_id: &str,
+        shared_id: Option<&Arc<str>>,
+        ptr: &Pointer,
+    ) -> Option<usize> {
         if let Some(&slot) = self.slots.get(doc_id) {
             let slot = slot as usize;
             if !self.proofs[slot].matches(ptr) {
@@ -362,7 +367,8 @@ impl RowColumns {
         for column in self.columns.values_mut() {
             column.push_unset();
         }
-        self.slots.insert(doc_id.to_string(), slot as u32);
+        let key: Arc<str> = shared_id.cloned().unwrap_or_else(|| Arc::from(doc_id));
+        self.slots.insert(key, slot as u32);
         Some(slot)
     }
 
@@ -379,7 +385,36 @@ impl RowColumns {
     where
         F: FnOnce() -> ExtractOutcome,
     {
-        let slot = self.slot_for(doc_id, ptr)?;
+        self.value_impl(doc_id, None, field, ptr, extract)
+    }
+
+    /// Same as [`Self::value`] for an id already owned by a posting list:
+    /// the slot key reuses the `Arc<str>` (no per-row String allocation).
+    pub(crate) fn value_shared<F>(
+        &mut self,
+        doc_id: &Arc<str>,
+        field: &str,
+        ptr: &Pointer,
+        extract: F,
+    ) -> Option<Value>
+    where
+        F: FnOnce() -> ExtractOutcome,
+    {
+        self.value_impl(doc_id.as_ref(), Some(doc_id), field, ptr, extract)
+    }
+
+    fn value_impl<F>(
+        &mut self,
+        doc_id: &str,
+        shared_id: Option<&Arc<str>>,
+        field: &str,
+        ptr: &Pointer,
+        extract: F,
+    ) -> Option<Value>
+    where
+        F: FnOnce() -> ExtractOutcome,
+    {
+        let slot = self.slot_for(doc_id, shared_id, ptr)?;
         if let Some(column) = self.columns.get(field) {
             match column.tag(slot) {
                 TAG_PRESENT => return column.get(slot),
@@ -443,7 +478,7 @@ impl RowColumns {
                 .values()
                 .map(Column::memory_bytes)
                 .sum::<usize>()
-            + self.slots.capacity() * (std::mem::size_of::<String>() + 8)
+            + self.slots.capacity() * (std::mem::size_of::<Arc<str>>() + 8)
     }
 }
 

@@ -5584,7 +5584,7 @@ impl ParallelQueryExecutor {
                 if !Self::range_is_empty(start, end) {
                     let range_iter = sec.get_map().range((start.clone(), end.clone()));
                     let mut push = |key: &crate::index::index_key::IndexKey,
-                                    doc_id: &str|
+                                    doc_id: &Arc<str>|
                      -> bool {
                         if skipped < skip_in_scan {
                             skipped += 1;
@@ -5640,6 +5640,10 @@ impl ParallelQueryExecutor {
     /// the primary map's tombstone check.
     fn covering_live_time(storage: &StorageEngine, doc_id: &str) -> Option<i64> {
         let ptr = storage.index.get(doc_id)?;
+        Self::covering_live_time_of(storage, ptr)
+    }
+
+    fn covering_live_time_of(storage: &StorageEngine, ptr: &Pointer) -> Option<i64> {
         if matches!(ptr, Pointer::Deleted { .. }) {
             return None;
         }
@@ -5709,30 +5713,42 @@ impl ParallelQueryExecutor {
         plan: &QueryPlan,
         cover: &CoveringScan<'_>,
         key: &[u8],
-        doc_id: &str,
+        doc_id: &Arc<str>,
         out: &mut Vec<(String, HakoDoc)>,
     ) {
         let value = match crate::index::index_key::decode_scalar(key) {
             Some(v) if !matches!(v, Value::Null) => v,
             _ => {
-                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id, out);
+                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), out);
                 return;
             }
         };
         let extra = match &cover.source {
             CoveringSource::Secondary { extra } => extra.as_deref(),
             CoveringSource::Composite { .. } => {
-                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id, out);
+                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), out);
                 return;
             }
         };
-        let Some(time) = Self::covering_live_time(storage, doc_id) else {
+        // One primary-map lookup per retained row: liveness, timestamp and
+        // the dense column's pointer proof share it (#786).
+        let Some(ptr) = storage.index.get(doc_id.as_ref()) else {
             return;
+        };
+        if matches!(ptr, Pointer::Deleted { .. }) {
+            return;
+        }
+        let time = match Self::covering_live_time_of(storage, ptr) {
+            Some(t) => t,
+            None => {
+                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), out);
+                return;
+            }
         };
         let scan_field = match &plan.scan {
             ScanType::SecondaryIndexRange { field, .. } => field.as_str(),
             _ => {
-                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id, out);
+                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), out);
                 return;
             }
         };
@@ -5741,19 +5757,19 @@ impl ParallelQueryExecutor {
         for name in &cover.names {
             if name.as_ref() == scan_field {
                 let Some(v) = scan_value.take() else {
-                    let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id, out);
+                    let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), out);
                     return;
                 };
                 fields.push((name.clone(), v));
             } else if extra.is_some_and(|e| e == name.as_ref()) {
-                let Some(v) = storage.column_value(doc_id, name) else {
-                    let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id, out);
+                let Some(v) = storage.column_value_shared(doc_id, name, ptr) else {
+                    let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), out);
                     return;
                 };
                 fields.push((name.clone(), v));
             } else {
                 // Name outside the claimed key + column source: fail closed.
-                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id, out);
+                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), out);
                 return;
             }
         }
