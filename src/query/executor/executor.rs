@@ -5583,38 +5583,32 @@ impl ParallelQueryExecutor {
                 let sec = indexes.secondary.get(&plan.collection)?.get(field.as_str())?;
                 if !Self::range_is_empty(start, end) {
                     let range_iter = sec.get_map().range((start.clone(), end.clone()));
-                    let mut visit = |key: &crate::index::index_key::IndexKey,
-                                     ids: &crate::index::secondary_index::PostingList,
-                                     reverse_ids: bool|
+                    let mut push = |key: &crate::index::index_key::IndexKey,
+                                    doc_id: &str|
                      -> bool {
-                        let mut seen: Vec<&Arc<str>> = ids.iter().collect();
-                        if reverse_ids {
-                            seen.reverse();
+                        if skipped < skip_in_scan {
+                            skipped += 1;
+                            return true;
                         }
-                        for doc_id in seen {
-                            if skipped < skip_in_scan {
-                                skipped += 1;
-                                continue;
-                            }
-                            Self::covering_secondary_row(
-                                &storage, plan, &cover, key.as_bytes(), doc_id, &mut out,
-                            );
-                            if out.len() >= max_ids {
-                                return false;
-                            }
-                        }
-                        true
+                        Self::covering_secondary_row(
+                            &storage, plan, &cover, key.as_bytes(), doc_id, &mut out,
+                        );
+                        out.len() < max_ids
                     };
                     if *reverse {
-                        for (key, ids) in range_iter.rev() {
-                            if !visit(key, ids, true) {
-                                break;
+                        'scan: for (key, ids) in range_iter.rev() {
+                            for doc_id in ids.iter().rev() {
+                                if !push(key, doc_id) {
+                                    break 'scan;
+                                }
                             }
                         }
                     } else {
-                        for (key, ids) in range_iter {
-                            if !visit(key, ids, false) {
-                                break;
+                        'scan: for (key, ids) in range_iter {
+                            for doc_id in ids.iter() {
+                                if !push(key, doc_id) {
+                                    break 'scan;
+                                }
                             }
                         }
                     }
