@@ -1071,24 +1071,197 @@ fn secondary_offset_falls_back_and_skips_deleted_rows() {
     assert_eq!(missing_row.1.get("score"), None);
 }
 
-/// #786: dotted / `_time` projections and cursor windows stay on existing
-/// paths (fail closed; cursor covering is #785).
+/// #785: a keyset cursor window over a single-field index with one extra
+/// scalar projection rides the index key + dense row column.
+#[test]
+fn secondary_cursor_window_covers_second_projected_field() {
+    let _guard = serial();
+    let db = secondary_only(&dir("sec-cursor"), 500);
+    let mut q = Query::new(COLL).order_by("key", true).limit(10);
+    q.start_after = Some(vec![Value::String("k00099".into())]);
+    let plan = db.explain(q.clone()).expect("explain");
+    assert!(
+        matches!(plan.scan, ScanType::SecondaryIndexRange { .. }),
+        "the cursor window must ride the secondary range: {:?}",
+        plan.scan
+    );
+    let rep = db
+        .explain_report(q.clone().select_fields(vec!["key".into(), "score".into()]))
+        .expect("explain_report");
+    assert!(rep.covering, "cursor window must report covering: {rep}");
+    let before = covering_read_runs();
+    let rows = db
+        .query(q.clone().select_fields(vec!["key".into(), "score".into()]))
+        .expect("query");
+    assert_eq!(covering_read_runs(), before + 1, "the covering read must fire");
+    assert_eq!(rows.len(), 10);
+    assert_eq!(
+        rows.first().map(|(id, _)| id.as_str()),
+        Some("k00100"),
+        "start_after is exclusive"
+    );
+    let plain = db
+        .query(q.clone().select_fields(vec!["key".into(), "score".into(), "tenant".into()]))
+        .expect("pointer");
+    assert_eq!(rows.len(), plain.len());
+    for ((id_a, doc_a), (id_b, doc_b)) in rows.iter().zip(plain.iter()) {
+        assert_eq!(id_a, id_b);
+        assert_eq!(doc_a.get("key"), doc_b.get("key"));
+        assert_eq!(doc_a.get("score"), doc_b.get("score"));
+        assert_eq!(doc_a._time, doc_b._time);
+        let names: Vec<&str> = doc_a.fields.iter().map(|(k, _)| k.as_ref()).collect();
+        assert_eq!(names, vec!["key", "score"]);
+    }
+
+    // The projected lane answers the same cursor window from the same cover.
+    let before = covering_read_runs();
+    let projected = db
+        .query_projected(q.clone(), &["key".into(), "score".into()])
+        .expect("projected");
+    assert_eq!(covering_read_runs(), before + 1, "the projected lane must cover");
+    assert_eq!(
+        projected.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+        rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>()
+    );
+
+    // Cursor bound + OFFSET: the offset cuts over the bounded window.
+    let mut q = Query::new(COLL).order_by("key", true).limit(5).offset(3);
+    q.start_after = Some(vec![Value::String("k00200".into())]);
+    let rows = db
+        .query(q.clone().select_fields(vec!["key".into(), "score".into()]))
+        .expect("query");
+    let plain = db
+        .query(q.select_fields(vec!["key".into(), "score".into(), "tenant".into()]))
+        .expect("pointer");
+    assert_eq!(
+        rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+        plain.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>()
+    );
+    assert_eq!(rows.first().map(|(id, _)| id.as_str()), Some("k00204"));
+
+    // A deleted row inside the window never answers and the page matches.
+    db.delete(COLL, "k00103").expect("delete");
+    assert!(db.await_quiescent(Duration::from_secs(30)));
+    let mut q = Query::new(COLL).order_by("key", true).limit(10);
+    q.start_after = Some(vec![Value::String("k00099".into())]);
+    let rows = db
+        .query(q.clone().select_fields(vec!["key".into(), "score".into()]))
+        .expect("query");
+    let plain = db
+        .query(q.select_fields(vec!["key".into(), "score".into(), "tenant".into()]))
+        .expect("pointer");
+    assert_eq!(rows.len(), 10);
+    assert!(!rows.iter().any(|(id, _)| id == "k00103"));
+    assert_eq!(
+        rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+        plain.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>()
+    );
+
+    // A write between queries invalidates the cached column value.
+    let mut updated = doc(104);
+    updated.insert("score", Value::Int(777));
+    db.put(COLL, "k00104", &updated).expect("put");
+    assert!(db.await_quiescent(Duration::from_secs(30)));
+    let mut q = Query::new(COLL).order_by("key", true).limit(10);
+    q.start_after = Some(vec![Value::String("k00099".into())]);
+    let rows = db
+        .query(q.select_fields(vec!["key".into(), "score".into()]))
+        .expect("query");
+    let row = rows.iter().find(|(id, _)| id == "k00104").expect("updated row");
+    assert_eq!(row.1.get("score"), Some(&Value::Int(777)));
+}
+
+/// #785: descending keyset cursor window keeps the value order and rows.
+#[test]
+fn secondary_cursor_window_descending_covers_second_projected_field() {
+    let _guard = serial();
+    let db = secondary_only(&dir("sec-cursor-desc"), 300);
+    let mut q = Query::new(COLL).order_by("key", false).limit(10);
+    q.end_before = Some(vec![Value::String("k00200".into())]);
+    let plan = db.explain(q.clone()).expect("explain");
+    assert!(
+        matches!(plan.scan, ScanType::SecondaryIndexRange { .. }),
+        "the descending cursor must ride the secondary range: {:?}",
+        plan.scan
+    );
+    let before = covering_read_runs();
+    let rows = db
+        .query(q.clone().select_fields(vec!["key".into(), "score".into()]))
+        .expect("query");
+    assert_eq!(covering_read_runs(), before + 1, "the covering read must fire");
+    let plain = db
+        .query(q.select_fields(vec!["key".into(), "score".into(), "tenant".into()]))
+        .expect("pointer");
+    assert_eq!(rows.len(), 10);
+    assert_eq!(
+        rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+        plain.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>()
+    );
+    assert!(rows.first().unwrap().0.as_str() > "k00200");
+    assert!(
+        rows.windows(2).all(|w| w[0].0 > w[1].0),
+        "descending order must be preserved"
+    );
+}
+
+/// #785: the keyset cursor shape as the harness sends it - a one-sided
+/// `field > anchor` range filter, ORDER BY field, LIMIT, projection
+/// `field` + one extra scalar - rides the secondary index and the covering
+/// read answers from the key bytes + dense row column.
+#[test]
+fn secondary_gt_cursor_window_covers_second_projected_field() {
+    let _guard = serial();
+    let db = secondary_only(&dir("sec-gt-cursor"), 500);
+    let q = Query::new(COLL)
+        .where_filter("key", Operator::Gt, Value::String("k00099".into()))
+        .order_by("key", true)
+        .limit(10);
+    let plan = db.explain(q.clone()).expect("explain");
+    assert!(
+        matches!(plan.scan, ScanType::SecondaryIndexRange { .. }),
+        "the keyset cursor window must ride the secondary range: {:?}",
+        plan.scan
+    );
+    let before = covering_read_runs();
+    let rows = db
+        .query(q.clone().select_fields(vec!["key".into(), "score".into()]))
+        .expect("query");
+    assert_eq!(covering_read_runs(), before + 1, "the covering read must fire");
+    assert_eq!(rows.len(), 10);
+    assert_eq!(rows.first().map(|(id, _)| id.as_str()), Some("k00100"));
+    let plain = db
+        .query(q.clone().select_fields(vec!["key".into(), "score".into(), "tenant".into()]))
+        .expect("pointer");
+    assert_eq!(
+        rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+        plain.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>()
+    );
+    for ((id_a, doc_a), (id_b, doc_b)) in rows.iter().zip(plain.iter()) {
+        assert_eq!(id_a, id_b);
+        assert_eq!(doc_a.get("key"), doc_b.get("key"));
+        assert_eq!(doc_a.get("score"), doc_b.get("score"));
+        assert_eq!(doc_a._time, doc_b._time);
+    }
+    // The next page continues from the last key, never repeating it.
+    let anchor = rows.last().unwrap().0.clone();
+    let q2 = Query::new(COLL)
+        .where_filter("key", Operator::Gt, Value::String(anchor.clone()))
+        .order_by("key", true)
+        .limit(10);
+    let next = db
+        .query(q2.select_fields(vec!["key".into(), "score".into()]))
+        .expect("next page");
+    assert_eq!(next.len(), 10);
+    assert!(next.first().unwrap().0.as_str() > anchor.as_str());
+    assert!(next.iter().all(|(id, _)| !rows.iter().any(|(seen, _)| seen == id)));
+}
+
+/// #786/#785: dotted / `_time` projections and unclaimed cursor shapes stay
+/// on existing paths (fail closed).
 #[test]
 fn secondary_offset_extra_field_fails_closed_outside_scope() {
     let _guard = serial();
     let db = secondary_only(&dir("sec-offset-failclosed"), 200);
-    // Cursor bound + offset keeps the pointer path.
-    let mut q = Query::new(COLL).order_by("key", true).limit(10).offset(5);
-    q.start_after = Some(vec![Value::String("k00010".into())]);
-    let before = covering_read_runs();
-    let _ = db
-        .query(q.select_fields(vec!["key".into(), "score".into()]))
-        .expect("query");
-    assert_eq!(
-        covering_read_runs(),
-        before,
-        "a cursor window is #785's scope, not #786"
-    );
     // Three projected names (two extra fields) fail closed too.
     let q = Query::new(COLL)
         .order_by("key", true)
@@ -1126,6 +1299,16 @@ fn secondary_offset_extra_field_fails_closed_outside_scope() {
     let before = covering_read_runs();
     let _ = db.query(q).expect("query");
     assert_eq!(covering_read_runs(), before, "_time projection must fail closed");
+    // A two-sided range on the scan field is not the keyset window shape.
+    let q = Query::new(COLL)
+        .where_filter("key", Operator::Gte, Value::String("k00010".into()))
+        .where_filter("key", Operator::Lte, Value::String("k00050".into()))
+        .order_by("key", true)
+        .limit(5)
+        .select_fields(vec!["key".into(), "score".into()]);
+    let before = covering_read_runs();
+    let _ = db.query(q).expect("query");
+    assert_eq!(covering_read_runs(), before, "a two-sided range must fail closed");
 }
 
 fn secondary_only(dir: &std::path::Path, n: usize) -> Hako {
