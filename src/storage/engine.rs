@@ -187,6 +187,8 @@ pub struct StorageEngine {
     /// `key`/`score` are stored; every pointer update invalidates the entry.
     projected_sidecar: parking_lot::Mutex<HashMap<String, HashMap<String, Value>>>,
     projected_sidecar_ready: std::sync::atomic::AtomicBool,
+    /// #790: lazy row-addressed dense per-field columns with pointer proofs.
+    row_columns: parking_lot::Mutex<super::row_columns::RowColumns>,
     /// Dense columnar sidecar (#337): derived per-field arrays in scan order.
     /// One sidecar per **scan field**: the arrays are in that field's sort
     /// order, so a sidecar built for one field cannot answer a query ordered
@@ -404,6 +406,7 @@ impl StorageEngine {
             total_pending_blob_bytes: std::sync::atomic::AtomicUsize::new(0),
             projected_sidecar: parking_lot::Mutex::new(HashMap::new()),
             projected_sidecar_ready: std::sync::atomic::AtomicBool::new(false),
+            row_columns: parking_lot::Mutex::new(super::row_columns::RowColumns::new()),
             columnar: parking_lot::Mutex::new(HashMap::new()),
             write_version: std::sync::atomic::AtomicU64::new(0),
             columnar_enabled: cfg.columnar_sidecar,
@@ -556,6 +559,33 @@ impl StorageEngine {
             entry.insert(key.clone(), value.clone());
         }
         self.projected_sidecar_ready.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// #790: derived dense per-field value for a live row, fail-closed.
+    /// Checks the row's pointer proof and lazily extracts (then memoises) the
+    /// field from current document bytes on a miss. Returns `None` for
+    /// anything the column cannot prove current/lossless: deleted or
+    /// unsupported pointer, missing/unsupported value kind, dotted/`_time`/`id`
+    ///, corrupt bytes, or read failure - callers fall back to the document
+    /// path.
+    pub(crate) fn column_value(&self, doc_id: &str, field: &str) -> Option<Value> {
+        use super::row_columns::{extract_field, ExtractOutcome};
+        if field.is_empty() || field == "_time" || field == "id" || field.contains('.') {
+            return None;
+        }
+        let ptr = self.index.get(doc_id)?;
+        if !matches!(ptr, Pointer::Inlined(_) | Pointer::Segment { .. }) {
+            return None;
+        }
+        let mut cols = self.row_columns.lock();
+        cols.value(doc_id, field, ptr, || match ptr {
+            Pointer::Inlined(shared) => extract_field(shared, field),
+            Pointer::Segment { .. } => match self.read_pointer_shared(ptr) {
+                Ok(Some(bytes)) => extract_field(&bytes, field),
+                _ => ExtractOutcome::Unreadable,
+            },
+            _ => ExtractOutcome::Unreadable,
+        })
     }
 
     /// Bulk replay path: map insert + inlined-bytes accounting only.
@@ -2168,5 +2198,126 @@ mod tests {
         assert_eq!(eng2.count_prefix("q"), 0, "documented zero state");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&copy_dir);
+    }
+
+    /// #790: lazy row columns stay fail-closed across put overwrite, delete,
+    /// reinsert, recover and unsupported shapes.
+    #[test]
+    fn row_column_helper_tracks_current_pointer_only() {
+        let dir = tmp("rowcols");
+        let cfg = cfg_for(DurabilityMode::Interval);
+        let make = |score: i64, name: &str| {
+            let mut doc = HakoDoc::default();
+            doc.insert("score", Value::Int(score));
+            doc.insert("name", Value::String(name.to_string()));
+            doc.encode()
+        };
+        {
+            let mut eng = StorageEngine::open(&dir, &cfg, "c".into(), None).unwrap();
+            eng.put("k".into(), &make(7, "alice")).unwrap();
+            assert_eq!(eng.column_value("k", "score"), Some(Value::Int(7)));
+            assert_eq!(
+                eng.column_value("k", "name"),
+                Some(Value::String("alice".into()))
+            );
+            // Unclaimed field / shape fails closed.
+            assert_eq!(eng.column_value("k", "missing"), None);
+            assert_eq!(eng.column_value("k", "_time"), None);
+            assert_eq!(eng.column_value("k", "profile.city"), None);
+            assert_eq!(eng.column_value("k", "id"), None);
+            assert_eq!(eng.column_value("nope", "score"), None);
+
+            // Pointer replacement invalidates the row's cached entries.
+            eng.put("k".into(), &make(9, "bob")).unwrap();
+            assert_eq!(eng.column_value("k", "score"), Some(Value::Int(9)));
+            assert_eq!(
+                eng.column_value("k", "name"),
+                Some(Value::String("bob".into()))
+            );
+
+            // Delete + reinsert: new pointer, new values (never the old row).
+            eng.delete("k").unwrap();
+            assert_eq!(eng.column_value("k", "score"), None);
+            eng.put("k".into(), &make(11, "carol")).unwrap();
+            assert_eq!(eng.column_value("k", "score"), Some(Value::Int(11)));
+
+            // Unsupported value kind and pointer kind fail closed.
+            let mut b = HakoDoc::default();
+            b.insert("bin", Value::Binary(vec![1, 2, 3]));
+            eng.put("bin".into(), &b.encode()).unwrap();
+            assert_eq!(eng.column_value("bin", "bin"), None);
+            eng.index.insert(
+                "blob".into(),
+                Pointer::Blob {
+                    offset: 0,
+                    len: 1,
+                },
+            );
+            assert_eq!(eng.column_value("blob", "score"), None);
+        }
+        // Recovery starts with empty columns; the recovered pointer re-extracts
+        // the current value, never a pre-close cached one.
+        let eng = StorageEngine::open(&dir, &cfg, "c".into(), None).unwrap();
+        assert_eq!(eng.column_value("k", "score"), Some(Value::Int(11)));
+        assert_eq!(
+            eng.column_value("k", "name"),
+            Some(Value::String("carol".into()))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #790: every other pointer mutation class (direct index update,
+    /// replicated patch, clear + reinsert) also invalidates by proof.
+    #[test]
+    fn row_column_helper_tracks_direct_and_replicated_mutations() {
+        let dir = tmp("rowcols-mut");
+        let cfg = cfg_for(DurabilityMode::Interval);
+        let encoded = |score: i64, name: &str| {
+            let mut doc = HakoDoc::default();
+            doc.insert("score", Value::Int(score));
+            doc.insert("name", Value::String(name.to_string()));
+            doc.encode()
+        };
+        let mut eng = StorageEngine::open(&dir, &cfg, "c".into(), None).unwrap();
+        eng.put("k".into(), &encoded(1, "one")).unwrap();
+        assert_eq!(eng.column_value("k", "score"), Some(Value::Int(1)));
+
+        // Direct index update (compaction / blob-swap path shape).
+        eng.update_index_entry(
+            "k".into(),
+            Some(Pointer::Inlined(Arc::new(encoded(2, "two")))),
+        );
+        assert_eq!(eng.column_value("k", "score"), Some(Value::Int(2)));
+        assert_eq!(
+            eng.column_value("k", "name"),
+            Some(Value::String("two".into()))
+        );
+
+        // Replicated PatchFields replay.
+        eng.apply_replicated_ops(&[
+            WalOp::BeginTx { tx_id: 9 },
+            WalOp::PatchFields {
+                key: "k".into(),
+                value: encoded(3, "three"),
+                fields: vec!["score".into(), "name".into()],
+            },
+            WalOp::CommitTx { tx_id: 9 },
+        ])
+        .unwrap();
+        assert_eq!(eng.column_value("k", "score"), Some(Value::Int(3)));
+        assert_eq!(
+            eng.column_value("k", "name"),
+            Some(Value::String("three".into()))
+        );
+
+        // Clear collection removes live pointers; reinsert gets a fresh row.
+        eng.put("other".into(), &encoded(4, "four")).unwrap();
+        assert_eq!(eng.column_value("other", "score"), Some(Value::Int(4)));
+        eng.clear_collection("c").unwrap();
+        assert_eq!(eng.column_value("k", "score"), None);
+        assert_eq!(eng.column_value("other", "score"), None);
+        eng.put("k".into(), &encoded(5, "five")).unwrap();
+        assert_eq!(eng.column_value("k", "score"), Some(Value::Int(5)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
