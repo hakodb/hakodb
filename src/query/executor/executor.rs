@@ -5570,7 +5570,7 @@ impl ParallelQueryExecutor {
                 if !Self::range_is_empty(start, end) {
                     let range_iter = sec.get_map().range((start.clone(), end.clone()));
                     let mut visit = |key: &crate::index::index_key::IndexKey,
-                                     ids: &std::collections::BTreeSet<Arc<str>>,
+                                     ids: &crate::index::secondary_index::PostingList,
                                      reverse_ids: bool|
                      -> bool {
                         let mut seen: Vec<&Arc<str>> = ids.iter().collect();

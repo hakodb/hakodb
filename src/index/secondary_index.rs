@@ -1,8 +1,80 @@
 use crate::index::index_key::IndexKey;
-use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Bound;
+use smallvec::SmallVec;
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::ops::{Bound, Deref};
 use std::sync::Arc;
 use serde::{Serialize, Deserialize};
+
+/// The sorted posting ids of one index key (#787).
+///
+/// Replaces `BTreeSet<Arc<str>>`: a unique field's bucket holds its single
+/// id inline (no B-tree leaf allocation per key), and a multi-id bucket
+/// spills to one contiguous slice instead of a node chain. Order and
+/// dedupe semantics are the old `BTreeSet`'s: ids stay sorted, so every
+/// scan walks them in the same order.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PostingList(SmallVec<[Arc<str>; 1]>);
+
+impl PostingList {
+    pub fn insert(&mut self, id: Arc<str>) -> bool {
+        // Sorted append (the bulk-load order) skips the binary search.
+        if let Some(last) = self.0.last() {
+            match last.as_ref().cmp(id.as_ref()) {
+                Ordering::Less => {
+                    self.0.push(id);
+                    return true;
+                }
+                Ordering::Equal => return false,
+                Ordering::Greater => {}
+            }
+        } else {
+            self.0.push(id);
+            return true;
+        }
+        match self
+            .0
+            .binary_search_by(|probe| probe.as_ref().cmp(id.as_ref()))
+        {
+            Ok(_) => false,
+            Err(pos) => {
+                self.0.insert(pos, id);
+                true
+            }
+        }
+    }
+
+    pub fn remove(&mut self, id: &str) -> bool {
+        match self
+            .0
+            .binary_search_by(|probe| probe.as_ref().cmp(id))
+        {
+            Ok(pos) => {
+                self.0.remove(pos);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+impl Deref for PostingList {
+    type Target = [Arc<str>];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a PostingList {
+    type Item = &'a Arc<str>;
+    type IntoIter = std::slice::Iter<'a, Arc<str>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
 
 #[derive(Default, Debug, Serialize)]
 pub struct SecondaryIndex {
@@ -11,7 +83,7 @@ pub struct SecondaryIndex {
     /// order put the negative Ints after the positives and sorted the
     /// Strings by length first, so a range pushdown and an ORDER BY that
     /// rode the index answered with the wrong rows.
-    map: BTreeMap<IndexKey, BTreeSet<Arc<str>>>,
+    map: BTreeMap<IndexKey, PostingList>,
     /// The number of documents in the postings (#476). The index holds only
     /// the documents that CARRY the field, so this count is what tells the
     /// planner whether the index covers the whole collection - without it
@@ -138,7 +210,7 @@ fn is_bridge_int_key(bytes: &[u8]) -> bool {
 /// snapshot written before the count existed still loads.
 impl<'de> Deserialize<'de> for SecondaryIndex {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let map = BTreeMap::<IndexKey, BTreeSet<Arc<str>>>::deserialize(deserializer)?;
+        let map = BTreeMap::<IndexKey, PostingList>::deserialize(deserializer)?;
         let doc_count = map.values().map(|ids| ids.len()).sum();
         let (mut has_noncanonical_numeric_string, mut has_numeric_string, mut has_bool_key) =
             (false, false, false);
@@ -174,7 +246,7 @@ impl<'de> Deserialize<'de> for SecondaryIndex {
 
 impl SecondaryIndex {
 
-    pub fn get_map(&self) -> &BTreeMap<IndexKey, BTreeSet<Arc<str>>> {
+    pub fn get_map(&self) -> &BTreeMap<IndexKey, PostingList> {
         &self.map
     }
 
@@ -309,7 +381,7 @@ impl SecondaryIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     /// The persisted bytes must not change: the map's key type changed (the
     /// plain `Vec<u8>` became the `IndexKey` newtype), but serde writes a
@@ -326,13 +398,15 @@ mod tests {
             old.entry(key).or_default().insert(Arc::from(id));
         }
         let bytes = bincode::serialize(&old).expect("serialize");
-        let new: BTreeMap<IndexKey, BTreeSet<Arc<str>>> =
+        let new: BTreeMap<IndexKey, PostingList> =
             bincode::deserialize(&bytes).expect("deserialize");
         assert_eq!(new.len(), old.len());
         for (key, ids) in &old {
+            let loaded = new.get(&IndexKey::from_bytes(key)).expect("posting present");
+            let expected: Vec<Arc<str>> = ids.iter().cloned().collect();
             assert_eq!(
-                new.get(&IndexKey::from_bytes(key)),
-                Some(ids),
+                &loaded[..],
+                &expected[..],
                 "the posting must survive the load"
             );
         }
@@ -358,13 +432,17 @@ mod tests {
         index.insert(key.clone(), "d1".into());
         assert_eq!(index.doc_count(), 3);
 
-        // The bytes are the map's bytes: the old shape (a plain map) and
-        // the new one (the struct with the skipped count) agree.
-        let map: BTreeMap<IndexKey, BTreeSet<Arc<str>>> = index.get_map().clone();
+        // The bytes are the old map's bytes: serialize the same entries in
+        // the pre-#787 `BTreeSet` shape and compare.
+        let map: BTreeMap<IndexKey, BTreeSet<Arc<str>>> = index
+            .get_map()
+            .iter()
+            .map(|(k, ids)| (k.clone(), ids.iter().cloned().collect()))
+            .collect();
         assert_eq!(
             bincode::serialize(&index).expect("serialize"),
             bincode::serialize(&map).expect("serialize"),
-            "the count must not reach the snapshot"
+            "the count and the dense representation must not reach the snapshot"
         );
 
         let loaded: SecondaryIndex =
@@ -418,5 +496,35 @@ mod tests {
         index.clear();
         assert!(!index.has_noncanonical_numeric_string() && !index.has_bool_key());
         assert!(!index.has_numeric_string());
+    }
+
+    /// #787: the dense posting list keeps the old BTreeSet contract -
+    /// sorted ids, dedupe, remove, and the snapshot round trip.
+    #[test]
+    fn the_posting_list_keeps_sorted_dedupe_and_remove_semantics() {
+        let mut list = PostingList::default();
+        // Unsorted inserts must come out sorted, and duplicates reject.
+        for id in ["d3", "d1", "d2", "d2", "d0"] {
+            list.insert(Arc::from(id));
+        }
+        let ids: Vec<&str> = list.iter().map(|s| s.as_ref()).collect();
+        assert_eq!(ids, vec!["d0", "d1", "d2", "d3"]);
+        assert_eq!(list.len(), 4);
+        assert!(!list.insert(Arc::from("d2")), "duplicate rejected");
+        assert!(list.remove("d1"));
+        assert!(!list.remove("d1"), "missing remove changes nothing");
+        let ids: Vec<&str> = list.iter().map(|s| s.as_ref()).collect();
+        assert_eq!(ids, vec!["d0", "d2", "d3"]);
+        // Reverse iteration (the reverse scan path) stays available.
+        let rev: Vec<&str> = list.iter().rev().map(|s| s.as_ref()).collect();
+        assert_eq!(rev, vec!["d3", "d2", "d0"]);
+
+        let bytes = bincode::serialize(&list).expect("serialize");
+        let loaded: PostingList = bincode::deserialize(&bytes).expect("deserialize");
+        assert_eq!(loaded.len(), 3);
+        let ids: Vec<&str> = loaded.iter().map(|s| s.as_ref()).collect();
+        assert_eq!(ids, vec!["d0", "d2", "d3"]);
+        let back = bincode::serialize(&loaded).expect("re-serialize");
+        assert_eq!(bytes, back, "snapshot bytes stable across load");
     }
 }

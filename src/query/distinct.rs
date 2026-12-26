@@ -203,7 +203,7 @@ pub(crate) fn index_distinct_rows(
     let mut kept: Vec<(String, Value)> = Vec::new();
     let mut overflow = false;
     let mut visit = |key: &crate::index::index_key::IndexKey,
-                     ids: &std::collections::BTreeSet<Arc<str>>|
+                     ids: &crate::index::secondary_index::PostingList|
      -> Option<()> {
         // Lossless keys: the decode cannot fail for tags 1..=6.
         let value = crate::index::index_key::decode_scalar(key.as_bytes())?;
