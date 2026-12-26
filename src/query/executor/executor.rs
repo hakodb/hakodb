@@ -833,17 +833,37 @@ fn prepare_covering<'a>(
                 slot_of_field,
             }
         }
-        ScanType::SecondaryIndexRange { field, .. } => {
+        ScanType::SecondaryIndexRange { field, start, end, .. } => {
+            // The harness keyset cursor window is a one-sided `field >
+            // anchor` range filter; a two-sided range query is not claimed.
+            let is_bound = |b: &std::ops::Bound<crate::index::index_key::IndexKey>| {
+                matches!(
+                    b,
+                    std::ops::Bound::Included(_) | std::ops::Bound::Excluded(_)
+                )
+            };
+            let one_sided = is_bound(start) != is_bound(end);
             let extra = match names.as_slice() {
                 [] => None,
                 [n] if *n == field.as_str() => None,
                 [a, b] if *a == field.as_str() || *b == field.as_str() => {
-                    // #786: only a plain OFFSET window claims the extra
-                    // field; the cursor shape is #785's own effort.
-                    if plan.offset.is_none() || plan.has_cursor_bounds {
+                    let extra = if *a == field.as_str() { *b } else { *a };
+                    // The caller should only see the fields it projected: the
+                    // extra field must be requested, and the scan field too.
+                    if !plan.projection.iter().any(|p| p.as_str() == field.as_str())
+                        || !plan.projection.iter().any(|p| p.as_str() == extra)
+                    {
                         return None;
                     }
-                    let extra = if *a == field.as_str() { *b } else { *a };
+                    // #786/#785: a window over the index (OFFSET, keyset
+                    // cursor bound, or a one-sided `field > anchor` range)
+                    // claims the extra field; a full or two-sided range and
+                    // a post-filter cursor window fail closed.
+                    if (!one_sided && plan.offset.is_none() && !plan.has_cursor_bounds)
+                        || plan.cursor_window.is_some()
+                    {
+                        return None;
+                    }
                     Some(crate::document::hako_doc::intern_field(extra))
                 }
                 _ => return None,
@@ -5886,10 +5906,19 @@ mod tests {
         assert!(!covering_scan_available(&plan, &indexes));
         plan.index_pending = Some(std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
         assert!(covering_scan_available(&plan, &indexes));
-        // Cursor bounds are #785's shape, not claimed here.
+        // A keyset cursor window claims the shape too; a post-filter window
+        // (cursor_window still set) fails closed.
         plan.has_cursor_bounds = true;
+        plan.offset = None;
+        assert!(covering_scan_available(&plan, &indexes));
+        plan.cursor_window = Some(crate::query::cursor::CursorWindow {
+            start_after: Some(vec![crate::document::value::Value::Int(1)]),
+            ..Default::default()
+        });
         assert!(!covering_scan_available(&plan, &indexes));
+        plan.cursor_window = None;
         plan.has_cursor_bounds = false;
+        plan.offset = Some(5);
         // An extra dotted projection / third field fails closed.
         plan.projection = vec!["key".into(), "profile.city".into()];
         assert!(!covering_scan_available(&plan, &indexes));
@@ -5898,6 +5927,34 @@ mod tests {
         // Without an OFFSET window only the #774 key subset is covered.
         plan.projection = vec!["key".into(), "score".into()];
         plan.offset = None;
+        assert!(!covering_scan_available(&plan, &indexes));
+        // #785: a one-sided `field > anchor` range filter (the keyset cursor
+        // window shape) claims the extra field; a two-sided range fails closed.
+        plan.scan = ScanType::SecondaryIndexRange {
+            field: "key".into(),
+            start: Bound::Excluded(crate::index::index_key::IndexKey::from(
+                crate::index::index_key::encode_scalar(&crate::document::value::Value::String(
+                    "k00100".into(),
+                )),
+            )),
+            end: Bound::Unbounded,
+            reverse: false,
+        };
+        assert!(covering_scan_available(&plan, &indexes));
+        plan.scan = ScanType::SecondaryIndexRange {
+            field: "key".into(),
+            start: Bound::Excluded(crate::index::index_key::IndexKey::from(
+                crate::index::index_key::encode_scalar(&crate::document::value::Value::String(
+                    "k00100".into(),
+                )),
+            )),
+            end: Bound::Included(crate::index::index_key::IndexKey::from(
+                crate::index::index_key::encode_scalar(&crate::document::value::Value::String(
+                    "k00200".into(),
+                )),
+            )),
+            reverse: false,
+        };
         assert!(!covering_scan_available(&plan, &indexes));
         plan.offset = Some(5);
         assert!(covering_scan_available(&plan, &indexes));
