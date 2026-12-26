@@ -1189,6 +1189,8 @@ pub struct Hako {
     /// the worker (the scan fallback stays the answer when the index cannot
     /// serve the field at all).
     pending_index_entries: Arc<RwLock<HashMap<String, PendingIndexOps>>>,
+    /// #788: the same queue as a plan-carried overlay source (live read).
+    pending_overlay: Arc<crate::query::plan::IndexOverlay>,
     /// ponytail: create_*_index backfill threads in flight (one per index
     /// build over existing docs). Quiescence covers these too â€” an index
     /// that exists-but-is-backfilling otherwise serves partial results
@@ -1957,6 +1959,10 @@ impl Hako {
         for _ in 0..32 {
             doc_versions.push(RwLock::new(VersionSlots::new()));
         }
+        let pending_overlay = Arc::new(crate::query::plan::IndexOverlay::new({
+            let queue = Arc::clone(&pending_index_entries);
+            move |collection| Self::pending_ids_from_queue(&queue, collection)
+        }));
         // 5. Assemble and Return
         let db = Self {
             root_path: root_path.clone(),
@@ -1995,6 +2001,7 @@ impl Hako {
             index_inflight,
             index_inflight_by_collection,
             pending_index_entries,
+            pending_overlay,
             backfill_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             backfill_progress: Arc::new(Mutex::new(HashMap::new())),
             index_touched: Arc::new(Mutex::new(std::collections::HashSet::new())),
@@ -5094,6 +5101,168 @@ impl Hako {
         plan
     }
 
+    /// #788: the index structure is complete enough for planning - open
+    /// recovery finished and no backfill is running. Queued index ops no
+    /// longer disqualify the index; the pending-op overlay carries them.
+    fn index_structure_ready(&self) -> bool {
+        self.indexes_ready.load(Ordering::Acquire)
+            && self.backfill_inflight.load(Ordering::Acquire) == 0
+    }
+
+    /// #788: whether `collection` has queued index ops. `None` when the
+    /// gate map cannot be read (poisoned) - callers fail closed.
+    fn collection_index_pending(&self, collection: &str) -> Option<bool> {
+        self.index_inflight_by_collection
+            .read()
+            .ok()
+            .map(|m| {
+                m.get(collection)
+                    .is_some_and(|p| p.load(Ordering::Acquire) != 0)
+            })
+    }
+
+    /// #788: the doc ids touched by the collection's queued index ops.
+    /// Callers hold the index read lock (or are planning under it): the
+    /// worker applies an op and drops it from this queue only while holding
+    /// the index write lock, so the snapshot agrees with the index view.
+    /// `None` when the queue is empty or unreadable - a pending counter with
+    /// no visible op must fail closed.
+    fn pending_overlay_ids(&self, collection: &str) -> Option<Vec<String>> {
+        self.pending_overlay.ids(collection)
+    }
+
+    fn pending_ids_from_queue(
+        map: &Arc<RwLock<HashMap<String, PendingIndexOps>>>,
+        collection: &str,
+    ) -> Option<Vec<String>> {
+        let map = map.read().ok()?;
+        let queue = map.get(collection)?;
+        if queue.is_empty() {
+            return None;
+        }
+        let mut ids = std::collections::HashSet::new();
+        for entries in queue.iter() {
+            for entry in entries.iter() {
+                let id = match entry {
+                    IndexEntry::Put(put) => put.id.as_str(),
+                    IndexEntry::Delete { id, .. } => id.as_str(),
+                };
+                ids.insert(id.to_string());
+            }
+        }
+        let mut ids: Vec<String> = ids.into_iter().collect();
+        ids.sort_unstable();
+        Some(ids)
+    }
+
+    /// #788: scan kinds whose executor paths can merge the overlay rows in.
+    fn scan_claims_pending_overlay(scan: &crate::query::plan::ScanType) -> bool {
+        use crate::query::plan::ScanType;
+        match scan {
+            ScanType::SecondaryIndex { .. }
+            | ScanType::SecondaryIndexRange { .. }
+            | ScanType::CompositeIndex { .. }
+            | ScanType::CompositeIndexRange { .. } => true,
+            ScanType::UnionIndex { scans } => {
+                scans.iter().all(Self::scan_claims_pending_overlay)
+            }
+            _ => false,
+        }
+    }
+
+    /// #788: turn an index-backed plan into a pending-overlay plan. The
+    /// tree lags the queued writes, so the plan stops claiming its filters,
+    /// order or scan page are answered by the index; the executor re-verifies
+    /// every candidate and re-establishes order/offset/limit after merging
+    /// the queued docs' current storage rows. `None` for scan kinds the
+    /// overlay cannot serve (the caller keeps the not-ready fallback).
+    fn apply_pending_overlay(
+        query: &Query,
+        mut plan: crate::query::plan::QueryPlan,
+        overlay: crate::query::plan::IndexOverlay,
+    ) -> Option<crate::query::plan::QueryPlan> {
+        use crate::query::plan::ScanType;
+        match &plan.scan {
+            // A storage walk reads the authoritative documents and is exact
+            // with queued index ops already - no overlay needed.
+            ScanType::FullCollection | ScanType::SortedKeys { .. } => return Some(plan),
+            _ if Self::scan_claims_pending_overlay(&plan.scan) => {}
+            _ => return None,
+        }
+        plan.index_overlay = Some(overlay);
+        plan.filters_satisfied_by_index = false;
+        if !plan.order_by.is_empty() {
+            plan.order_by_satisfied = false;
+        }
+        plan.scan_limit = None;
+        plan.cursor_window = crate::query::planner::QueryPlanner::cursor_window(query);
+        Some(plan)
+    }
+
+    /// #788: plan a read on `indexes` (whose read guard the caller holds)
+    /// with the pending-op overlay when only queued index ops gate the
+    /// collection; fall back to the not-ready plan otherwise.
+    fn plan_for_read(
+        &self,
+        query: &Query,
+        indexes: Option<&crate::index::manager::IndexManager>,
+        rows: usize,
+        is_ready: bool,
+        vec_ready: bool,
+    ) -> crate::query::plan::QueryPlan {
+        match indexes {
+            None => self.plan_for_index_free(query, vec_ready),
+            Some(m) if is_ready => {
+                self.plan_for(query, m, rows, self.config.query_workers, true, vec_ready)
+            }
+            Some(m) => {
+                // The queue may have drained while we waited on the index
+                // read lock (the worker applies and removes its op under that
+                // lock): re-check readiness under the lock before deciding.
+                if self.index_query_ready(&query.collection) {
+                    return self.plan_for(
+                        query, m, rows, self.config.query_workers, true, vec_ready,
+                    );
+                }
+                if self.index_structure_ready()
+                    && self.pending_overlay_ids(&query.collection).is_some()
+                {
+                    let plan = self.plan_for(
+                        query, m, rows, self.config.query_workers, true, vec_ready,
+                    );
+                    if let Some(plan) = Self::apply_pending_overlay(
+                        query,
+                        plan,
+                        (*self.pending_overlay).clone(),
+                    ) {
+                        return plan;
+                    }
+                }
+                self.plan_for(query, m, rows, self.config.query_workers, false, vec_ready)
+            }
+        }
+    }
+
+    /// #788: the overlay needs the index view; try to take the index read
+    /// lock without waiting long. A bulk apply (the worker holds the write
+    /// lock while it applies a whole batch) must not block the query (#511):
+    /// after a short bounded spin the overlay declines and the query keeps
+    /// the index-free storage walk.
+    fn try_read_overlay_indexes(
+        &self,
+    ) -> Option<std::sync::RwLockReadGuard<'_, crate::index::manager::IndexManager>> {
+        let deadline = Instant::now() + std::time::Duration::from_micros(100);
+        loop {
+            match self.indexes.try_read() {
+                Ok(g) => return Some(g),
+                Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::hint::spin_loop();
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
     /// #723: refuse a `Require` hint the planner could not honor - the
     /// query never silently runs a different index. `Prefer` falls back
     /// (the plan already carries the unhinted choice).
@@ -5338,18 +5507,39 @@ impl Hako {
                 matches!(f.op, crate::query::filter::Operator::Near)
                     && matches!(f.value, Value::Binary(_))
             });
-        let indexes = if is_ready || wants_vector {
+        // #788: when only queued index ops gate the collection, plan against
+        // the index with the pending overlay. The overlay needs the index
+        // view, so wait a short bounded spin for a small worker op to
+        // release the index write lock, then fall back to the lock-free
+        // storage walk (#511) - a bulk apply must never block the query.
+        // A collection with no visible queue entry keeps the lock-free walk.
+        let overlay_lock = !is_ready
+            && !wants_vector
+            && self.index_structure_ready()
+            && self.collection_index_pending(&query.collection) == Some(true)
+            && self.pending_overlay_ids(&query.collection).is_some();
+        let mut indexes = if is_ready || wants_vector {
             Some(self.indexes.read().unwrap())
+        } else if overlay_lock {
+            self.try_read_overlay_indexes()
         } else {
             None
         };
 
-        let plan = match &indexes {
-            Some(m) => {
-                self.plan_for(&query, m, rows, self.config.query_workers, is_ready, vec_ready)
-            }
-            None => self.plan_for_index_free(&query, vec_ready),
-        };
+        let plan = self.plan_for_read(&query, indexes.as_deref(), rows, is_ready, vec_ready);
+        if !is_ready
+            && !wants_vector
+            && plan.index_overlay.is_none()
+            && matches!(
+                plan.scan,
+                crate::query::plan::ScanType::FullCollection
+                    | crate::query::plan::ScanType::SortedKeys { .. }
+            )
+        {
+            // The overlay declined (or no queued op was visible): release the
+            // index lock so the storage walk does not hold the worker up.
+            indexes = None;
+        }
         Self::check_index_hint(&query, &plan)?;
         WRITE_STATS.queries.fetch_add(1, Ordering::Relaxed);
         if let Some(label) = plan.scan.index_label() {
@@ -5571,7 +5761,7 @@ impl Hako {
         let rows = shard_arc.read().unwrap().count_prefix("");
         let is_ready = self.index_query_ready(&query.collection);
         let vec_ready = self.vector_query_ready();
-        let plan = self.plan_for(&query, &indexes, rows, self.config.query_workers, is_ready, vec_ready);
+        let plan = self.plan_for_read(&query, Some(&indexes), rows, is_ready, vec_ready);
         Ok(plan.clone())
     }
 
@@ -5589,14 +5779,7 @@ impl Hako {
         let rows = shard_arc.read().unwrap().count_prefix("");
         let is_ready = self.index_query_ready(&query.collection);
         let vec_ready = self.vector_query_ready();
-        let plan = self.plan_for(
-            &query,
-            &indexes,
-            rows,
-            self.config.query_workers,
-            is_ready,
-            vec_ready,
-        );
+        let plan = self.plan_for_read(&query, Some(&indexes), rows, is_ready, vec_ready);
         let mut available = Vec::new();
         if let Some(fields) = indexes.secondary.get(&plan.collection) {
             for field in fields.keys() {
@@ -6156,7 +6339,7 @@ impl Hako {
 
         let is_ready = self.index_query_ready(&query.collection);
         let vec_ready = self.vector_query_ready();
-        let plan = self.plan_for(&q, &indexes, rows, self.config.query_workers, is_ready, vec_ready);
+        let plan = self.plan_for_read(&q, Some(&indexes), rows, is_ready, vec_ready);
         Self::check_index_hint(&query, &plan)?;
 
         // #724: the index-side distinct for a projection of just the distinct
@@ -6766,7 +6949,23 @@ impl Hako {
     /// HQL's batch block resolves its own statements' queries, so the
     /// block's one batch sees the same match set `patch_where` /
     /// `delete_where` see).
+    ///
+    /// #788: returns `None` while the collection has queued index ops - the
+    /// postings may miss a queued row or hold its old key - so the callers
+    /// fall back to `query()` which reads the index with the pending overlay.
     pub(crate) fn matching_ids_from_index(
+        &self,
+        query: &crate::query::query::Query,
+    ) -> Option<Vec<String>> {
+        if self.collection_index_pending(&query.collection) != Some(false) {
+            return None;
+        }
+        self.matching_ids_from_index_raw(query)
+    }
+
+    /// The raw posting-list resolution, used by the conflict resolution
+    /// (#711) which folds the pending overlay itself.
+    fn matching_ids_from_index_raw(
         &self,
         query: &crate::query::query::Query,
     ) -> Option<Vec<String>> {
@@ -7190,7 +7389,7 @@ impl Hako {
         let pending = self.pending_index_entries_for(collection)?;
         let mut query = crate::query::query::Query::new(collection);
         query = query.where_eq(field, value.clone());
-        let ids = self.matching_ids_from_index(&query)?;
+        let ids = self.matching_ids_from_index_raw(&query)?;
         if pending.is_empty() {
             return Some(ids);
         }
@@ -8229,8 +8428,7 @@ impl Hako {
 
         let is_ready = self.index_query_ready(&query.collection);
         let vec_ready = self.vector_query_ready();
-        // FIX: Add self.config.query_workers as the 4th argument
-        let plan = self.plan_for(&query, &indexes, rows, self.config.query_workers, is_ready, vec_ready);
+        let plan = self.plan_for_read(&query, Some(&indexes), rows, is_ready, vec_ready);
         Self::check_index_hint(&query, &plan)?;
 
         let res = self
@@ -8296,12 +8494,20 @@ impl Hako {
             && query.elem_match.is_empty()
             && query.not_groups.is_empty();
         if index_only_shape {
-            self.await_index_ready(
-                &query.collection,
-                "grouped aggregation: the index is still backfilling; \
-                 await quiescence before the grouped count",
-                None,
-            )?;
+            // #788: queued index ops with a readable overlay skip the wait -
+            // the plan carries the overlay and the general grouped path
+            // answers from the documents + overlay instead of the postings.
+            let overlay_ok = self.index_structure_ready()
+                && self.collection_index_pending(&query.collection) == Some(true)
+                && self.pending_overlay_ids(&query.collection).is_some();
+            if !overlay_ok {
+                self.await_index_ready(
+                    &query.collection,
+                    "grouped aggregation: the index is still backfilling; \
+                     await quiescence before the grouped count",
+                    None,
+                )?;
+            }
         }
 
         let Some(shard_arc) = self.try_get_shard_on_disk(&query.collection)? else {
@@ -8312,14 +8518,7 @@ impl Hako {
 
         let is_ready = self.index_query_ready(&query.collection);
         let vec_ready = self.vector_query_ready();
-        let mut plan = self.plan_for(
-            &query,
-            &indexes,
-            rows,
-            self.config.query_workers,
-            is_ready,
-            vec_ready,
-        );
+        let mut plan = self.plan_for_read(&query, Some(&indexes), rows, is_ready, vec_ready);
         // #487: the grouped executor reads the posting lists - it never
         // walks the plan's index scan, so the bounds baked into that scan
         // are dropped. The window must reach it.
@@ -8437,12 +8636,18 @@ impl Hako {
                 )));
             }
             // The index must be ready: a partial index would answer with
-            // missing inner rows.
-            self.await_index_ready(
-                &join.collection,
-                "join: the inner index is still backfilling",
-                cancel,
-            )?;
+            // missing inner rows. #788: queued index ops with a readable
+            // overlay skip the wait - inner_matches folds the overlay ids in.
+            let overlay_ok = self.index_structure_ready()
+                && self.collection_index_pending(&join.collection) == Some(true)
+                && self.pending_overlay_ids(&join.collection).is_some();
+            if !overlay_ok {
+                self.await_index_ready(
+                    &join.collection,
+                    "join: the inner index is still backfilling",
+                    cancel,
+                )?;
+            }
         }
 
         self.join_outer_scan(query, &join, cancel, |key, budget, out| {
@@ -8859,38 +9064,55 @@ impl Hako {
                 out.push((id.clone(), doc));
             }
         } else {
-            // The inner side is keyed by an indexed field: the posting list.
+            // The inner side is keyed by an indexed field: the posting list,
+            // with the pending-op overlay folded in (#788). A queued write is
+            // not in the postings yet, so its id joins the candidate list; the
+            // current-document check below decides every candidate the same
+            // way (byte-exact key, stale postings rejected).
             let encoded = crate::index::index_key::encode_scalar(key);
-            let ids = {
+            let ids: Vec<String> = {
                 let indexes = self.indexes.read().unwrap();
-                indexes.lookup_secondary(&join.collection, &join.on_inner, &encoded)
-            };
-            if let Some(ids) = ids {
-                for id in ids {
-                    if out.len() >= max {
-                        break; // the page is full
+                let mut ids: Vec<String> = indexes
+                    .lookup_secondary(&join.collection, &join.on_inner, &encoded)
+                    .map(|ids| ids.iter().map(|id| id.to_string()).collect())
+                    .unwrap_or_default();
+                if self.collection_index_pending(&join.collection) == Some(true) {
+                    for id in self
+                        .pending_overlay_ids(&join.collection)
+                        .unwrap_or_default()
+                    {
+                        if ids.binary_search(&id).is_err() {
+                            ids.push(id);
+                        }
                     }
-                    if let Some(token) = cancel {
-                        token.check()?;
-                    }
-                    let Some(doc) = self.get(&join.collection, &id)? else {
-                        continue; // deleted between the index read and the fetch
-                    };
-                    // The posting can be STALE: an update inserts the new
-                    // posting but leaves the old one (the index has no
-                    // remove-on-update for a changed value). The plain query
-                    // path re-checks the filter on the fetched row; the join
-                    // must do the same - the inner document must still carry
-                    // the key, compared the same byte-exact way the index
-                    // compared it.
-                    let current = doc
-                        .get(&join.on_inner)
-                        .map(crate::index::index_key::encode_scalar);
-                    if current.as_deref() != Some(encoded.as_slice()) {
-                        continue; // the document moved to another key
-                    }
-                    out.push((id.to_string(), doc));
+                    ids.sort_unstable();
                 }
+                ids
+            };
+            for id in ids {
+                if out.len() >= max {
+                    break; // the page is full
+                }
+                if let Some(token) = cancel {
+                    token.check()?;
+                }
+                let Some(doc) = self.get(&join.collection, &id)? else {
+                    continue; // deleted between the index read and the fetch
+                };
+                // The posting can be STALE: an update inserts the new
+                // posting but leaves the old one (the index has no
+                // remove-on-update for a changed value). The plain query
+                // path re-checks the filter on the fetched row; the join
+                // must do the same - the inner document must still carry
+                // the key, compared the same byte-exact way the index
+                // compared it.
+                let current = doc
+                    .get(&join.on_inner)
+                    .map(crate::index::index_key::encode_scalar);
+                if current.as_deref() != Some(encoded.as_slice()) {
+                    continue; // the document moved to another key
+                }
+                out.push((id, doc));
             }
         }
         // The caller asked for a few inner fields: drop the rest.
@@ -14899,3 +15121,575 @@ fn effective_query_workers_never_oversubscribes() {
     assert_eq!(effective_query_workers(4, 2), 4);
     assert_eq!(effective_query_workers(8, 2), 4);
 }
+
+
+/// #788: the pending-op overlay keeps index-backed plans usable while the
+/// index worker lags: storage already holds the writes, a queued op lists
+/// the touched ids, and the executor drops the stale index rows for those
+/// ids and folds their current storage rows back in through the matcher and
+/// sort. The differential tests simulate the lag (storage updated, index
+/// stale, overlay queued), query during the pending window, then apply the
+/// ops and require the settled answer to match row-for-row.
+#[cfg(test)]
+mod pending_overlay_tests {
+    use super::*;
+    use crate::config::DurabilityMode;
+    use crate::document::hako_doc::HakoDoc;
+    use crate::document::value::Value;
+    use crate::query::filter::Operator;
+        use crate::query::query::{AggregateOp, Query};
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const COLL: &str = "records";
+
+    fn dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!("hako-788-{tag}-{nanos}"));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn doc(key: &str, score: i64, tenant: &str, category: &str, name: &str) -> HakoDoc {
+        let mut d = HakoDoc::default();
+        d.insert("key", Value::String(key.to_string()));
+        d.insert("score", Value::Int(score));
+        d.insert("tenant", Value::String(tenant.to_string()));
+        d.insert("category", Value::String(category.to_string()));
+        d.insert("name", Value::String(name.to_string()));
+        d
+    }
+
+    fn open_db(dir: &std::path::Path) -> Hako {
+        Hako::open(
+            dir,
+            HakoConfig {
+                durability_mode: DurabilityMode::Manual,
+                background_maintenance: false,
+                query_workers: 1,
+                ..Default::default()
+            },
+        )
+        .expect("open")
+    }
+
+    fn seed(db: &Hako, n: usize) {
+        let batch: Vec<_> = (0..n as i64)
+            .map(|i| BatchMutation::Put {
+                collection: COLL.to_string(),
+                doc_id: format!("k{i:04}"),
+                doc: doc(
+                    &format!("k{i:04}"),
+                    i,
+                    &format!("t{:02}", i % 4),
+                    &format!("cat{}", i % 3),
+                    &format!("n{}", i % 5),
+                ),
+            })
+            .collect();
+        db.write_batch(batch).expect("seed");
+        db.ensure_indexes(&IndexSchema {
+            secondary: ["key", "score", "tenant", "category"]
+                .iter()
+                .map(|f| (COLL.to_string(), f.to_string()))
+                .collect(),
+            composite: vec![
+                (COLL.to_string(), vec!["tenant".into(), "score".into()]),
+                (COLL.to_string(), vec!["category".into(), "key".into()]),
+                (COLL.to_string(), vec!["key".into(), "score".into()]),
+            ],
+            fts: vec![],
+            vector: vec![],
+            tracked: vec![],
+        })
+        .expect("indexes");
+        assert!(db.await_quiescent(Duration::from_secs(30)), "quiescence");
+    }
+
+    fn bump_pending(db: &Hako, col: &str) {
+        let pending = {
+            let mut map = db.index_inflight_by_collection.write().unwrap();
+            Arc::clone(
+                map.entry(col.to_string())
+                    .or_insert_with(|| Arc::new(std::sync::atomic::AtomicUsize::new(0))),
+            )
+        };
+        pending.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Simulate a queued Put: storage is updated now, the index stays behind,
+    /// and the op is queued in the pending overlay without a worker.
+    fn lag_put(db: &Hako, col: &str, id: &str, new_doc: HakoDoc) {
+        let shard = db.get_shard(col).expect("shard");
+        let old_bytes = {
+            let s = shard.read().unwrap();
+            s.get_shared(id).ok().flatten()
+        };
+        {
+            let mut s = shard.write().unwrap();
+            let mut pending_sorted = Vec::new();
+            s.update_index_entry_deferred(
+                id.to_string(),
+                Some(crate::storage::engine::Pointer::Inlined(Arc::new(
+                    new_doc.encode(),
+                ))),
+                &mut pending_sorted,
+            );
+            s.flush_pending_sorted(&mut pending_sorted);
+        }
+        {
+            let mut map = db.pending_index_entries.write().unwrap();
+            map.entry(col.to_string())
+                .or_default()
+                .push_back(Arc::new(vec![IndexEntry::Put(IndexPut {
+                    id: id.to_string(),
+                    doc: Arc::new(new_doc),
+                    old: old_bytes,
+                })]));
+        }
+        bump_pending(db, col);
+    }
+
+    fn lag_delete(db: &Hako, col: &str, id: &str) {
+        let shard = db.get_shard(col).expect("shard");
+        let old_bytes = {
+            let s = shard.read().unwrap();
+            s.get_shared(id).ok().flatten()
+        };
+        let old_doc = old_bytes
+            .as_deref()
+            .and_then(|b| HakoDoc::decode(b))
+            .expect("old doc");
+        {
+            let mut s = shard.write().unwrap();
+            let mut pending_sorted = Vec::new();
+            s.update_index_entry_deferred(
+                id.to_string(),
+                Some(crate::storage::engine::Pointer::Deleted { timestamp: 0 }),
+                &mut pending_sorted,
+            );
+            s.flush_pending_sorted(&mut pending_sorted);
+        }
+        {
+            let mut map = db.pending_index_entries.write().unwrap();
+            map.entry(col.to_string())
+                .or_default()
+                .push_back(Arc::new(vec![IndexEntry::Delete {
+                    id: id.to_string(),
+                    doc: old_doc,
+                }]));
+        }
+        bump_pending(db, col);
+    }
+
+    /// Apply the simulated overlay ops to the live index and clear the queue
+    /// so the same query can be answered from the settled index.
+    fn catch_up(db: &Hako, col: &str) {
+        let queue: Vec<Arc<Vec<IndexEntry>>> = {
+            let mut map = db.pending_index_entries.write().unwrap();
+            map.remove(col)
+                .map(|q| q.into_iter().collect())
+                .unwrap_or_default()
+        };
+        {
+            let mut mgr = db.indexes.write().unwrap();
+            for entries in queue {
+                for entry in entries.iter() {
+                    match entry {
+                        IndexEntry::Put(put) => {
+                            if let Some(old) = &put.old {
+                                if let Some(old_doc) = HakoDoc::decode(old) {
+                                    crate::index::service::IndexingService::apply_unput(
+                                        &mut mgr, col, &put.id, &old_doc,
+                                    );
+                                }
+                            }
+                            crate::index::service::IndexingService::apply_put(
+                                &mut mgr, col, &put.id, &put.doc,
+                            );
+                        }
+                        IndexEntry::Delete { id, doc } => {
+                            crate::index::service::IndexingService::apply_delete(
+                                &mut mgr, col, id, doc,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(counter) = db.index_pending_counter(col) {
+            counter.store(0, Ordering::Release);
+        }
+    }
+
+    type RowSig = (String, Vec<(String, Value)>, i64);
+
+    fn rows_of(rows: Vec<(String, HakoDoc)>) -> Vec<RowSig> {
+        rows.into_iter()
+            .map(|(id, d)| {
+                (
+                    id,
+                    d.fields
+                        .into_iter()
+                        .map(|(k, v)| (k.to_string(), v))
+                        .collect(),
+                    d._time,
+                )
+            })
+            .collect()
+    }
+
+    fn apply_lag_mutations(db: &Hako) {
+        let mut new1 = doc("k9000", 9000, "t01", "cat1", "n1");
+        lag_put(db, COLL, "new1", new1.clone());
+        // A second queued write for the same id: storage is authoritative.
+        new1.insert("score", Value::Int(9001));
+        lag_put(db, COLL, "new1", new1);
+        lag_put(
+            db,
+            COLL,
+            "k0005",
+            doc("k0005", 9005, "t03", "cat0", "n0"),
+        );
+        // key moves: the old posting stays in the stale index, new key queued.
+        lag_put(
+            db,
+            COLL,
+            "k0007",
+            doc("k9007", 9007, "t03", "cat2", "n2"),
+        );
+        lag_delete(db, COLL, "k0010");
+    }
+
+    #[test]
+    fn pending_overlay_queries_match_the_settled_index() {
+        let d = dir("query");
+        let db = open_db(&d);
+        seed(&db, 200);
+        apply_lag_mutations(&db);
+
+        let mut start_after = Query::new(COLL).order_by("key", true).limit(10);
+        start_after.start_after = Some(vec![Value::String("k0005".into())]);
+        let mut end_before = Query::new(COLL).order_by("key", false).limit(10);
+        end_before.end_before = Some(vec![Value::String("k0012".into())]);
+        let queries = vec![
+            Query::new(COLL)
+                .where_eq("key", Value::String("k9007".into()))
+                .order_by("key", true)
+                .limit(10),
+            Query::new(COLL)
+                .where_eq("key", Value::String("k0007".into()))
+                .order_by("key", true)
+                .limit(10),
+            Query::new(COLL)
+                .where_eq("key", Value::String("k0010".into()))
+                .order_by("key", true)
+                .limit(10),
+            Query::new(COLL)
+                .where_eq("key", Value::String("k9000".into()))
+                .order_by("key", true)
+                .limit(10),
+            Query::new(COLL)
+                .where_filter("score", Operator::Gte, Value::Int(9000))
+                .where_filter("score", Operator::Lte, Value::Int(9010))
+                .order_by("key", true)
+                .limit(10),
+            Query::new(COLL)
+                .where_eq("tenant", Value::String("t03".into()))
+                .order_by("score", true)
+                .limit(20),
+            Query::new(COLL)
+                .where_filter(
+                    "key",
+                    Operator::In,
+                    Value::Array(vec![
+                        Value::String("k9000".into()),
+                        Value::String("k0005".into()),
+                        Value::String("k0010".into()),
+                        Value::String("absent".into()),
+                    ]),
+                )
+                .order_by("key", true)
+                .limit(10),
+            Query::new(COLL).order_by("key", true).limit(10),
+            Query::new(COLL).order_by("key", true).offset(5).limit(10),
+            Query::new(COLL)
+                .where_eq("category", Value::String("cat1".into()))
+                .order_by("key", true)
+                .limit(10),
+            start_after,
+            end_before,
+        ];
+
+        // The pending window must ride the overlay (not the sweep) and match
+        // the settled index answer row-for-row, _time included.
+        let mut pending = Vec::new();
+        for q in &queries {
+            let plan = db.explain(q.clone()).expect("explain");
+            assert!(
+                plan.index_overlay.is_some(),
+                "expected the overlay plan for {:?} ({:?})",
+                q.filters,
+                plan.scan
+            );
+            pending.push(rows_of(db.query(q.clone()).expect("pending query")));
+        }
+
+        // Projected lane: covering admissible when settled, overlay pointer
+        // path while pending.
+        let projected_queries = vec![
+            (
+                Query::new(COLL)
+                    .where_eq("tenant", Value::String("t03".into()))
+                    .order_by("score", true)
+                    .limit(10),
+                vec!["key".to_string(), "score".to_string()],
+            ),
+            (
+                Query::new(COLL).order_by("key", true).offset(5).limit(10),
+                vec!["key".to_string(), "score".to_string()],
+            ),
+        ];
+        let mut pending_projected = Vec::new();
+        for (q, fields) in &projected_queries {
+            let plan = db
+                .explain(q.clone().select_fields(fields.clone()))
+                .expect("explain");
+            assert!(plan.index_overlay.is_some(), "projected overlay plan");
+            pending_projected.push(
+                db.query_projected(q.clone(), fields)
+                    .expect("pending projected"),
+            );
+        }
+
+        // Flat aggregation over the pending rows (Eq prefix and range).
+        let mut agg_eq = Query::new(COLL).where_eq("tenant", Value::String("t03".into()));
+        agg_eq.aggregations = vec![
+            AggregateOp::Count,
+            AggregateOp::Sum("score".into()),
+            AggregateOp::Avg("score".into()),
+            AggregateOp::Min("score".into()),
+            AggregateOp::Max("score".into()),
+        ];
+        let mut agg_range = Query::new(COLL)
+            .where_filter("score", Operator::Gte, Value::Int(9000))
+            .where_filter("score", Operator::Lte, Value::Int(9010));
+        agg_range.aggregations = vec![
+            AggregateOp::Count,
+            AggregateOp::Sum("score".into()),
+            AggregateOp::CountDistinct("tenant".into()),
+        ];
+        let pending_agg = vec![
+            db.execute_aggregation(agg_eq.clone()).expect("pending agg"),
+            db.execute_aggregation(agg_range.clone())
+                .expect("pending range agg"),
+        ];
+
+        // Grouped aggregation: general (filter) and the index-only shape
+        // (no filter, stage 1 declines while pending and the document path
+        // with the overlay answers).
+        let grouped_queries = [
+            Query::new(COLL).group_by("tenant"),
+            Query::new(COLL)
+                .where_eq("category", Value::String("cat1".into()))
+                .group_by("tenant"),
+        ];
+        let pending_grouped: Vec<_> = grouped_queries
+            .iter()
+            .map(|q| db.execute_grouped_aggregation(q.clone()).expect("pending grouped"))
+            .collect();
+
+        // Distinct over the pending rows.
+        let distinct_q = Query::new(COLL)
+            .where_eq("tenant", Value::String("t03".into()))
+            .distinct("category");
+        let pending_distinct: Vec<String> = {
+            let mut keys: Vec<String> = db
+                .query(distinct_q.clone())
+                .expect("pending distinct")
+                .into_iter()
+                .map(|(_, doc)| format!("{:?}", doc.get("category")))
+                .collect();
+            keys.sort();
+            keys
+        };
+
+        catch_up(&db, COLL);
+
+        for (q, before) in queries.iter().zip(pending) {
+            assert_eq!(
+                before,
+                rows_of(db.query(q.clone()).expect("settled query")),
+                "pending vs settled query differs for {:?}",
+                q.filters
+            );
+        }
+        for ((q, fields), before) in projected_queries.iter().zip(pending_projected) {
+            assert_eq!(
+                before,
+                db.query_projected(q.clone(), fields)
+                    .expect("settled projected"),
+                "pending vs settled projected query differs"
+            );
+        }
+        assert_eq!(
+            pending_agg,
+            vec![
+                db.execute_aggregation(agg_eq).expect("settled agg"),
+                db.execute_aggregation(agg_range).expect("settled range agg"),
+            ]
+        );
+        for (q, before) in grouped_queries.iter().zip(pending_grouped) {
+            assert_eq!(
+                before,
+                db.execute_grouped_aggregation(q.clone())
+                    .expect("settled grouped"),
+                "pending vs settled grouped differs"
+            );
+        }
+        let settled_distinct: Vec<String> = {
+            let mut keys: Vec<String> = db
+                .query(distinct_q)
+                .expect("settled distinct")
+                .into_iter()
+                .map(|(_, doc)| format!("{:?}", doc.get("category")))
+                .collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(pending_distinct, settled_distinct);
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #788: mutation resolution falls back to the overlay query while
+    /// queued ops exist, so `patch_where` / `delete_where` see a just-written
+    /// row the stale index does not list yet.
+    #[test]
+    fn pending_overlay_mutation_resolution_sees_queued_rows() {
+        let d = dir("mut");
+        let db = open_db(&d);
+        seed(&db, 120);
+        lag_put(
+            &db,
+            COLL,
+            "new1",
+            doc("k9000", 9000, "t01", "cat1", "n1"),
+        );
+        let patched = db
+            .patch_where(
+                Query::new(COLL).where_eq("key", Value::String("k9000".into())),
+                vec![("name".into(), Value::String("patched".into()))],
+            )
+            .expect("patch_where");
+        assert_eq!(patched, 1);
+        assert_eq!(
+            db.get(COLL, "new1")
+                .expect("get")
+                .and_then(|d| d.get("name").cloned()),
+            Some(Value::String("patched".into()))
+        );
+        let deleted = db
+            .delete_where(Query::new(COLL).where_eq("key", Value::String("k9000".into())))
+            .expect("delete_where");
+        assert_eq!(deleted, 1);
+        assert!(db.get(COLL, "new1").expect("get").is_none());
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #788: keyed join by an indexed inner field folds the pending inner
+    /// writes into the posting lookup.
+    #[test]
+    fn pending_overlay_keyed_join_sees_queued_inner_rows() {
+        let d = dir("join");
+        let db = open_db(&d);
+        let inner = |name: &str| {
+            let mut h = HakoDoc::default();
+            h.insert("name", Value::String(name.into()));
+            h
+        };
+        db.put("cities", "c1", &inner("alpha")).expect("put");
+        db.put("cities", "c3", &inner("gamma")).expect("put");
+        db.put("books", "b1", &{
+            let mut h = HakoDoc::default();
+            h.insert("city", Value::String("alpha".into()));
+            h
+        })
+        .expect("put");
+        db.put("books", "b2", &{
+            let mut h = HakoDoc::default();
+            h.insert("city", Value::String("beta".into()));
+            h
+        })
+        .expect("put");
+        db.put("books", "b3", &{
+            let mut h = HakoDoc::default();
+            h.insert("city", Value::String("gamma".into()));
+            h
+        })
+        .expect("put");
+        db.create_index("cities", "name").expect("index");
+        assert!(db.await_quiescent(Duration::from_secs(30)), "quiescence");
+
+        lag_put(&db, "cities", "c2", inner("beta"));
+        let join = crate::query::join::Join::by_field("cities", "city", "name");
+        let pending: Vec<(String, String)> = db
+            .join(Query::new("books").order_by("id", true), join.clone())
+            .expect("pending join")
+            .into_iter()
+            .map(|r| (r.outer_id, r.inner_id))
+            .collect();
+        assert!(pending.contains(&("b2".to_string(), "c2".to_string())));
+        catch_up(&db, "cities");
+        let settled: Vec<(String, String)> = db
+            .join(Query::new("books").order_by("id", true), join)
+            .expect("settled join")
+            .into_iter()
+            .map(|r| (r.outer_id, r.inner_id))
+            .collect();
+        assert_eq!(pending, settled);
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #788: fail closed - a pending counter with no visible queue entry (a
+    /// write enqueued before its overlay entry lands, or a poisoned gate)
+    /// does not hand the stale index to the planner; the storage walk answers.
+    #[test]
+    fn pending_overlay_fails_closed_without_a_queue_entry() {
+        let d = dir("failclosed");
+        let db = open_db(&d);
+        seed(&db, 120);
+        let pending = {
+            let mut map = db.index_inflight_by_collection.write().unwrap();
+            Arc::clone(
+                map.entry(COLL.to_string())
+                    .or_insert_with(|| Arc::new(std::sync::atomic::AtomicUsize::new(0))),
+            )
+        };
+        pending.store(1, Ordering::Release);
+        let q = Query::new(COLL)
+            .where_eq("key", Value::String("k0001".into()))
+            .order_by("key", true)
+            .limit(5);
+        let plan = db.explain(q.clone()).expect("explain");
+        assert!(plan.index_overlay.is_none());
+        assert!(matches!(
+            plan.scan,
+            crate::query::plan::ScanType::FullCollection
+                | crate::query::plan::ScanType::SortedKeys { .. }
+        ));
+        let rows = db.query(q).expect("query");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "k0001");
+        pending.store(0, Ordering::Release);
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+

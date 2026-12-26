@@ -1126,6 +1126,7 @@ impl ParallelQueryExecutor {
                 && !plan.order_by_satisfied
                 && !plan.has_cursor_bounds
                 && plan.scan_limit.is_none()
+                && plan.index_overlay.is_none()
                 && Self::residual_scan_supported(&plan.scan)
                 && matches!(plan.limit, Some(l) if l < storage.index.len());
             drop(storage);
@@ -1256,13 +1257,19 @@ impl ParallelQueryExecutor {
         // scans with bounded need stop at the page. Output-identical to
         // full scan + truncate (scan-order prefix); cursor-bounded shapes
         // keep the legacy full path (post-filters could drop rows).
-        let early_need: Option<usize> = match (
-            plan.limit,
-            plan.order_by.is_empty() || plan.order_by_satisfied,
-            plan.has_cursor_bounds,
-        ) {
-            (Some(l), true, false) => Some(l + plan.offset.unwrap_or(0)),
-            _ => None,
+        let early_need: Option<usize> = if plan.index_overlay.is_some() {
+            // #788: overlay candidates are re-verified and re-ordered, so
+            // the page cannot be cut before they are all merged in.
+            None
+        } else {
+            match (
+                plan.limit,
+                plan.order_by.is_empty() || plan.order_by_satisfied,
+                plan.has_cursor_bounds,
+            ) {
+                (Some(l), true, false) => Some(l + plan.offset.unwrap_or(0)),
+                _ => None,
+            }
         };
 
         // --- THE FAST PATH: satisfied scans skip the heavy machinery ---
@@ -2194,7 +2201,8 @@ impl ParallelQueryExecutor {
     /// egress. Both must admit exactly the same plans: then a row that JSON
     /// emits is a row `query()` would have decoded, in the same order.
     fn residual_filter_eligible(plan: &QueryPlan) -> bool {
-        plan.scan_limit.is_none()
+        plan.index_overlay.is_none()
+            && plan.scan_limit.is_none()
             && !plan.filters.is_empty()
             && !plan.filters_satisfied_by_index
             // #579 (#407 G7): an OR group, an elemMatch clause and a NOT
@@ -3638,7 +3646,11 @@ impl ParallelQueryExecutor {
         let (primary, ascending) = Self::group_order(&plan, group_fields)?;
         // Stage 1: COUNT(*), one indexed group field, no filter - the index
         // answers it without reading a document.
-        if group_fields.len() == 1
+        // #788: a pending index op means the postings can still carry a row's
+        // previous group (or miss a queued one) - the general document path
+        // (with the plan's overlay) answers instead.
+        if !index_update_in_flight(&plan)
+            && group_fields.len() == 1
             && (ops.is_empty() || matches!(ops, [AggregateOp::Count]))
             && plan.filters.is_empty()
             && plan.or_groups.is_empty()
@@ -4236,7 +4248,8 @@ impl ParallelQueryExecutor {
     /// order is output order. Projection is allowed here; only the page
     /// winners are decoded into projected fields.
     fn projected_residual_eligible(plan: &QueryPlan) -> bool {
-        plan.scan_limit.is_none()
+        plan.index_overlay.is_none()
+            && plan.scan_limit.is_none()
             && !plan.filters.is_empty()
             && !plan.filters_satisfied_by_index
             // #579 (#407 G7): the OR groups, the elemMatch clauses and the
@@ -4910,8 +4923,76 @@ impl ParallelQueryExecutor {
             .collect()
     }
 
+    /// #788: merge the pending-op overlay into a materialised scan result.
+    /// The index scan walked the stale tree, so rows whose ids were touched
+    /// by a queued op are dropped and their current storage rows appended
+    /// (the plan re-verifies and re-orders every candidate).
+    fn overlay_scan_rows(
+        storage: &StorageEngine,
+        plan: &QueryPlan,
+        out: &mut Vec<(String, Pointer)>,
+    ) {
+        let Some(overlay) = plan.index_overlay.as_ref() else {
+            return;
+        };
+        // The live queue read under the caller's storage read lock: writes
+        // enqueue inside the shard write lock, so the touched set matches the
+        // storage rows the scan is about to read.
+        let Some(ids) = overlay.ids(&plan.collection) else {
+            return;
+        };
+        if ids.is_empty() {
+            return;
+        }
+        out.retain(|(id, _)| ids.binary_search(id).is_err());
+        for id in &ids {
+            if let Some(ptr) = storage.index.get(id) {
+                if !matches!(ptr, Pointer::Deleted { .. }) {
+                    out.push((id.clone(), ptr.clone()));
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn execute_single_scan(
+        &self,
+        storage: &StorageEngine,
+        indexes: &IndexManager,
+        plan: &QueryPlan,
+        scan: &ScanType,
+        limit: Option<usize>,
+        offset: Option<usize>,
+        apply_offset: bool,
+    ) -> Result<Vec<(String, Pointer)>> {
+        if plan.index_overlay.is_none()
+            || matches!(
+                scan,
+                ScanType::FullCollection | ScanType::SortedKeys { .. }
+            )
+        {
+            return self.execute_single_scan_raw(
+                storage, indexes, plan, scan, limit, offset, apply_offset,
+            );
+        }
+        // With the overlay the caller's limit/offset are applied after the
+        // merged candidates are re-verified and sorted, never inside the
+        // stale index walk.
+        let mut out = self.execute_single_scan_raw(
+            storage,
+            indexes,
+            plan,
+            scan,
+            None,
+            None,
+            false,
+        )?;
+        Self::overlay_scan_rows(storage, plan, &mut out);
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_single_scan_raw(
         &self,
         storage: &StorageEngine,
         indexes: &IndexManager,
@@ -5873,6 +5954,7 @@ mod tests {
             has_cursor_bounds: false,
             cursor_window: None,
             in_buckets: std::sync::Arc::new(std::sync::OnceLock::new()),
+            index_overlay: None,
             index_pending: None,
             index_hint: None,
             index_hint_required: false,
