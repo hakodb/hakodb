@@ -325,24 +325,26 @@ impl Column {
 }
 
 pub(crate) struct RowColumns {
-    slots: HashMap<Arc<str>, u32>,
+    slots: HashMap<Arc<str>, u32, fxhash::FxBuildHasher>,
     proofs: Vec<Proof>,
-    columns: HashMap<String, Column>,
+    /// Few columns (bounded by `MAX_FIELDS`) - a linear field-name scan is
+    /// cheaper than hashing the field name per row on hot paths.
+    columns: Vec<(String, Column)>,
     string_bytes: usize,
 }
 
 impl RowColumns {
     pub(crate) fn new() -> Self {
         Self {
-            slots: HashMap::new(),
+            slots: HashMap::with_hasher(fxhash::FxBuildHasher::default()),
             proofs: Vec::new(),
-            columns: HashMap::new(),
+            columns: Vec::new(),
             string_bytes: 0,
         }
     }
 
     fn invalidate_slot(&mut self, slot: usize) {
-        for column in self.columns.values_mut() {
+        for (_, column) in self.columns.iter_mut() {
             column.clear(slot);
         }
     }
@@ -368,7 +370,7 @@ impl RowColumns {
         }
         let slot = self.proofs.len();
         self.proofs.push(proof);
-        for column in self.columns.values_mut() {
+        for (_, column) in self.columns.iter_mut() {
             column.push_unset();
         }
         let key: Arc<str> = shared_id.cloned().unwrap_or_else(|| Arc::from(doc_id));
@@ -419,9 +421,10 @@ impl RowColumns {
         F: FnOnce() -> ExtractOutcome,
     {
         let slot = self.slot_for(doc_id, shared_id, ptr)?;
-        if let Some(column) = self.columns.get(field) {
-            match column.tag(slot) {
-                TAG_PRESENT => return column.get(slot),
+        let col_idx = self.columns.iter().position(|(n, _)| n == field);
+        if let Some(idx) = col_idx {
+            match self.columns[idx].1.tag(slot) {
+                TAG_PRESENT => return self.columns[idx].1.get(slot),
                 TAG_UNSUPPORTED => return None,
                 _ => {}
             }
@@ -429,21 +432,21 @@ impl RowColumns {
         match extract() {
             ExtractOutcome::Unreadable => None,
             ExtractOutcome::Unsupported => {
-                if let Some(column) = self.columns.get_mut(field) {
-                    column.mark_unsupported(slot);
+                if let Some(idx) = col_idx {
+                    self.columns[idx].1.mark_unsupported(slot);
                 }
                 None
             }
             ExtractOutcome::Value(value) => {
                 let budget = MAX_STRING_BYTES.saturating_sub(self.string_bytes);
-                if let Some(column) = self.columns.get_mut(field) {
-                    match column.set_value(slot, &value, budget) {
+                if let Some(idx) = col_idx {
+                    match self.columns[idx].1.set_value(slot, &value, budget) {
                         SetOutcome::Stored(appended) => {
                             self.string_bytes += appended;
                             Some(value)
                         }
                         SetOutcome::TypeMismatch | SetOutcome::Overflow => {
-                            column.mark_unsupported(slot);
+                            self.columns[idx].1.mark_unsupported(slot);
                             None
                         }
                     }
@@ -454,7 +457,7 @@ impl RowColumns {
                     match column.set_value(slot, &value, budget) {
                         SetOutcome::Stored(appended) => {
                             self.string_bytes += appended;
-                            self.columns.insert(field.to_string(), column);
+                            self.columns.push((field.to_string(), column));
                             Some(value)
                         }
                         _ => None,
@@ -479,8 +482,8 @@ impl RowColumns {
         self.proofs.capacity() * std::mem::size_of::<Proof>()
             + self
                 .columns
-                .values()
-                .map(Column::memory_bytes)
+                .iter()
+                .map(|(_, c)| c.memory_bytes())
                 .sum::<usize>()
             + self.slots.capacity() * (std::mem::size_of::<Arc<str>>() + 8)
     }
