@@ -657,10 +657,7 @@ impl Hako {
         &self,
         query: &crate::query::query::Query,
     ) -> Result<Vec<String>, HqlError> {
-        match self.matching_ids_from_index(query) {
-            Some(ids) => Ok(ids),
-            None => self.matching_ids(query),
-        }
+        Ok(self.resolve_mutation_ids(query, None)?)
     }
 
     /// The rows of one lowered statement.
