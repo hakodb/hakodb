@@ -464,21 +464,25 @@ where
             if range_is_empty(start, end) {
                 return Ok(true);
             }
-            let range_iter = index.get_map().range((start.clone(), end.clone()));
             if !pass.resolve && skip_in_scan == 0 {
+                let slices = index.get_map().range_slices((start.clone(), end.clone()));
                 if *reverse {
-                    'stream: for (key, ids) in range_iter.rev() {
-                        for doc_id in ids.iter().rev() {
-                            if !visit(Candidate { id: doc_id.as_ref(), ptr: None }, Some(key.as_bytes()), Some(doc_id))? {
-                                break 'stream;
+                    'stream: for chunk in slices.rev() {
+                        for (key, ids) in chunk.iter().rev() {
+                            for doc_id in ids.iter().rev() {
+                                if !visit(Candidate { id: doc_id.as_ref(), ptr: None }, Some(key.as_bytes()), Some(doc_id))? {
+                                    break 'stream;
+                                }
                             }
                         }
                     }
                 } else {
-                    'stream: for (key, ids) in range_iter {
-                        for doc_id in ids.iter() {
-                            if !visit(Candidate { id: doc_id.as_ref(), ptr: None }, Some(key.as_bytes()), Some(doc_id))? {
-                                break 'stream;
+                    'stream: for chunk in slices {
+                        for (key, ids) in chunk {
+                            for doc_id in ids.iter() {
+                                if !visit(Candidate { id: doc_id.as_ref(), ptr: None }, Some(key.as_bytes()), Some(doc_id))? {
+                                    break 'stream;
+                                }
                             }
                         }
                     }
@@ -509,34 +513,40 @@ where
                 }
             };
             if *reverse {
-                'scan: for (key, ids) in range_iter.rev() {
-                    let n = ids.len();
-                    let rem = if skipped < skip_in_scan {
-                        let rem = (skip_in_scan - skipped).min(n);
-                        skipped += rem;
-                        rem
-                    } else {
-                        0
-                    };
-                    for doc_id in ids[..n - rem].iter().rev() {
-                        if !push(key, doc_id)? {
-                            break 'scan;
+                let slices = index.get_map().range_slices((start.clone(), end.clone()));
+                'scan: for chunk in slices.rev() {
+                    for (key, ids) in chunk.iter().rev() {
+                        let n = ids.len();
+                        let rem = if skipped < skip_in_scan {
+                            let rem = (skip_in_scan - skipped).min(n);
+                            skipped += rem;
+                            rem
+                        } else {
+                            0
+                        };
+                        for doc_id in ids[..n - rem].iter().rev() {
+                            if !push(key, doc_id)? {
+                                break 'scan;
+                            }
                         }
                     }
                 }
             } else {
-                'scan: for (key, ids) in range_iter {
-                    let n = ids.len();
-                    let rem = if skipped < skip_in_scan {
-                        let rem = (skip_in_scan - skipped).min(n);
-                        skipped += rem;
-                        rem
-                    } else {
-                        0
-                    };
-                    for doc_id in ids[rem..].iter() {
-                        if !push(key, doc_id)? {
-                            break 'scan;
+                let slices = index.get_map().range_slices((start.clone(), end.clone()));
+                'scan: for chunk in slices {
+                    for (key, ids) in chunk {
+                        let n = ids.len();
+                        let rem = if skipped < skip_in_scan {
+                            let rem = (skip_in_scan - skipped).min(n);
+                            skipped += rem;
+                            rem
+                        } else {
+                            0
+                        };
+                        for doc_id in ids[rem..].iter() {
+                            if !push(key, doc_id)? {
+                                break 'scan;
+                            }
                         }
                     }
                 }
