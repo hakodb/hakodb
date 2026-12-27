@@ -328,38 +328,18 @@ impl<'a> QueryBuilder<'a> {
 
     // --- Terminal Execution Methods (Chained Mutations) ---
 
-    /// Delete all documents matching this query
+    /// Delete all documents matching this query (the legacy hard-delete
+    /// shape, now through the shared `delete_where_hard` path: admission
+    /// before the match resolution, #797).
     pub fn delete(self) -> Result<usize> {
-        let results = self.db.query(self.query.clone())?;
-        let count = results.len();
-        if count == 0 { return Ok(0); }
-
-        let mutations = results.into_iter()
-            .map(|(id, _)| crate::engine::BatchMutation::Delete {
-                collection: self.query.collection.clone(),
-                doc_id: id,
-            })
-            .collect();
-
-        self.db.write_batch(mutations)?;
-        Ok(count)
+        self.db.delete_where_hard(self.query)
     }
 
     /// Update all documents matching this query with the provided fields
+    /// through the shared `patch_where` path (#797): admission before the
+    /// match resolution, the same add-missing-field semantics as the
+    /// previous builder loop.
     pub fn patch(self, updates: Vec<(String, Value)>) -> Result<usize> {
-        let results = self.db.query(self.query.clone())?;
-        let count = results.len();
-        if count == 0 { return Ok(0); }
-
-        let mutations = results.into_iter()
-            .map(|(id, _)| crate::engine::BatchMutation::Patch {
-                collection: self.query.collection.clone(),
-                doc_id: id,
-                updates: updates.clone(),
-            })
-            .collect();
-
-        self.db.write_batch(mutations)?;
-        Ok(count)
+        self.db.patch_where(self.query, updates)
     }
 }

@@ -2962,6 +2962,17 @@ impl Hako {
         mutations: Vec<BatchMutation>,
     ) -> Result<Vec<String>> {
         let _guard = self.tx_lock.lock().unwrap();
+        // Shared pre-write admission (#797): the executor's gate is the
+        // backstop; this rejects before the conflict scan and WAL work.
+        if let Err(e) = self.admit_mutations(&mutations) {
+            self.record_audit(AuditEntry {
+                op: AccessOp::Batch,
+                collection: "<sharded>".into(),
+                doc_id: None,
+                ok: false,
+            });
+            return Err(e);
+        }
 
         for (key, expected) in reads {
             if self.current_version(&key) != expected {
@@ -2982,8 +2993,14 @@ impl Hako {
         }
 
         // Delegate to the now-unlocked internal logic
-        let res = self.write_batch_internal(mutations)?;
-        Ok(res)
+        let res = self.write_batch_internal(mutations);
+        self.record_audit(AuditEntry {
+            op: AccessOp::Batch,
+            collection: "<sharded>".into(),
+            doc_id: None,
+            ok: res.is_ok(),
+        });
+        res
     }
 
     /// Commit a list of mutations atomically: all succeed or none do.
@@ -2992,11 +3009,59 @@ impl Hako {
     /// here. Use [`IndexSchema`] with [`Self::ensure_indexes`]
     /// for a declarative boot schema.
     pub fn write_batch(&self, mutations: Vec<BatchMutation>) -> Result<Vec<String>> {
-        let res = self.write_batch_internal(mutations);
-
-        // 2. Async Audit
-        self.record_audit(AuditEntry { op: AccessOp::Batch, collection: "<sharded>".into(), doc_id: None, ok: res.is_ok() });
+        let res = match self.admit_mutations(&mutations) {
+            Ok(()) => self.write_batch_internal(mutations),
+            Err(e) => Err(e),
+        };
+        self.record_audit(AuditEntry {
+            op: AccessOp::Batch,
+            collection: "<sharded>".into(),
+            doc_id: None,
+            ok: res.is_ok(),
+        });
         res
+    }
+
+    /// Shared pre-write admission for one-operation producers (#797):
+    /// read-only + the generic Batch rule + the operation's own rule.
+    fn admit_write(&self, op: AccessOp, collection: &str, doc_id: Option<&str>) -> Result<()> {
+        if self.read_only.load(Ordering::Relaxed) {
+            self.record_audit(AuditEntry {
+                op,
+                collection: collection.into(),
+                doc_id: doc_id.map(Into::into),
+                ok: false,
+            });
+            return Err(HakoError::Corrupt("ReadOnly".into()));
+        }
+        if !self.allowed(collection, AccessOp::Batch) || !self.allowed(collection, op) {
+            return Err(self.deny(op, collection, doc_id));
+        }
+        Ok(())
+    }
+
+    /// Shared pre-write admission for batch producers (#797): read-only +
+    /// Batch + the per-mutation Put/Delete rule, checked before any match
+    /// resolution or side effect. `write_batch_internal` keeps its own
+    /// admission backstop untouched.
+    fn admit_mutations(&self, mutations: &[BatchMutation]) -> Result<()> {
+        if self.read_only.load(Ordering::Relaxed) {
+            return Err(HakoError::Corrupt("ReadOnly".into()));
+        }
+        for m in mutations {
+            let (collection, op) = match m {
+                BatchMutation::Put { collection, .. }
+                | BatchMutation::Patch { collection, .. } => (collection, AccessOp::Put),
+                BatchMutation::Delete { collection, .. }
+                | BatchMutation::SoftDelete { collection, .. } => {
+                    (collection, AccessOp::Delete)
+                }
+            };
+            if !self.allowed(collection, AccessOp::Batch) || !self.allowed(collection, op) {
+                return Err(HakoError::Corrupt("Security Denied".into()));
+            }
+        }
+        Ok(())
     }
 
     /// The admission gate every write path passes (#706): the read-only
@@ -3509,16 +3574,6 @@ impl Hako {
 
         WRITE_STATS.total_ns.fetch_add(t_total.elapsed().as_nanos() as u64, Ordering::Relaxed);
         
-        // 5. CONDITIONAL AUDIT (Zero overhead if disabled)
-        if self.config.enable_audit_log {
-            self.record_audit(AuditEntry { 
-                op: AccessOp::Batch, 
-                collection: "<sharded>".into(), 
-                doc_id: None, 
-                ok: true 
-            });
-        }
-
         gg_guard.disarm();
         Ok(assigned_ids)
     }
@@ -3665,19 +3720,15 @@ impl Hako {
         if src == dst {
             return Err(HakoError::Corrupt("relocate: src == dst".into()));
         }
-        if self.read_only.load(Ordering::Relaxed) {
-            return Err(HakoError::Corrupt("read-only".into()));
-        }
+        self.admit_write(AccessOp::Delete, src, None)?;
+        self.admit_write(AccessOp::Put, dst, None)?;
         for col in [src, dst] {
             if self.is_sync_withheld(col) || self.is_collection_local(col) {
                 return Err(HakoError::Corrupt(format!("relocate: excluded collection `{col}`")));
             }
         }
-        if !self.allowed(src, AccessOp::Delete) || !self.allowed(dst, AccessOp::Put) {
-            return Err(HakoError::Corrupt("Denied".into()));
-        }
         if !self.allowed(src, AccessOp::Get) {
-            return Err(HakoError::Corrupt("Denied".into()));
+            return Err(self.deny(AccessOp::Get, src, None));
         }
         let threshold = self.config.value_blob_threshold_bytes;
         let mut report = RelocateReport::default();
@@ -4194,33 +4245,54 @@ impl Hako {
     /// pays (every String field). Use whenever the caller already owns the
     /// doc (FFI take-handles, Tauri JSON builds, subdocument assembly).
     pub fn put_owned(&self, col: &str, id: &str, doc: HakoDoc) -> Result<String> {
+        self.admit_write(AccessOp::Put, col, Some(id))?;
         let res = self.write_batch(vec![BatchMutation::Put {
             collection: col.into(),
             doc_id: id.into(),
             doc,
-        }])?;
-        Ok(res.into_iter().next().unwrap_or_default())
+        }]);
+        self.record_audit(AuditEntry {
+            op: AccessOp::Put,
+            collection: col.into(),
+            doc_id: Some(id.into()),
+            ok: res.is_ok(),
+        });
+        Ok(res?.into_iter().next().unwrap_or_default())
     }
 
     /// Soft delete (#177): tombstone now, payload retained in
     /// `__hako_softdel` for the retention window, restoreable via
     /// [`Hako::restore`].
     pub fn delete(&self, col: &str, id: &str) -> Result<String> {
+        self.admit_write(AccessOp::Delete, col, Some(id))?;
         let res = self.write_batch(vec![BatchMutation::SoftDelete {
             collection: col.into(),
             doc_id: id.into(),
-        }])?;
-        Ok(res.into_iter().next().unwrap_or_default())
+        }]);
+        self.record_audit(AuditEntry {
+            op: AccessOp::Delete,
+            collection: col.into(),
+            doc_id: Some(id.into()),
+            ok: res.is_ok(),
+        });
+        Ok(res?.into_iter().next().unwrap_or_default())
     }
 
     /// Legacy hard delete: tombstone only, no retention record (the
     /// pre-#177 semantics; vacuum/drop/sync paths keep this shape).
     pub fn delete_force(&self, col: &str, id: &str) -> Result<String> {
+        self.admit_write(AccessOp::Delete, col, Some(id))?;
         let res = self.write_batch(vec![BatchMutation::Delete {
             collection: col.into(),
             doc_id: id.into(),
-        }])?;
-        Ok(res.into_iter().next().unwrap_or_default())
+        }]);
+        self.record_audit(AuditEntry {
+            op: AccessOp::Delete,
+            collection: col.into(),
+            doc_id: Some(id.into()),
+            ok: res.is_ok(),
+        });
+        Ok(res?.into_iter().next().unwrap_or_default())
     }
 
     /// The single shared gate for the local-only signal. Collection-level
@@ -4265,6 +4337,9 @@ impl Hako {
     /// delete path so the tombstone keeps a fresh timestamp and the
     /// collection version advances (handshake-stability rule).
     pub fn delete_local(&self, col: &str, id: &str) -> Result<String> {
+        // Admission before the local-only mark: a denied/read-only write
+        // must not leave a mark behind (#797).
+        self.admit_write(AccessOp::Delete, col, Some(id))?;
         self.local_only_keys.write().unwrap().insert(format!("{col}\0{id}"));
         self.persist_local_only();
         self.delete(col, id)
@@ -4322,9 +4397,7 @@ impl Hako {
     /// the emitted deletes; cross-instance drop is NOT atomic â€” drop on
     /// the writer first.
     pub fn drop_collection(&self, collection: &str) -> Result<DropReport> {
-        if self.read_only.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(HakoError::Corrupt("ReadOnly".into()));
-        }
+        self.admit_write(AccessOp::Delete, collection, None)?;
         if self.is_sync_excluded_effective(collection) {
             return Err(HakoError::Corrupt(format!(
                 "drop: `{collection}` is on the sync-excluded plane (system store)"
@@ -4480,9 +4553,8 @@ impl Hako {
     /// intact (or half-deleted). Drop the leftover name and retry.
     /// Returns the number of docs moved.
     pub fn rename_collection(&self, from: &str, to: &str) -> Result<u64> {
-        if self.read_only.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(HakoError::Corrupt("ReadOnly".into()));
-        }
+        self.admit_write(AccessOp::Delete, from, None)?;
+        self.admit_write(AccessOp::Put, to, None)?;
         let bad_name = |name: &str| {
             name.is_empty()
                 || name.starts_with('_')
@@ -4657,56 +4729,66 @@ impl Hako {
     /// Local-only mass delete ("reset this query scope, don't propagate"):
     /// marks every matched key first (single persist), then batch-deletes.
     pub fn delete_where_local(&self, query: crate::query::query::Query) -> Result<usize> {
-        let ids = match self.matching_ids_from_index(&query) {
-            Some(ids) => {
-                self.record_audit(AuditEntry {
-                    op: AccessOp::Query,
+        // Admission before the match resolution and local-only marks (#797).
+        self.admit_write(AccessOp::Delete, &query.collection, None)?;
+        let res = (|| -> Result<usize> {
+            let ids = self.resolve_mutation_ids(&query, None)?;
+            if ids.is_empty() { return Ok(0); }
+            let count = ids.len();
+            {
+                let mut marks = self.local_only_keys.write().unwrap();
+                for id in &ids {
+                    marks.insert(format!("{}\0{id}", query.collection));
+                }
+            }
+            self.persist_local_only();
+            let mutations = ids.into_iter()
+                .map(|id| BatchMutation::Delete {
                     collection: query.collection.clone(),
-                    doc_id: None,
-                    ok: true,
-                });
-                ids
-            }
-            None => self.query(query.clone())?.into_iter().map(|(id, _)| id).collect(),
-        };
-        if ids.is_empty() { return Ok(0); }
-        let count = ids.len();
-        {
-            let mut marks = self.local_only_keys.write().unwrap();
-            for id in &ids {
-                marks.insert(format!("{}\0{id}", query.collection));
-            }
-        }
-        self.persist_local_only();
-        let mutations = ids.into_iter()
-            .map(|id| BatchMutation::Delete {
-                collection: query.collection.clone(),
-                doc_id: id
-            })
-            .collect();
-        self.write_batch(mutations)?;
-        Ok(count)
+                    doc_id: id
+                })
+                .collect();
+            self.write_batch(mutations)?;
+            Ok(count)
+        })();
+        self.record_audit(AuditEntry {
+            op: AccessOp::Delete,
+            collection: query.collection.clone(),
+            doc_id: None,
+            ok: res.is_ok(),
+        });
+        res
     }
 
     /// Local-only batch delete by explicit ids (single mark persist +
     /// single batch â€” the CLI/SDK batch path).
     pub fn delete_ids_local(&self, col: &str, ids: &[String]) -> Result<usize> {
-        if ids.is_empty() { return Ok(0); }
-        {
-            let mut marks = self.local_only_keys.write().unwrap();
-            for id in ids {
-                marks.insert(format!("{col}\0{id}"));
+        self.admit_write(AccessOp::Delete, col, None)?;
+        let res = (|| -> Result<usize> {
+            if ids.is_empty() { return Ok(0); }
+            {
+                let mut marks = self.local_only_keys.write().unwrap();
+                for id in ids {
+                    marks.insert(format!("{col}\0{id}"));
+                }
             }
-        }
-        self.persist_local_only();
-        let mutations = ids.iter()
-            .map(|id| BatchMutation::Delete {
-                collection: col.to_string(),
-                doc_id: id.clone()
-            })
-            .collect();
-        self.write_batch(mutations)?;
-        Ok(ids.len())
+            self.persist_local_only();
+            let mutations = ids.iter()
+                .map(|id| BatchMutation::Delete {
+                    collection: col.to_string(),
+                    doc_id: id.clone()
+                })
+                .collect();
+            self.write_batch(mutations)?;
+            Ok(ids.len())
+        })();
+        self.record_audit(AuditEntry {
+            op: AccessOp::Delete,
+            collection: col.into(),
+            doc_id: None,
+            ok: res.is_ok(),
+        });
+        res
     }
 
     /// Best-effort durability for the marks. Lives in `__hako_system`,
@@ -6403,9 +6485,7 @@ impl Hako {
 
     /// Upsert individual fields. A patch on a missing id creates the document.
     pub fn patch(&self, col: &str, id: &str, updates: Vec<(String, Value)>) -> Result<String> {
-        if !self.allowed(col, AccessOp::Put) {
-            return Err(self.deny(AccessOp::Put, col, Some(id)));
-        }
+        self.admit_write(AccessOp::Put, col, Some(id))?;
 
         let data = self.write_batch(vec![BatchMutation::Patch {
             collection: col.to_string(),
@@ -6455,70 +6535,32 @@ impl Hako {
         doc_id: &str,
         fields: Vec<(String, Value)>,
     ) -> Result<UpsertOutcome> {
-        if conflict_field.contains('.') {
-            return Err(HakoError::InvalidInput(
-                "the conflict target must be a top-level field".into(),
-            ));
-        }
-        let conflict_value = fields
-            .iter()
-            .find(|(name, _)| name == conflict_field)
-            .map(|(_, value)| value.clone())
-            .ok_or_else(|| {
-                HakoError::InvalidInput(
-                    "the conflict target's field is not among the written fields".into(),
-                )
-            })?;
-
-        // The lookup: the documents whose conflict field holds the value.
-        // The index answers it in O(matches) - with the queued writes folded
-        // in, so the answer is exact even while the index worker is behind
-        // (#711). The scan remains the answer when the index cannot serve
-        // the field (or is still incomplete: the open-time recovery, a
-        // backfill).
-        let mut query = crate::query::query::Query::new(collection);
-        query = query.where_eq(conflict_field, conflict_value.clone());
-        let ids = match self.conflict_ids_from_index(collection, conflict_field, &conflict_value) {
-            Some(ids) => ids,
-            None => self.query(query)?.into_iter().map(|(id, _)| id).collect(),
+        self.admit_write(AccessOp::Put, collection, Some(doc_id))?;
+        // One row through the shared conflict resolver (#797): the same
+        // validation, overlay lookup, id/ambiguity errors and outcomes as
+        // `upsert_batch`.
+        let res = (|| -> Result<UpsertOutcome> {
+            let (mutations, mut outcomes) = self.resolve_upsert_batch(
+                collection,
+                conflict_field,
+                vec![(doc_id.to_string(), fields)],
+            )?;
+            if !mutations.is_empty() {
+                self.write_batch(mutations)?;
+            }
+            Ok(outcomes.remove(0))
+        })();
+        let audit_doc = match &res {
+            Ok(outcome) => outcome.doc_id.clone(),
+            Err(_) => doc_id.to_string(),
         };
-
-        match ids.as_slice() {
-            // The conflict: the matched document is updated, and its id is
-            // kept - the id in the call names the **inserted** document.
-            [matched] => {
-                self.patch(collection, matched, fields)?;
-                Ok(UpsertOutcome {
-                    doc_id: matched.clone(),
-                    inserted: false,
-                })
-            }
-            // No conflict: the document is inserted under its id.
-            [] => {
-                // The id must be free: the insert would otherwise
-                // **replace** the document that holds the id - a silent
-                // overwrite of a document the conflict target never named.
-                if self.exists(collection, doc_id)? {
-                    return Err(HakoError::QueryError(
-                        "the document's id already exists and the conflict target does not match".into(),
-                    ));
-                }
-                let mut doc = HakoDoc::default();
-                for (name, value) in &fields {
-                    doc.insert(name, value.clone());
-                }
-                self.put_owned(collection, doc_id, doc)?;
-                Ok(UpsertOutcome {
-                    doc_id: doc_id.to_string(),
-                    inserted: true,
-                })
-            }
-            // The conflict target does not identify a document: the
-            // collection needs a unique index on the field.
-            _ => Err(HakoError::QueryError(
-                "the conflict target matches more than one document - the collection needs a unique index on the field".into(),
-            )),
-        }
+        self.record_audit(AuditEntry {
+            op: AccessOp::Put,
+            collection: collection.into(),
+            doc_id: Some(audit_doc),
+            ok: res.is_ok(),
+        });
+        res
     }
 
     /// Upsert many documents, resolving every conflict target in one pass.
@@ -6558,11 +6600,25 @@ impl Hako {
         conflict_field: &str,
         rows: Vec<(String, Vec<(String, Value)>)>,
     ) -> Result<Vec<UpsertOutcome>> {
-        let (mutations, outcomes) =
-            self.resolve_upsert_batch(collection, conflict_field, rows)?;
-        // ONE atomic batch: every row lands or none does.
-        self.write_batch(mutations)?;
-        Ok(outcomes)
+        self.admit_write(
+            AccessOp::Put,
+            collection,
+            rows.first().map(|(id, _)| id.as_str()),
+        )?;
+        let res = (|| -> Result<Vec<UpsertOutcome>> {
+            let (mutations, outcomes) =
+                self.resolve_upsert_batch(collection, conflict_field, rows)?;
+            // ONE atomic batch: every row lands or none does.
+            self.write_batch(mutations)?;
+            Ok(outcomes)
+        })();
+        self.record_audit(AuditEntry {
+            op: AccessOp::Put,
+            collection: collection.into(),
+            doc_id: None,
+            ok: res.is_ok(),
+        });
+        res
     }
 
     /// The upsert batch's **resolution** - the mutations and the outcomes,
@@ -6826,48 +6882,48 @@ impl Hako {
         cancel: Option<&CancelToken>,
         hard: bool,
     ) -> Result<usize> {
-        // 1. Find the matches. Index-satisfied Eq/IN shapes skip document
-        // decoding; everything else keeps the generic scan path.
-        let ids = match self.matching_ids_from_index(&query) {
-            Some(ids) => {
-                self.record_audit(AuditEntry {
-                    op: AccessOp::Query,
-                    collection: query.collection.clone(),
-                    doc_id: None,
-                    ok: true,
-                });
-                ids
+        // Admission before match resolution (#797): a denied/read-only
+        // delete must not scan or audit a successful Query first.
+        self.admit_write(AccessOp::Delete, &query.collection, None)?;
+        let res = (|| -> Result<usize> {
+            // 1. Find the matches. Index-satisfied Eq/IN shapes skip document
+            // decoding; everything else keeps the generic scan path.
+            let ids = self.resolve_mutation_ids(&query, cancel)?;
+            if let Some(token) = cancel {
+                token.check()?;
             }
-            None => self.query_with_cancel(query.clone(), cancel)?
-                .into_iter().map(|(id, _)| id).collect(),
-        };
-        if let Some(token) = cancel {
-            token.check()?;
-        }
-        if ids.is_empty() { return Ok(0); }
+            if ids.is_empty() { return Ok(0); }
 
-        // 2. Map to delete mutations
-        let count = ids.len();
-        let mutations = ids.into_iter()
-            .map(|id| if hard {
-                BatchMutation::Delete {
-                    collection: query.collection.clone(),
-                    doc_id: id,
-                }
-            } else {
-                BatchMutation::SoftDelete {
-                    collection: query.collection.clone(),
-                    doc_id: id,
-                }
-            })
-            .collect();
+            // 2. Map to delete mutations
+            let count = ids.len();
+            let mutations = ids.into_iter()
+                .map(|id| if hard {
+                    BatchMutation::Delete {
+                        collection: query.collection.clone(),
+                        doc_id: id,
+                    }
+                } else {
+                    BatchMutation::SoftDelete {
+                        collection: query.collection.clone(),
+                        doc_id: id,
+                    }
+                })
+                .collect();
 
-        // 3. Execute batch; cancelled before commit means zero writes.
-        if let Some(token) = cancel {
-            token.check()?;
-        }
-        self.write_batch(mutations)?;
-        Ok(count)
+            // 3. Execute batch; cancelled before commit means zero writes.
+            if let Some(token) = cancel {
+                token.check()?;
+            }
+            self.write_batch(mutations)?;
+            Ok(count)
+        })();
+        self.record_audit(AuditEntry {
+            op: AccessOp::Delete,
+            collection: query.collection.clone(),
+            doc_id: None,
+            ok: res.is_ok(),
+        });
+        res
     }
 
     /// Hard-clear a collection without leaving tombstones or retention
@@ -6879,12 +6935,7 @@ impl Hako {
     /// `IndexManager::clear_collection` and definitions survive. Physical
     /// bytes are reclaimed by the shard's compaction.
     pub fn reset_collection(&self, collection: &str) -> Result<usize> {
-        if self.read_only.load(Ordering::Relaxed) {
-            return Err(HakoError::Corrupt("ReadOnly".into()));
-        }
-        if !self.allowed(collection, AccessOp::Batch) {
-            return Err(HakoError::Corrupt("Security Denied".into()));
-        }
+        self.admit_write(AccessOp::Batch, collection, None)?;
         let Some(shard_arc) = self.try_get_shard_on_disk(collection)? else {
             return Ok(0);
         };
@@ -6946,20 +6997,38 @@ impl Hako {
         Ok(removed_count)
     }
 
+    /// Shared pre-write candidate-id resolution (#797): the index lane when
+    /// it can answer the match set exhaustively, the overlay-aware query
+    /// path otherwise. The caller's admission check runs before this; the
+    /// query audit is recorded on either lane.
+    pub(crate) fn resolve_mutation_ids(
+        &self,
+        query: &crate::query::query::Query,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Vec<String>> {
+        match self.matching_ids_from_index(query) {
+            Some(ids) => {
+                self.record_audit(AuditEntry {
+                    op: AccessOp::Query,
+                    collection: query.collection.clone(),
+                    doc_id: None,
+                    ok: true,
+                });
+                Ok(ids)
+            }
+            None => Ok(self
+                .query_with_cancel(query.clone(), cancel)?
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect()),
+        }
+    }
+
     /// Index-only id collection for the common `field = ?` / `field IN [...]`
-    /// shapes shared by patch and mass-delete. Returns `None` for anything
-    /// requiring document decoding.
-    /// The ids a mutation's query matches - the index lane when it can
-    /// answer the match set **exhaustively**, the scan otherwise.
-    ///
-    /// The crate-internal form of the mutation path's resolution (#688: the
-    /// HQL's batch block resolves its own statements' queries, so the
-    /// block's one batch sees the same match set `patch_where` /
-    /// `delete_where` see).
-    ///
-    /// #788: returns `None` while the collection has queued index ops - the
-    /// postings may miss a queued row or hold its old key - so the callers
-    /// fall back to `query()` which reads the index with the pending overlay.
+    /// shapes shared by mutation resolution. Returns `None` for anything
+    /// requiring document decoding, or while the collection has queued
+    /// index ops (#788) - the callers fall back to `query()` which reads
+    /// the index with the pending overlay.
     pub(crate) fn matching_ids_from_index(
         &self,
         query: &crate::query::query::Query,
@@ -6970,8 +7039,8 @@ impl Hako {
         self.matching_ids_from_index_raw(query)
     }
 
-    /// The raw posting-list resolution, used by the conflict resolution
-    /// (#711) which folds the pending overlay itself.
+    /// The raw posting-list resolution (no pending-op check/overlay; the
+    /// caller handles those when it needs the overlay).
     fn matching_ids_from_index_raw(
         &self,
         query: &crate::query::query::Query,
@@ -6986,6 +7055,13 @@ impl Hako {
             // #675: a distinct query's match set is the de-duped set - the
             // index lane answers the raw matches, so the generic path runs.
             || !query.distinct.is_empty()
+            // #797: order/limit/offset need the query lane's row order and
+            // paging - the index lane's posting set is unordered, so fail
+            // closed to `query_with_cancel` instead of truncating a
+            // HashSet (a mutation could target the wrong page).
+            || !query.order_by.is_empty()
+            || query.limit.is_some()
+            || query.offset.is_some()
             || query.start_at.is_some()
             || query.start_after.is_some()
             || query.end_at.is_some()
@@ -7008,59 +7084,22 @@ impl Hako {
                 _ => return None,
             };
             let mut union: HashSet<Arc<str>> = HashSet::new();
-            // #745: the #701 probe closure is needed only when the field's
-            // key domain can bridge to another spelling. A String field with
-            // no Int/Float/Bool/Blob key has a one-spelling closure for every
-            // String value - skip the per-value closure (its claim lookup and
-            // Value clone) and encode straight into a reused buffer.
-            let plain_string_probes = indexes
-                .secondary
-                .get(&query.collection)
-                .and_then(|m| m.get(&filter.field))
-                .is_some_and(|sec| {
-                    !sec.has_int_key()
-                        && !sec.has_float_key()
-                        && !sec.has_bool_key()
-                        && !sec.has_blob_key()
-                });
+            let plain_string_probes = Self::plain_string_probes(
+                &indexes,
+                &query.collection,
+                &filter.field,
+            );
             let mut encoded: Vec<u8> = Vec::new();
             for value in values {
-                if plain_string_probes {
-                    if let Value::String(s) = &value {
-                        encoded.clear();
-                        crate::index::index_key::encode_str_scalar_into(s, &mut encoded);
-                        let ids = indexes.lookup_secondary(
-                            &query.collection,
-                            &filter.field,
-                            &encoded,
-                        )?;
-                        union.extend(ids);
-                        continue;
-                    }
-                }
-                // #701: the index's keys are **type-tagged** (an `Int(42)`
-                // and a `Float(42.0)` are different keys), but the compare
-                // joins the numeric types - so a bound that bridges to a
-                // type the index holds must probe every spelling the
-                // compare accepts (the planner's alternatives closure). And
-                // the index's flags must show the closure is **exhaustive**
-                // for this field (the planner's claim gate): otherwise the
-                // lookup answers a **partial** match set and its "no match"
-                // is a wrong answer - a missed update for a mutation, a
-                // **duplicate** for an upsert.
-                let alternatives = Self::index_probe_values(
+                Self::probe_index_value_into(
                     &indexes,
                     &query.collection,
                     &filter.field,
                     &value,
+                    plain_string_probes,
+                    &mut encoded,
+                    &mut union,
                 )?;
-                for alternative in &alternatives {
-                    let encoded = crate::index::index_key::encode_scalar(alternative);
-                    // An empty posting list is an answer - no document holds
-                    // the value.
-                    let ids = indexes.lookup_secondary(&query.collection, &filter.field, &encoded)?;
-                    union.extend(ids);
-                }
             }
             matched = Some(match matched {
                 None => union,
@@ -7068,13 +7107,73 @@ impl Hako {
             });
         }
         let mut ids: Vec<String> = matched?.into_iter().map(|id| id.to_string()).collect();
-        if let Some(skip) = query.offset {
-            ids = ids.into_iter().skip(skip).collect();
-        }
-        if let Some(limit) = query.limit {
-            ids.truncate(limit);
-        }
+        ids.sort_unstable();
         Some(ids)
+    }
+
+    /// #745: the #701 probe closure is needed only when the field's key
+    /// domain can bridge to another spelling. A String field with no
+    /// Int/Float/Bool/Blob key has a one-spelling closure for every String
+    /// value - skip the per-value closure (its claim lookup and Value
+    /// clone) and encode straight into a reused buffer.
+    fn plain_string_probes(
+        indexes: &crate::index::manager::IndexManager,
+        collection: &str,
+        field: &str,
+    ) -> bool {
+        indexes
+            .secondary
+            .get(collection)
+            .and_then(|m| m.get(field))
+            .is_some_and(|sec| {
+                !sec.has_int_key()
+                    && !sec.has_float_key()
+                    && !sec.has_bool_key()
+                    && !sec.has_blob_key()
+            })
+    }
+
+    /// Shared index probe for mutation/conflict resolution (#797): add the
+    /// posting ids of one value's exhaustive probe closure to `out`. `None`
+    /// when the index cannot answer the value exhaustively (no secondary
+    /// index, or the planner's claim gate refuses) - the caller falls back
+    /// to the scan.
+    fn probe_index_value_into(
+        indexes: &crate::index::manager::IndexManager,
+        collection: &str,
+        field: &str,
+        value: &Value,
+        plain_string_probes: bool,
+        encoded: &mut Vec<u8>,
+        out: &mut HashSet<Arc<str>>,
+    ) -> Option<()> {
+        if plain_string_probes {
+            if let Value::String(s) = value {
+                encoded.clear();
+                crate::index::index_key::encode_str_scalar_into(s, encoded);
+                let ids = indexes.lookup_secondary(collection, field, encoded)?;
+                out.extend(ids);
+                return Some(());
+            }
+        }
+        // #701: the index's keys are **type-tagged** (an `Int(42)` and a
+        // `Float(42.0)` are different keys), but the compare joins the
+        // numeric types - so a bound that bridges to a type the index
+        // holds must probe every spelling the compare accepts (the
+        // planner's alternatives closure). And the index's flags must show
+        // the closure is **exhaustive** for this field (the planner's claim
+        // gate): otherwise the lookup answers a **partial** match set and
+        // its "no match" is a wrong answer - a missed update for a
+        // mutation, a **duplicate** for an upsert.
+        let alternatives = Self::index_probe_values(indexes, collection, field, value)?;
+        for alternative in &alternatives {
+            let encoded = crate::index::index_key::encode_scalar(alternative);
+            // An empty posting list is an answer - no document holds the
+            // value.
+            let ids = indexes.lookup_secondary(collection, field, &encoded)?;
+            out.extend(ids);
+        }
+        Some(())
     }
 
     /// The index keys one filter value probes: the value itself, plus the
@@ -7220,7 +7319,7 @@ impl Hako {
         {
             return None;
         }
-        // The overlay is read FIRST (see conflict_ids_from_index): the
+        // The overlay is read FIRST (see pending_index_entries_for): the
         // worker applies an op to the index before dropping it from the
         // overlay, so this order never misses a queued write.
         let pending = self.pending_index_entries_for(collection)?;
@@ -7230,45 +7329,27 @@ impl Hako {
         // Candidate ids: every posting hit of every row value's probe
         // closure, plus the queued Put ids (an op not yet in the index):
         // the storage read below decides the value mapping.
-        let mut candidates: HashSet<String> = HashSet::new();
+        let mut candidates: HashSet<Arc<str>> = HashSet::new();
         {
             let indexes = self.indexes.read().unwrap();
-            let plain_string_probes = indexes
-                .secondary
-                .get(collection)
-                .and_then(|m| m.get(field))
-                .is_some_and(|sec| {
-                    !sec.has_int_key()
-                        && !sec.has_float_key()
-                        && !sec.has_bool_key()
-                        && !sec.has_blob_key()
-                });
+            let plain_string_probes = Self::plain_string_probes(&indexes, collection, field);
             let mut encoded: Vec<u8> = Vec::new();
             for value in values {
-                if plain_string_probes {
-                    if let Value::String(s) = value {
-                        encoded.clear();
-                        crate::index::index_key::encode_str_scalar_into(s, &mut encoded);
-                        let found = indexes.lookup_secondary(collection, field, &encoded)?;
-                        candidates.extend(found.iter().map(|id| id.to_string()));
-                        continue;
-                    }
-                }
-                // #701/#526/#561: the probe closure over the value's
-                // numeric alternatives, fail-closed on a non-exhaustive
-                // claim.
-                let alternatives = Self::index_probe_values(&indexes, collection, field, value)?;
-                for alternative in &alternatives {
-                    let encoded = crate::index::index_key::encode_scalar(alternative);
-                    let found = indexes.lookup_secondary(collection, field, &encoded)?;
-                    candidates.extend(found.iter().map(|id| id.to_string()));
-                }
+                Self::probe_index_value_into(
+                    &indexes,
+                    collection,
+                    field,
+                    value,
+                    plain_string_probes,
+                    &mut encoded,
+                    &mut candidates,
+                )?;
             }
         }
         for entries in &pending {
             for entry in entries.iter() {
                 if let IndexEntry::Put(put) = entry {
-                    candidates.insert(put.id.clone());
+                    candidates.insert(Arc::from(put.id.as_str()));
                 }
             }
         }
@@ -7317,7 +7398,7 @@ impl Hako {
                     &crate::query::filter::Operator::Eq,
                     &values[row],
                 ) {
-                    per_row[row].insert(id.clone());
+                    per_row[row].insert(id.as_ref().to_string());
                 }
             }
         }
@@ -7335,17 +7416,6 @@ impl Hako {
             .collect())
     }
 
-    /// The value the secondary index holds for `field` - the virtual fields
-    /// included ("id" resolves from the key, "_time" from the metadata), the
-    /// same rule the index's own insert/uninsert use.
-    fn indexed_field_value(doc: &HakoDoc, doc_id: &str, field: &str) -> Option<Value> {
-        match field {
-            "id" => Some(Value::String(doc_id.to_string())),
-            "_time" => Some(Value::Int(doc._time)),
-            _ => doc.get(field).cloned(),
-        }
-    }
-
     /// The ops the index worker has not applied yet, for one collection.
     /// `None` when the overlay cannot be read (a poisoned lock) - the
     /// caller must then fall back to the scan.
@@ -7359,88 +7429,6 @@ impl Hako {
                 .map(|queue| queue.iter().cloned().collect())
                 .unwrap_or_default(),
         )
-    }
-
-    /// The ids of the documents whose `field` holds `value` - the index's
-    /// answer with the queued writes folded in (#711).
-    ///
-    /// The index is updated asynchronously: a write that is still queued is
-    /// not in the index yet. The scan answers the question exactly but costs
-    /// O(collection) per call; the index answers it in O(matches) - but only
-    /// once the queued writes are in it. The overlay (the ops the worker has
-    /// not applied yet) bridges that gap: the answer stays **exact** without
-    /// waiting for the worker, so the conflict resolution cannot answer "no
-    /// match" for a document that exists - the duplicate insert of #704.
-    ///
-    /// `None` when the index cannot serve the field at all (no secondary
-    /// index for it, or the bound is not exhaustive) and when the index is
-    /// still incomplete for another reason (the open-time recovery, a
-    /// backfill - neither is an overlay entry). The caller scans then.
-    fn conflict_ids_from_index(
-        &self,
-        collection: &str,
-        field: &str,
-        value: &Value,
-    ) -> Option<Vec<String>> {
-        if !self.indexes_ready.load(Ordering::Acquire)
-            || self.backfill_inflight.load(Ordering::Acquire) != 0
-        {
-            return None;
-        }
-        // The overlay is read FIRST. The worker applies an op to the index
-        // and only THEN drops it from the overlay: a reader that read the
-        // index first and the overlay second could see the op in neither
-        // (the index read before the apply, the overlay read after the
-        // drop) - a stale answer. In this order the op is either in the
-        // overlay (and folded in) or in the index (and already there).
-        let pending = self.pending_index_entries_for(collection)?;
-        let mut query = crate::query::query::Query::new(collection);
-        query = query.where_eq(field, value.clone());
-        let ids = self.matching_ids_from_index_raw(&query)?;
-        if pending.is_empty() {
-            return Some(ids);
-        }
-        // The overlay: the last write for an id wins, exactly like the
-        // worker's own order (#619).
-        let mut matched: HashSet<String> = ids.into_iter().collect();
-        for entries in pending {
-            for entry in entries.iter() {
-                match entry {
-                    IndexEntry::Put(put) => {
-                        let holds = Self::indexed_field_value(&put.doc, &put.id, field)
-                            .is_some_and(|current| {
-                                crate::query::filter::compare_values(
-                                    &current,
-                                    &crate::query::filter::Operator::Eq,
-                                    value,
-                                )
-                            });
-                        if holds {
-                            matched.insert(put.id.clone());
-                        } else {
-                            // The queued write moved the document away from
-                            // the value: the index still lists it.
-                            matched.remove(&put.id);
-                        }
-                    }
-                    IndexEntry::Delete { id, doc } => {
-                        let holds = Self::indexed_field_value(doc, id, field).is_some_and(|current| {
-                            crate::query::filter::compare_values(
-                                &current,
-                                &crate::query::filter::Operator::Eq,
-                                value,
-                            )
-                        });
-                        if holds {
-                            // The queued delete takes the document out of
-                            // the match set; the index still lists it.
-                            matched.remove(id);
-                        }
-                    }
-                }
-            }
-        }
-        Some(matched.into_iter().collect())
     }
 
     pub fn patch_where(&self, query: crate::query::query::Query, updates: Vec<(String, Value)>) -> Result<usize> {
@@ -7467,38 +7455,36 @@ impl Hako {
         updates: Vec<(String, Value)>,
         cancel: Option<&CancelToken>,
     ) -> Result<usize> {
-        let ids = match self.matching_ids_from_index(&query) {
-            Some(ids) => {
-                self.record_audit(AuditEntry {
-                    op: AccessOp::Query,
-                    collection: query.collection.clone(),
-                    doc_id: None,
-                    ok: true,
-                });
-                ids
+        self.admit_write(AccessOp::Put, &query.collection, None)?;
+        let res = (|| -> Result<usize> {
+            let ids = self.resolve_mutation_ids(&query, cancel)?;
+            if let Some(token) = cancel {
+                token.check()?;
             }
-            None => self.query_with_cancel(query.clone(), cancel)?
-                .into_iter().map(|(id, _)| id).collect(),
-        };
-        if let Some(token) = cancel {
-            token.check()?;
-        }
-        if ids.is_empty() { return Ok(0); }
+            if ids.is_empty() { return Ok(0); }
 
-        let count = ids.len();
-        let mutations = ids.into_iter()
-            .map(|id| BatchMutation::Patch {
-                collection: query.collection.clone(),
-                doc_id: id,
-                updates: updates.clone(),
-            })
-            .collect();
+            let count = ids.len();
+            let mutations = ids.into_iter()
+                .map(|id| BatchMutation::Patch {
+                    collection: query.collection.clone(),
+                    doc_id: id,
+                    updates: updates.clone(),
+                })
+                .collect();
 
-        if let Some(token) = cancel {
-            token.check()?;
-        }
-        self.write_batch(mutations)?;
-        Ok(count)
+            if let Some(token) = cancel {
+                token.check()?;
+            }
+            self.write_batch(mutations)?;
+            Ok(count)
+        })();
+        self.record_audit(AuditEntry {
+            op: AccessOp::Put,
+            collection: query.collection.clone(),
+            doc_id: None,
+            ok: res.is_ok(),
+        });
+        res
     }
 
     pub fn get_stats(&self) -> HashMap<String, usize> {
@@ -14868,6 +14854,25 @@ mod upsert_overlay_tests {
     /// out and the doc that moved in comes in - the duplicate insert of
     /// #704 stays impossible, and the index lane is still the answer (the
     /// queue is not a reason to scan the collection).
+    /// The single-value view of the shared batch conflict resolver (#727,
+    /// #797): the same overlay fold and storage verification as
+    /// `resolve_upsert_batch`.
+    fn conflict_ids_for_value(
+        db: &Hako,
+        col: &str,
+        field: &str,
+        value: &Value,
+    ) -> Option<Vec<String>> {
+        let values = [value.clone()];
+        let mut by_class: HashMap<u64, Vec<usize>> = HashMap::new();
+        by_class.insert(
+            crate::query::filter::equality_class_hash(value),
+            vec![0],
+        );
+        db.conflict_ids_for_values_from_index(col, field, &values, &by_class)
+            .map(|mut rows| rows.pop().unwrap_or_default())
+    }
+
     #[test]
     fn the_conflict_resolution_sees_the_queued_writes() {
         let dir = std::env::temp_dir().join(format!("hakodb-overlay-{}", std::process::id()));
@@ -14882,12 +14887,21 @@ mod upsert_overlay_tests {
 
         // The index holds doc-1 under V1.
         assert_eq!(
-            db.conflict_ids_from_index("c", "key", &Value::String("V1".into())),
+            conflict_ids_for_value(&db, "c", "key", &Value::String("V1".into())),
             Some(vec!["doc-1".to_string()])
         );
 
-        // A queued write: doc-1's key moved from V1 to V2. The index op is
-        // NOT applied (the worker never sees it) - the overlay must.
+        // A queued write: storage moved doc-1 to V2, the index op is NOT
+        // applied (the worker never sees it) - the overlay must add it as
+        // a candidate and the storage verification decides the value.
+        {
+            let shard = db.get_shard("c").expect("shard");
+            let mut g = shard.write().unwrap();
+            g.update_index_entry(
+                "doc-1".to_string(),
+                Some(Pointer::Inlined(Arc::new(doc_with_key("V2").encode()))),
+            );
+        }
         {
             let mut map = db.pending_index_entries.write().unwrap();
             map.entry("c".to_string())
@@ -14899,15 +14913,15 @@ mod upsert_overlay_tests {
                 })]));
         }
         // The old value: the queued write moved the doc away - the index
-        // still lists it, the overlay takes it out.
+        // still lists it, the overlay/storage takes it out.
         assert_eq!(
-            db.conflict_ids_from_index("c", "key", &Value::String("V1".into())),
+            conflict_ids_for_value(&db, "c", "key", &Value::String("V1".into())),
             Some(Vec::new())
         );
         // The new value: the queued write is not in the index yet - the
         // overlay puts it in.
         assert_eq!(
-            db.conflict_ids_from_index("c", "key", &Value::String("V2".into())),
+            conflict_ids_for_value(&db, "c", "key", &Value::String("V2".into())),
             Some(vec!["doc-1".to_string()])
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -14960,8 +14974,7 @@ mod upsert_overlay_tests {
     }
 
     fn index_ids(db: &Hako, col: &str, field: &str, value: &Value) -> Vec<String> {
-        let mut ids = db
-            .conflict_ids_from_index(col, field, value)
+        let mut ids = conflict_ids_for_value(db, col, field, value)
             .expect("the index lane");
         ids.sort();
         ids

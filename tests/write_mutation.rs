@@ -29,6 +29,8 @@ mod transaction_patch_readset;
 mod unindexed_eq_mutation;
 #[path = "suites/write_mutation/write_path.rs"]
 mod write_path;
+#[path = "suites/write_mutation/write_choke.rs"]
+mod write_choke;
 
 
 #[path = "suites/write_mutation/concurrent_put_read.rs"]
