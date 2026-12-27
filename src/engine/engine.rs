@@ -20,6 +20,7 @@ use crate::index::service::IndexingService;
 use crate::index::storage::index_storage::IndexStorage;
 use crate::index::traverse::{TraverseSpec, MAX_TRAVERSE_DEPTH_CAP};
 use crate::query::executor::executor::{ParallelQueryExecutor, MAX_GROUP_COUNT};
+use crate::query::executor::scan::{apply_cursor_window, cmp_ordered_rows, slice_page};
 use crate::query::join::{Join, JoinRow};
 use crate::query::plan_cache::PlanCache;
 use crate::query::query::{AggregateOp, Query};
@@ -5946,54 +5947,23 @@ impl Hako {
                 .and_then(|shard| shard.read().unwrap().blob_manager.clone());
             if !plan.order_by.is_empty() {
                 results.sort_by(|(id_a, doc_a), (id_b, doc_b)| {
-                    for order in &plan.order_by {
-                        let cmp = match order.field.as_str() {
-                            "id" => id_a.cmp(id_b),
-                            "_time" => doc_a._time.cmp(&doc_b._time),
-                            _ => {
-                                // #496: a dotted ORDER BY names a NESTED value.
-                                // The flat lookup found nothing, every row
-                                // compared equal and the page kept the walk
-                                // order - the decoded path reads the path.
-                                crate::query::executor::worker::cmp_sort_keys(
-                                    doc_a.get_path(&order.field),
-                                    doc_b.get_path(&order.field),
-                                    sort_blobs.as_deref(),
-                                )
-                            }
-                        };
-                        if cmp != std::cmp::Ordering::Equal {
-                            return if order.ascending { cmp } else { cmp.reverse() };
-                        }
-                    }
-                    std::cmp::Ordering::Equal
-                });
-            }
-            if let Some(window) = &plan.cursor_window {
-                // #486: the cursor window over the ORDER BY key space. The
-                // traverse path never walks the index scan the planner baked
-                // the bounds into, so the window is applied here - after the
-                // sort, before the offset/limit.
-                window.apply(&plan.order_by, &mut results, |field, id, doc| match field {
-                    "id" => Value::String(id.clone()),
-                    "_time" => Value::Int(doc._time),
-                    // #496: the window lives in the ORDER BY key space, so
-                    // it reads the ORDER BY value the same way the sort
-                    // does - a dotted path names a nested value.
-                    _ => crate::query::executor::worker::resolve_sort_key(
-                        doc.get_path(field).cloned().unwrap_or(Value::Null),
+                    cmp_ordered_rows(
+                        id_a,
+                        doc_a,
+                        id_b,
+                        doc_b,
+                        &plan.order_by,
                         sort_blobs.as_deref(),
-                    ),
+                    )
                 });
             }
+            // #486: the cursor window over the ORDER BY key space. The
+            // traverse path never walks the index scan the planner baked
+            // the bounds into, so the window is applied here - before the
+            // offset/limit.
+            apply_cursor_window(&mut results, plan, sort_blobs.as_deref());
         }
-        let offset = plan.offset.unwrap_or(0);
-        if offset > 0 {
-            results = results.into_iter().skip(offset).collect();
-        }
-        if let Some(limit) = plan.limit {
-            results.truncate(limit);
-        }
+        slice_page(&mut results, plan.offset.unwrap_or(0), plan.limit);
         Ok(results)
     }
 

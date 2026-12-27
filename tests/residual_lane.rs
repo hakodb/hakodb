@@ -21,6 +21,8 @@ mod residual_parallel;
 mod residual_raw_json;
 #[path = "suites/residual_lane/residual_scan_budget.rs"]
 mod residual_scan_budget;
+#[path = "suites/residual_lane/scan_path_parity.rs"]
+mod scan_path_parity;
 #[path = "suites/residual_lane/topn_parity.rs"]
 mod topn_parity;
 
