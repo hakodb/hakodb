@@ -6536,19 +6536,90 @@ impl Hako {
         fields: Vec<(String, Value)>,
     ) -> Result<UpsertOutcome> {
         self.admit_write(AccessOp::Put, collection, Some(doc_id))?;
-        // One row through the shared conflict resolver (#797): the same
-        // validation, overlay lookup, id/ambiguity errors and outcomes as
-        // `upsert_batch`.
+        // #808: direct single-row path - one conflict probe (index lane with
+        // the #711 overlay, scan lane otherwise) and one write, without
+        // building the batch resolver's row vectors. Same validation, rules,
+        // error messages and outcomes as `resolve_upsert_batch`, which stays
+        // the fallback for the shapes this path declines (a conflict value
+        // the index lane cannot answer exhaustively, virtual fields, etc.).
         let res = (|| -> Result<UpsertOutcome> {
-            let (mutations, mut outcomes) = self.resolve_upsert_batch(
-                collection,
-                conflict_field,
-                vec![(doc_id.to_string(), fields)],
-            )?;
-            if !mutations.is_empty() {
-                self.write_batch(mutations)?;
+            if conflict_field.contains('.') {
+                return Err(HakoError::InvalidInput(
+                    "the conflict target must be a top-level field".into(),
+                ));
             }
-            Ok(outcomes.remove(0))
+            let conflict_value = fields
+                .iter()
+                .find(|(name, _)| name == conflict_field)
+                .map(|(_, value)| value.clone())
+                .ok_or_else(|| {
+                    HakoError::InvalidInput(format!(
+                        "the conflict target's field is not among the written fields (row {doc_id})"
+                    ))
+                })?;
+            let ids = match self.conflict_ids_from_index(collection, conflict_field, &conflict_value) {
+                Some(ids) => ids,
+                None => {
+                    // Same resolution query the batch resolver builds.
+                    let query = crate::query::query::Query::new(collection).where_filter(
+                        conflict_field,
+                        crate::query::filter::Operator::In,
+                        Value::Array(vec![conflict_value.clone()]),
+                    );
+                    let matched = self.query(query)?;
+                    let mut ids = Vec::with_capacity(matched.len());
+                    for (id, doc) in matched {
+                        if crate::query::filter::compare_values(
+                            doc.get(conflict_field).unwrap_or(&Value::Null),
+                            &crate::query::filter::Operator::Eq,
+                            &conflict_value,
+                        ) {
+                            ids.push(id);
+                        }
+                    }
+                    ids
+                }
+            };
+            let outcome = match ids.as_slice() {
+                [matched] => {
+                    let outcome = UpsertOutcome {
+                        doc_id: matched.clone(),
+                        inserted: false,
+                    };
+                    self.write_batch(vec![BatchMutation::Patch {
+                        collection: collection.to_string(),
+                        doc_id: matched.clone(),
+                        updates: fields,
+                    }])?;
+                    outcome
+                }
+                [] => {
+                    if self.exists(collection, doc_id)? {
+                        return Err(HakoError::QueryError(
+                            "the document's id already exists and the conflict target does not match".into(),
+                        ));
+                    }
+                    let mut doc = HakoDoc::default();
+                    for (name, value) in &fields {
+                        doc.insert(name, value.clone());
+                    }
+                    self.write_batch(vec![BatchMutation::Put {
+                        collection: collection.to_string(),
+                        doc_id: doc_id.to_string(),
+                        doc,
+                    }])?;
+                    UpsertOutcome {
+                        doc_id: doc_id.to_string(),
+                        inserted: true,
+                    }
+                }
+                _ => {
+                    return Err(HakoError::QueryError(
+                        "the conflict target matches more than one document - the collection needs a unique index on the field".into(),
+                    ));
+                }
+            };
+            Ok(outcome)
         })();
         let audit_doc = match &res {
             Ok(outcome) => outcome.doc_id.clone(),
@@ -7055,13 +7126,14 @@ impl Hako {
             // #675: a distinct query's match set is the de-duped set - the
             // index lane answers the raw matches, so the generic path runs.
             || !query.distinct.is_empty()
-            // #797: order/limit/offset need the query lane's row order and
-            // paging - the index lane's posting set is unordered, so fail
-            // closed to `query_with_cancel` instead of truncating a
-            // HashSet (a mutation could target the wrong page).
+            // #797/#808: WITH an ORDER BY or cursor bounds the query lane's
+            // row order and paging decide the page - the index posting set is
+            // unordered, so fail closed to `query_with_cancel` instead of
+            // truncating a HashSet (a mutation could target the wrong page).
+            // limit/offset WITHOUT order_by need no sort key: the index lane
+            // defines the row order as ascending document id (below) and
+            // pages over that sorted match set.
             || !query.order_by.is_empty()
-            || query.limit.is_some()
-            || query.offset.is_some()
             || query.start_at.is_some()
             || query.start_after.is_some()
             || query.end_at.is_some()
@@ -7108,6 +7180,18 @@ impl Hako {
         }
         let mut ids: Vec<String> = matched?.into_iter().map(|id| id.to_string()).collect();
         ids.sort_unstable();
+        // #808: the index lane's defined order for an unordered page is
+        // ascending document id. Apply the page over the matched set after
+        // sorting (the ordered case failed closed above).
+        if let Some(skip) = query.offset {
+            if skip >= ids.len() {
+                return Some(Vec::new());
+            }
+            ids.drain(..skip);
+        }
+        if let Some(limit) = query.limit {
+            ids.truncate(limit);
+        }
         Some(ids)
     }
 
@@ -7298,6 +7382,93 @@ impl Hako {
                 }
             }
         }
+    }
+
+    /// The value the secondary index holds for `field` - the virtual fields
+    /// included ("id" resolves from the key, "_time" from the metadata), the
+    /// same rule the index's own insert/uninsert use.
+    fn indexed_field_value(doc: &HakoDoc, doc_id: &str, field: &str) -> Option<Value> {
+        match field {
+            "id" => Some(Value::String(doc_id.to_string())),
+            "_time" => Some(Value::Int(doc._time)),
+            _ => doc.get(field).cloned(),
+        }
+    }
+
+    /// Single-value conflict lookup over the index lane (#711/#808): the
+    /// posting probe with the #711 queued-write overlay folded in. Returns
+    /// `None` when the index cannot answer exhaustively - the caller scans.
+    fn conflict_ids_from_index(
+        &self,
+        collection: &str,
+        field: &str,
+        value: &Value,
+    ) -> Option<Vec<String>> {
+        if !self.indexes_ready.load(Ordering::Acquire)
+            || self.backfill_inflight.load(Ordering::Acquire) != 0
+        {
+            return None;
+        }
+        // The overlay is read FIRST: the worker applies an op to the index
+        // and only THEN drops it from the overlay. In this order the op is
+        // either in the overlay (and folded in) or in the index.
+        let pending = self.pending_index_entries_for(collection)?;
+        if !self.allowed(collection, AccessOp::Query) {
+            return None;
+        }
+        let mut query = crate::query::query::Query::new(collection);
+        query = query.where_eq(field, value.clone());
+        let ids = self.matching_ids_from_index_raw(&query)?;
+        let ids: Vec<String> = if pending.is_empty() {
+            ids
+        } else {
+            // The overlay: the last write for an id wins (#619).
+            let mut matched: HashSet<String> = ids.into_iter().collect();
+            for entries in pending {
+                for entry in entries.iter() {
+                    match entry {
+                        IndexEntry::Put(put) => {
+                            let holds = Self::indexed_field_value(&put.doc, &put.id, field)
+                                .is_some_and(|current| {
+                                    crate::query::filter::compare_values(
+                                        &current,
+                                        &crate::query::filter::Operator::Eq,
+                                        value,
+                                    )
+                                });
+                            if holds {
+                                matched.insert(put.id.clone());
+                            } else {
+                                matched.remove(&put.id);
+                            }
+                        }
+                        IndexEntry::Delete { id, doc } => {
+                            let holds = Self::indexed_field_value(doc, id, field).is_some_and(
+                                |current| {
+                                    crate::query::filter::compare_values(
+                                        &current,
+                                        &crate::query::filter::Operator::Eq,
+                                        value,
+                                    )
+                                },
+                            );
+                            if holds {
+                                matched.remove(id);
+                            }
+                        }
+                    }
+                }
+            }
+            matched.into_iter().collect()
+        };
+        // The index lane's read is audited like the scan path's (#797).
+        self.record_audit(AuditEntry {
+            op: AccessOp::Query,
+            collection: collection.into(),
+            doc_id: None,
+            ok: true,
+        });
+        Some(ids)
     }
 
     /// #727: the per-row conflict ids over the index lane - one posting-list
