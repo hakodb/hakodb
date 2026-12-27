@@ -799,6 +799,15 @@ impl SecondaryIndex {
         }
     }
 
+    /// Borrowed sorted posting ids of one exact key (#808 follow-up) - the
+    /// mutation/conflict probe reads the posting slice without cloning a Vec.
+    /// `None` when the key is absent.
+    pub fn exact_posting(&self, key: &[u8]) -> Option<&[Arc<str>]> {
+        self.map
+            .get(&IndexKey::from_bytes(key))
+            .map(|ids| &ids[..])
+    }
+
     pub fn range_scan(&self, start: &[u8], end: &[u8]) -> Vec<Arc<str>> {
         self.map
             .range((

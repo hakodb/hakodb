@@ -2965,12 +2965,7 @@ impl Hako {
         // Shared pre-write admission (#797): the executor's gate is the
         // backstop; this rejects before the conflict scan and WAL work.
         if let Err(e) = self.admit_mutations(&mutations) {
-            self.record_audit(AuditEntry {
-                op: AccessOp::Batch,
-                collection: "<sharded>".into(),
-                doc_id: None,
-                ok: false,
-            });
+            self.record_audit(AccessOp::Batch, "<sharded>", None, false);
             return Err(e);
         }
 
@@ -2994,12 +2989,7 @@ impl Hako {
 
         // Delegate to the now-unlocked internal logic
         let res = self.write_batch_internal(mutations);
-        self.record_audit(AuditEntry {
-            op: AccessOp::Batch,
-            collection: "<sharded>".into(),
-            doc_id: None,
-            ok: res.is_ok(),
-        });
+        self.record_audit(AccessOp::Batch, "<sharded>", None, res.is_ok());
         res
     }
 
@@ -3009,16 +2999,20 @@ impl Hako {
     /// here. Use [`IndexSchema`] with [`Self::ensure_indexes`]
     /// for a declarative boot schema.
     pub fn write_batch(&self, mutations: Vec<BatchMutation>) -> Result<Vec<String>> {
-        let res = match self.admit_mutations(&mutations) {
-            Ok(()) => self.write_batch_internal(mutations),
-            Err(e) => Err(e),
-        };
-        self.record_audit(AuditEntry {
-            op: AccessOp::Batch,
-            collection: "<sharded>".into(),
-            doc_id: None,
-            ok: res.is_ok(),
-        });
+        if let Err(e) = self.admit_mutations(&mutations) {
+            self.record_audit(AccessOp::Batch, "<sharded>", None, false);
+            return Err(e);
+        }
+        self.write_batch_admitted(mutations)
+    }
+
+    /// One atomic batch from an internal producer that already passed
+    /// [`Self::admit_write`] for every mutation's collection and op (#808
+    /// follow-up): skips the per-mutation `admit_mutations` re-check;
+    /// `write_batch_internal` keeps the read-only + Batch admission backstop.
+    fn write_batch_admitted(&self, mutations: Vec<BatchMutation>) -> Result<Vec<String>> {
+        let res = self.write_batch_internal(mutations);
+        self.record_audit(AccessOp::Batch, "<sharded>", None, res.is_ok());
         res
     }
 
@@ -3026,12 +3020,7 @@ impl Hako {
     /// read-only + the generic Batch rule + the operation's own rule.
     fn admit_write(&self, op: AccessOp, collection: &str, doc_id: Option<&str>) -> Result<()> {
         if self.read_only.load(Ordering::Relaxed) {
-            self.record_audit(AuditEntry {
-                op,
-                collection: collection.into(),
-                doc_id: doc_id.map(Into::into),
-                ok: false,
-            });
+            self.record_audit(op, collection, doc_id, false);
             return Err(HakoError::Corrupt("ReadOnly".into()));
         }
         if !self.allowed(collection, AccessOp::Batch) || !self.allowed(collection, op) {
@@ -3838,12 +3827,7 @@ impl Hako {
                 });
             }
             if self.config.enable_audit_log {
-                self.record_audit(AuditEntry {
-                    op: AccessOp::Put,
-                    collection: dst.into(),
-                    doc_id: Some(id.clone()),
-                    ok: true,
-                });
+                self.record_audit(AccessOp::Put, dst, Some(id.as_str()), true);
             }
             self.notify_watchers(
                 dst,
@@ -4008,12 +3992,7 @@ impl Hako {
 
         // AUDIT SUCCESS
         if self.config.enable_audit_log {
-            self.record_audit(AuditEntry {
-                op: AccessOp::Get,
-                collection: collection.into(),
-                doc_id: Some(doc_id.into()),
-                ok: true,
-            });
+            self.record_audit(AccessOp::Get, collection, Some(doc_id), true);
         }
         
         if let Some(mut doc) = res {
@@ -4059,12 +4038,7 @@ impl Hako {
         let res = storage.get_shared(doc_id)?.and_then(crate::document::hako_doc::DocView::new);
 
         if self.config.enable_audit_log {
-            self.record_audit(AuditEntry {
-                op: AccessOp::Get,
-                collection: collection.into(),
-                doc_id: Some(doc_id.into()),
-                ok: true,
-            });
+            self.record_audit(AccessOp::Get, collection, Some(doc_id), true);
         }
 
         Ok(res)
@@ -4092,12 +4066,7 @@ impl Hako {
             .is_some_and(|b| crate::document::hako_doc::DocView::new(b).is_some());
 
         if self.config.enable_audit_log {
-            self.record_audit(AuditEntry {
-                op: AccessOp::Get,
-                collection: collection.into(),
-                doc_id: Some(doc_id.into()),
-                ok: true,
-            });
+            self.record_audit(AccessOp::Get, collection, Some(doc_id), true);
         }
 
         Ok(found)
@@ -4184,12 +4153,7 @@ impl Hako {
             return Ok(None);
         };
         if self.config.enable_audit_log {
-            self.record_audit(AuditEntry {
-                op: AccessOp::Get,
-                collection: collection.into(),
-                doc_id: Some(doc_id.into()),
-                ok: true,
-            });
+            self.record_audit(AccessOp::Get, collection, Some(doc_id), true);
         }
         let Some(view) = crate::document::hako_doc::DocView::new(bytes) else {
             return Ok(None);
@@ -4246,17 +4210,12 @@ impl Hako {
     /// doc (FFI take-handles, Tauri JSON builds, subdocument assembly).
     pub fn put_owned(&self, col: &str, id: &str, doc: HakoDoc) -> Result<String> {
         self.admit_write(AccessOp::Put, col, Some(id))?;
-        let res = self.write_batch(vec![BatchMutation::Put {
+        let res = self.write_batch_admitted(vec![BatchMutation::Put {
             collection: col.into(),
             doc_id: id.into(),
             doc,
         }]);
-        self.record_audit(AuditEntry {
-            op: AccessOp::Put,
-            collection: col.into(),
-            doc_id: Some(id.into()),
-            ok: res.is_ok(),
-        });
+        self.record_audit(AccessOp::Put, col, Some(id), res.is_ok());
         Ok(res?.into_iter().next().unwrap_or_default())
     }
 
@@ -4265,16 +4224,11 @@ impl Hako {
     /// [`Hako::restore`].
     pub fn delete(&self, col: &str, id: &str) -> Result<String> {
         self.admit_write(AccessOp::Delete, col, Some(id))?;
-        let res = self.write_batch(vec![BatchMutation::SoftDelete {
+        let res = self.write_batch_admitted(vec![BatchMutation::SoftDelete {
             collection: col.into(),
             doc_id: id.into(),
         }]);
-        self.record_audit(AuditEntry {
-            op: AccessOp::Delete,
-            collection: col.into(),
-            doc_id: Some(id.into()),
-            ok: res.is_ok(),
-        });
+        self.record_audit(AccessOp::Delete, col, Some(id), res.is_ok());
         Ok(res?.into_iter().next().unwrap_or_default())
     }
 
@@ -4282,16 +4236,11 @@ impl Hako {
     /// pre-#177 semantics; vacuum/drop/sync paths keep this shape).
     pub fn delete_force(&self, col: &str, id: &str) -> Result<String> {
         self.admit_write(AccessOp::Delete, col, Some(id))?;
-        let res = self.write_batch(vec![BatchMutation::Delete {
+        let res = self.write_batch_admitted(vec![BatchMutation::Delete {
             collection: col.into(),
             doc_id: id.into(),
         }]);
-        self.record_audit(AuditEntry {
-            op: AccessOp::Delete,
-            collection: col.into(),
-            doc_id: Some(id.into()),
-            ok: res.is_ok(),
-        });
+        self.record_audit(AccessOp::Delete, col, Some(id), res.is_ok());
         Ok(res?.into_iter().next().unwrap_or_default())
     }
 
@@ -4447,7 +4396,7 @@ impl Hako {
                     doc_id: id.clone(),
                 })
                 .collect();
-            self.write_batch(mutations)?;
+            self.write_batch_admitted(mutations)?;
         }
 
         // 2. Evict from the shard map (memory first â€” the reverse order
@@ -4520,12 +4469,7 @@ impl Hako {
         std::fs::remove_dir_all(&dir)
             .map_err(|e| HakoError::Io(std::io::Error::new(e.kind(), format!("drop `{collection}`: {e}"))))?;
 
-        self.record_audit(AuditEntry {
-            op: AccessOp::Batch,
-            collection: collection.to_string(),
-            doc_id: None,
-            ok: true,
-        });
+        self.record_audit(AccessOp::Batch, collection, None, true);
 
         Ok(DropReport {
             docs_removed,
@@ -4671,7 +4615,7 @@ impl Hako {
                 }
             }
             if !mutations.is_empty() {
-                self.write_batch(mutations)?;
+                self.write_batch_admitted(mutations)?;
             }
         }
 
@@ -4683,7 +4627,7 @@ impl Hako {
                     doc_id: id.clone(),
                 })
                 .collect();
-            self.write_batch(mutations)?;
+            self.write_batch_admitted(mutations)?;
         }
 
         // Index defs rebuild on the new name (derived RAM graphs follow).
@@ -4748,15 +4692,10 @@ impl Hako {
                     doc_id: id
                 })
                 .collect();
-            self.write_batch(mutations)?;
+            self.write_batch_admitted(mutations)?;
             Ok(count)
         })();
-        self.record_audit(AuditEntry {
-            op: AccessOp::Delete,
-            collection: query.collection.clone(),
-            doc_id: None,
-            ok: res.is_ok(),
-        });
+        self.record_audit(AccessOp::Delete, &query.collection, None, res.is_ok());
         res
     }
 
@@ -4779,15 +4718,10 @@ impl Hako {
                     doc_id: id.clone()
                 })
                 .collect();
-            self.write_batch(mutations)?;
+            self.write_batch_admitted(mutations)?;
             Ok(ids.len())
         })();
-        self.record_audit(AuditEntry {
-            op: AccessOp::Delete,
-            collection: col.into(),
-            doc_id: None,
-            ok: res.is_ok(),
-        });
+        self.record_audit(AccessOp::Delete, col, None, res.is_ok());
         res
     }
 
@@ -5675,12 +5609,7 @@ impl Hako {
                 if let Some(result) = self.index_distinct_rows_for(&query, m, is_ready, rows) {
                     let survivors = result?;
                     let docs = Self::decode_distinct_rows(&shard_arc, survivors)?;
-                    self.record_audit(AuditEntry {
-                        op: AccessOp::Query,
-                        collection: query.collection.clone(),
-                        doc_id: None,
-                        ok: true,
-                    });
+                    self.record_audit(AccessOp::Query, &query.collection, None, true);
                     return Ok(docs);
                 }
             }
@@ -5691,12 +5620,7 @@ impl Hako {
         // are untouched (perf: zero hot-path change).
         if matches!(plan.scan, crate::query::plan::ScanType::Traverse { .. }) {
             let results = self.execute_traverse_query(&plan, cancel)?;
-            self.record_audit(AuditEntry {
-                op: AccessOp::Query,
-                collection: query.collection.clone(),
-                doc_id: None,
-                ok: true,
-            });
+            self.record_audit(AccessOp::Query, &query.collection, None, true);
             let rows: Vec<(String, crate::query::executor::executor::RowRef)> = results
                 .into_iter()
                 .map(|(id, doc)| (id, crate::query::executor::executor::RowRef::Owned(doc)))
@@ -5721,12 +5645,7 @@ impl Hako {
         )?;
 
         // AUDIT RESULT
-        self.record_audit(AuditEntry {
-            op: AccessOp::Query,
-            collection: query.collection.clone(),
-            doc_id: None,
-            ok: true, // prev ->results.is_ok()
-        });
+        self.record_audit(AccessOp::Query, &query.collection, None, true); // prev ->results.is_ok()
 
         // #675: the distinct de-dup. The plan carried no page (the de-dup
         // runs over the whole matching set), so the page is cut here - over
@@ -6126,12 +6045,7 @@ impl Hako {
 
         let results = self.executor.execute_raw(shard_arc, &indexes, plan.clone())?;
 
-        self.record_audit(AuditEntry {
-            op: AccessOp::Query,
-            collection: query.collection.clone(),
-            doc_id: None,
-            ok: true,
-        });
+        self.record_audit(AccessOp::Query, &query.collection, None, true);
 
         Ok(results)
     }
@@ -6325,12 +6239,7 @@ impl Hako {
 
         let visited = self.executor.execute_walk(shard_arc, &indexes, plan.clone(), callback)?;
 
-        self.record_audit(AuditEntry {
-            op: AccessOp::Query,
-            collection: query.collection.clone(),
-            doc_id: None,
-            ok: true,
-        });
+        self.record_audit(AccessOp::Query, &query.collection, None, true);
 
         Ok(visited)
     }
@@ -6365,12 +6274,7 @@ impl Hako {
 
         let visited = self.executor.execute_walk_view(shard_arc, &indexes, plan.clone(), callback)?;
 
-        self.record_audit(AuditEntry {
-            op: AccessOp::Query,
-            collection: query.collection.clone(),
-            doc_id: None,
-            ok: true,
-        });
+        self.record_audit(AccessOp::Query, &query.collection, None, true);
 
         Ok(visited)
     }
@@ -6444,12 +6348,7 @@ impl Hako {
                     .into_iter()
                     .map(|(id, value)| (id, vec![(field.clone(), value)]))
                     .collect();
-                self.record_audit(AuditEntry {
-                    op: AccessOp::Query,
-                    collection: q.collection.clone(),
-                    doc_id: None,
-                    ok: true,
-                });
+                self.record_audit(AccessOp::Query, &q.collection, None, true);
                 return Ok(results);
             }
         }
@@ -6473,12 +6372,7 @@ impl Hako {
         };
 
         // 5. Audit & Return
-        self.record_audit(AuditEntry {
-            op: AccessOp::Query,
-            collection: q.collection.clone(),
-            doc_id: None,
-            ok: true,
-        });
+        self.record_audit(AccessOp::Query, &q.collection, None, true);
 
         Ok(results)
     }
@@ -6487,19 +6381,14 @@ impl Hako {
     pub fn patch(&self, col: &str, id: &str, updates: Vec<(String, Value)>) -> Result<String> {
         self.admit_write(AccessOp::Put, col, Some(id))?;
 
-        let data = self.write_batch(vec![BatchMutation::Patch {
+        let data = self.write_batch_admitted(vec![BatchMutation::Patch {
             collection: col.to_string(),
             doc_id: id.to_string(),
             updates,
         }]);
 
         // AUDIT RESULT
-        self.record_audit(AuditEntry {
-            op: AccessOp::Put,
-            collection: col.into(),
-            doc_id: Some(id.into()),
-            ok: data.is_ok(),
-        });
+        self.record_audit(AccessOp::Put, col, Some(id), data.is_ok());
 
         Ok(data?.into_iter().next().unwrap_or_default()) 
     }
@@ -6586,7 +6475,7 @@ impl Hako {
                         doc_id: matched.clone(),
                         inserted: false,
                     };
-                    self.write_batch(vec![BatchMutation::Patch {
+                    self.write_batch_admitted(vec![BatchMutation::Patch {
                         collection: collection.to_string(),
                         doc_id: matched.clone(),
                         updates: fields,
@@ -6603,7 +6492,7 @@ impl Hako {
                     for (name, value) in &fields {
                         doc.insert(name, value.clone());
                     }
-                    self.write_batch(vec![BatchMutation::Put {
+                    self.write_batch_admitted(vec![BatchMutation::Put {
                         collection: collection.to_string(),
                         doc_id: doc_id.to_string(),
                         doc,
@@ -6625,12 +6514,7 @@ impl Hako {
             Ok(outcome) => outcome.doc_id.clone(),
             Err(_) => doc_id.to_string(),
         };
-        self.record_audit(AuditEntry {
-            op: AccessOp::Put,
-            collection: collection.into(),
-            doc_id: Some(audit_doc),
-            ok: res.is_ok(),
-        });
+        self.record_audit(AccessOp::Put, collection, Some(audit_doc.as_str()), res.is_ok());
         res
     }
 
@@ -6680,15 +6564,10 @@ impl Hako {
             let (mutations, outcomes) =
                 self.resolve_upsert_batch(collection, conflict_field, rows)?;
             // ONE atomic batch: every row lands or none does.
-            self.write_batch(mutations)?;
+            self.write_batch_admitted(mutations)?;
             Ok(outcomes)
         })();
-        self.record_audit(AuditEntry {
-            op: AccessOp::Put,
-            collection: collection.into(),
-            doc_id: None,
-            ok: res.is_ok(),
-        });
+        self.record_audit(AccessOp::Put, collection, None, res.is_ok());
         res
     }
 
@@ -6985,15 +6864,10 @@ impl Hako {
             if let Some(token) = cancel {
                 token.check()?;
             }
-            self.write_batch(mutations)?;
+            self.write_batch_admitted(mutations)?;
             Ok(count)
         })();
-        self.record_audit(AuditEntry {
-            op: AccessOp::Delete,
-            collection: query.collection.clone(),
-            doc_id: None,
-            ok: res.is_ok(),
-        });
+        self.record_audit(AccessOp::Delete, &query.collection, None, res.is_ok());
         res
     }
 
@@ -7057,12 +6931,7 @@ impl Hako {
         for key in &key_arcs {
             self.notify_watchers(collection, ChangeEvent { path: key.clone(), kind: ChangeKind::Delete });
         }
-        self.record_audit(AuditEntry {
-            op: AccessOp::Batch,
-            collection: collection.to_string(),
-            doc_id: None,
-            ok: true,
-        });
+        self.record_audit(AccessOp::Batch, collection, None, true);
         WRITE_STATS.batches.fetch_add(1, Ordering::Relaxed);
         WRITE_STATS.mutations.fetch_add(removed_count as u64, Ordering::Relaxed);
         Ok(removed_count)
@@ -7079,12 +6948,7 @@ impl Hako {
     ) -> Result<Vec<String>> {
         match self.matching_ids_from_index(query) {
             Some(ids) => {
-                self.record_audit(AuditEntry {
-                    op: AccessOp::Query,
-                    collection: query.collection.clone(),
-                    doc_id: None,
-                    ok: true,
-                });
+                self.record_audit(AccessOp::Query, &query.collection, None, true);
                 Ok(ids)
             }
             None => Ok(self
@@ -7145,17 +7009,17 @@ impl Hako {
             return None;
         }
         let indexes = self.indexes.read().unwrap();
-        let mut matched: Option<HashSet<Arc<str>>> = None;
+        let mut matched: Option<Vec<&Arc<str>>> = None;
         for filter in &query.filters {
-            let values: Vec<Value> = match filter.op {
-                Operator::Eq => vec![filter.value.clone()],
+            let values: &[Value] = match filter.op {
+                Operator::Eq => std::slice::from_ref(&filter.value),
                 Operator::In => match &filter.value {
-                    Value::Array(values) => values.clone(),
+                    Value::Array(values) => values,
                     _ => return None,
                 },
                 _ => return None,
             };
-            let mut union: HashSet<Arc<str>> = HashSet::new();
+            let mut union: Vec<&Arc<str>> = Vec::with_capacity(values.len());
             let plain_string_probes = Self::plain_string_probes(
                 &indexes,
                 &query.collection,
@@ -7167,32 +7031,59 @@ impl Hako {
                     &indexes,
                     &query.collection,
                     &filter.field,
-                    &value,
+                    value,
                     plain_string_probes,
                     &mut encoded,
-                    &mut union,
+                    |id| union.push(id),
                 )?;
             }
+            // #808 follow-up: each posting bucket is already sorted by doc id,
+            // so sort the union of borrowed ids and dedupe instead of building
+            // a HashSet<Arc<str>> and converting every hit to String.
+            union.sort_unstable_by(|a, b| {
+                let sa: &str = a;
+                let sb: &str = b;
+                sa.cmp(sb)
+            });
+            union.dedup_by(|a, b| {
+                let sa: &str = a;
+                let sb: &str = b;
+                sa == sb
+            });
             matched = Some(match matched {
                 None => union,
-                Some(existing) => existing.intersection(&union).cloned().collect(),
+                Some(existing) => {
+                    // Both sides are sorted by doc id: linear intersection.
+                    let mut intersection: Vec<&Arc<str>> =
+                        Vec::with_capacity(existing.len().min(union.len()));
+                    let (mut i, mut j) = (0, 0);
+                    while i < existing.len() && j < union.len() {
+                        let ea: &str = existing[i];
+                        let ub: &str = union[j];
+                        match ea.cmp(ub) {
+                            std::cmp::Ordering::Less => i += 1,
+                            std::cmp::Ordering::Greater => j += 1,
+                            std::cmp::Ordering::Equal => {
+                                intersection.push(existing[i]);
+                                i += 1;
+                                j += 1;
+                            }
+                        }
+                    }
+                    intersection
+                }
             });
         }
-        let mut ids: Vec<String> = matched?.into_iter().map(|id| id.to_string()).collect();
-        ids.sort_unstable();
+        let matched = matched?;
         // #808: the index lane's defined order for an unordered page is
-        // ascending document id. Apply the page over the matched set after
-        // sorting (the ordered case failed closed above).
-        if let Some(skip) = query.offset {
-            if skip >= ids.len() {
-                return Some(Vec::new());
-            }
-            ids.drain(..skip);
-        }
-        if let Some(limit) = query.limit {
-            ids.truncate(limit);
-        }
-        Some(ids)
+        // ascending document id (sorted above). Page over the slice and
+        // convert only the surviving page ids to String.
+        let start = query.offset.unwrap_or(0).min(matched.len());
+        let end = match query.limit {
+            Some(limit) => start.saturating_add(limit).min(matched.len()),
+            None => matched.len(),
+        };
+        Some(matched[start..end].iter().map(|id| id.to_string()).collect())
     }
 
     /// #745: the #701 probe closure is needed only when the field's key
@@ -7217,26 +7108,28 @@ impl Hako {
             })
     }
 
-    /// Shared index probe for mutation/conflict resolution (#797): add the
+    /// Shared index probe for mutation/conflict resolution (#797): emit the
     /// posting ids of one value's exhaustive probe closure to `out`. `None`
     /// when the index cannot answer the value exhaustively (no secondary
     /// index, or the planner's claim gate refuses) - the caller falls back
     /// to the scan.
-    fn probe_index_value_into(
-        indexes: &crate::index::manager::IndexManager,
+    fn probe_index_value_into<'a>(
+        indexes: &'a crate::index::manager::IndexManager,
         collection: &str,
         field: &str,
         value: &Value,
         plain_string_probes: bool,
         encoded: &mut Vec<u8>,
-        out: &mut HashSet<Arc<str>>,
+        mut out: impl FnMut(&'a Arc<str>),
     ) -> Option<()> {
         if plain_string_probes {
             if let Value::String(s) = value {
                 encoded.clear();
                 crate::index::index_key::encode_str_scalar_into(s, encoded);
-                let ids = indexes.lookup_secondary(collection, field, encoded)?;
-                out.extend(ids);
+                let ids = indexes.lookup_secondary_posting(collection, field, encoded)?;
+                for id in ids {
+                    out(id);
+                }
                 return Some(());
             }
         }
@@ -7254,8 +7147,10 @@ impl Hako {
             let encoded = crate::index::index_key::encode_scalar(alternative);
             // An empty posting list is an answer - no document holds the
             // value.
-            let ids = indexes.lookup_secondary(collection, field, &encoded)?;
-            out.extend(ids);
+            let ids = indexes.lookup_secondary_posting(collection, field, &encoded)?;
+            for id in ids {
+                out(id);
+            }
         }
         Some(())
     }
@@ -7462,12 +7357,7 @@ impl Hako {
             matched.into_iter().collect()
         };
         // The index lane's read is audited like the scan path's (#797).
-        self.record_audit(AuditEntry {
-            op: AccessOp::Query,
-            collection: collection.into(),
-            doc_id: None,
-            ok: true,
-        });
+        self.record_audit(AccessOp::Query, collection, None, true);
         Some(ids)
     }
 
@@ -7513,7 +7403,9 @@ impl Hako {
                     value,
                     plain_string_probes,
                     &mut encoded,
-                    &mut candidates,
+                    |id| {
+                        candidates.insert(id.clone());
+                    },
                 )?;
             }
         }
@@ -7575,12 +7467,7 @@ impl Hako {
         }
         // The resolution is a query-access read; the scan path records the
         // same audit entry in query_rows.
-        self.record_audit(AuditEntry {
-            op: AccessOp::Query,
-            collection: collection.into(),
-            doc_id: None,
-            ok: true,
-        });
+        self.record_audit(AccessOp::Query, collection, None, true);
         Some(per_row
             .into_iter()
             .map(|set| set.into_iter().collect())
@@ -7646,15 +7533,10 @@ impl Hako {
             if let Some(token) = cancel {
                 token.check()?;
             }
-            self.write_batch(mutations)?;
+            self.write_batch_admitted(mutations)?;
             Ok(count)
         })();
-        self.record_audit(AuditEntry {
-            op: AccessOp::Put,
-            collection: query.collection.clone(),
-            doc_id: None,
-            ok: res.is_ok(),
-        });
+        self.record_audit(AccessOp::Put, &query.collection, None, res.is_ok());
         res
     }
 
@@ -7797,12 +7679,7 @@ impl Hako {
     #[inline]
     fn deny(&self, op: AccessOp, collection: &str, doc_id: Option<&str>) -> HakoError {
         if self.config.enable_audit_log {
-            self.record_audit(AuditEntry {
-                op,
-                collection: collection.into(),
-                doc_id: doc_id.map(Into::into),
-                ok: false,
-            });
+            self.record_audit(op, collection, doc_id, false);
         }
         HakoError::Corrupt("Denied".into())
     }
@@ -8599,12 +8476,7 @@ impl Hako {
             .executor
             .execute_aggregation(shard_arc, &indexes, plan, &query.aggregations);
 
-        self.record_audit(AuditEntry {
-            op: AccessOp::Query,
-            collection: query.collection.clone(),
-            doc_id: None,
-            ok: res.is_ok(),
-        });
+        self.record_audit(AccessOp::Query, &query.collection, None, res.is_ok());
         res
     }
 
@@ -8697,12 +8569,7 @@ impl Hako {
             max_groups,
         );
 
-        self.record_audit(AuditEntry {
-            op: AccessOp::Query,
-            collection: query.collection.clone(),
-            doc_id: None,
-            ok: res.is_ok(),
-        });
+        self.record_audit(AccessOp::Query, &query.collection, None, res.is_ok());
         res
     }
 
@@ -12849,10 +12716,16 @@ impl Hako {
         }
     }
 
-    fn record_audit(&self, entry: AuditEntry) {
-        // Respect global config toggle
+    fn record_audit(&self, op: AccessOp, collection: &str, doc_id: Option<&str>, ok: bool) {
+        // Respect global config toggle; the entry (and its String allocs) is
+        // built only when the log is on (#808 follow-up).
         if self.config.enable_audit_log {
-            let _ = self.audit_tx.send(entry);
+            let _ = self.audit_tx.send(AuditEntry {
+                op,
+                collection: collection.into(),
+                doc_id: doc_id.map(Into::into),
+                ok,
+            });
         }
     }
 
