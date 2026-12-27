@@ -537,6 +537,19 @@ impl IndexManager {
             .into()
     }
 
+    /// Exact-key borrowed postings for the mutation/conflict probe (#808):
+    /// `Some(&[])` when the index exists but holds no such key, `None` when
+    /// the collection/field has no secondary index.
+    pub fn lookup_secondary_posting<'a>(
+        &'a self,
+        collection: &str,
+        field: &str,
+        value: &[u8],
+    ) -> Option<&'a [Arc<str>]> {
+        let sec = self.secondary.get(collection)?.get(field)?;
+        Some(sec.exact_posting(value).unwrap_or(&[]))
+    }
+
     pub fn export_state(&self) -> Result<Vec<u8>, HakoError> {
         // Composite rides along (hakodb#4): without it every restart
         // emptied composite indexes (probes missed -> full-sweep fallback

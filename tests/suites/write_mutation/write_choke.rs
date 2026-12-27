@@ -363,6 +363,10 @@ fn where_mutation_without_order_pages_the_sorted_id_match_set() {
         let present = db.get("c", &format!("k{i:02}")).expect("get").is_some();
         assert_eq!(present, !(3..5).contains(&i), "k{i:02} presence");
     }
+    // The deletes queue index ops; the index lane (and its defined sorted-id
+    // page) answers only once the pending overlay is drained. The scan
+    // fallback has no order contract of its own.
+    assert!(db.await_quiescent(Duration::from_secs(30)));
 
     // The page still matches plain `query()`'s row set sliced to the same
     // sorted-id page (no order contract: both are deterministic by id here).
@@ -380,6 +384,46 @@ fn where_mutation_without_order_pages_the_sorted_id_match_set() {
     for id in expect_patched {
         let got = db.get("c", id).expect("get").expect("row");
         assert_eq!(got.get("v"), Some(&Value::Int(200)), "{id} patched");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #808 follow-up: the sorted posting union dedupes duplicate IN values and
+/// intersects multiple filters in doc-id order before paging.
+#[test]
+fn where_mutation_sorted_union_dedupes_and_intersects_filters() {
+    let (db, dir) = temp_db("sorted-union");
+    for i in 0..10 {
+        db.put("c", &format!("k{i:02}"), &doc(i)).expect("put");
+    }
+    db.create_index("c", "tag").expect("tag index");
+    db.create_index("c", "v").expect("v index");
+    assert!(db.await_quiescent(Duration::from_secs(30)));
+
+    let query = Query::new("c")
+        .where_filter(
+            "tag",
+            Operator::In,
+            Value::Array(vec![
+                Value::String("a".into()),
+                Value::String("a".into()),
+            ]),
+        )
+        .where_filter(
+            "v",
+            Operator::In,
+            Value::Array(vec![Value::Int(1), Value::Int(2), Value::Int(3)]),
+        )
+        .offset(1)
+        .limit(1);
+    let patched = db
+        .patch_where(query, vec![("v".into(), Value::Int(99))])
+        .expect("patch_where");
+    assert_eq!(patched, 1);
+    for i in 0..10 {
+        let got = db.get("c", &format!("k{i:02}")).expect("get").expect("row");
+        let want = if i == 2 { 99 } else { i as i64 };
+        assert_eq!(got.get("v"), Some(&Value::Int(want)), "k{i:02}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
