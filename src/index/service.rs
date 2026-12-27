@@ -74,23 +74,16 @@ impl IndexingService {
     {
         for (doc_id, doc) in docs {
             if let Some(sec_map) = manager.secondary.get_mut(collection) {
-                for (field_name, index) in sec_map.iter_mut() {
-                    // VIRTUAL FIELD MAPPING
-                    let val_opt = match field_name.as_str() {
-                        "id" => Some(Value::String(doc_id.to_string())),
-                        "_time" => Some(Value::Int(doc._time)),
-                        _ => doc.get(field_name).cloned(),
-                    };
-
-                    if let Some(val) = val_opt {
-                        index.insert(
-                            crate::index::index_key::IndexKey::from(
-                                crate::index::index_key::encode_scalar(&val),
-                            ),
-                            doc_id.to_string(),
-                        );
+                let id_shared: Arc<str> = Arc::from(doc_id);
+                crate::index::index_key::ENC_SCRATCH.with(|scratch| {
+                    let mut enc = scratch.borrow_mut();
+                    for (field_name, index) in sec_map.iter_mut() {
+                        enc.clear();
+                        if IndexManager::encode_index_field(doc, doc_id, field_name, &mut enc) {
+                            index.insert_borrowed(&enc, id_shared.clone());
+                        }
                     }
-                }
+                });
             }
         }
     }
@@ -207,17 +200,14 @@ impl IndexingService {
                 if want_id {
                     if let Some(pos) = fields.iter().position(|f| f == "id") {
                         enc.clear();
-                        crate::index::index_key::encode_str_scalar_into(doc_id, &mut enc);
+                        IndexManager::encode_virtual_field(doc_id, view._time, "id", &mut enc);
                         staged.push((pos, enc.clone()));
                     }
                 }
                 if want_time {
                     if let Some(pos) = fields.iter().position(|f| f == "_time") {
                         enc.clear();
-                        crate::index::index_key::encode_scalar_into(
-                            &crate::document::value::Value::Int(view._time),
-                            &mut enc,
-                        );
+                        IndexManager::encode_virtual_field(doc_id, view._time, "_time", &mut enc);
                         staged.push((pos, enc.clone()));
                     }
                 }

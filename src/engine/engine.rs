@@ -2131,6 +2131,7 @@ impl Hako {
             }
 
             // --- STEP C: Load Shards (and Rebuild if needed) ---
+            let mut fresh_shards: Vec<(String, Arc<RwLock<StorageEngine>>)> = Vec::new();
             for col_name in discovered {
                 let path = root_scan.join(&col_name);
                 let enc_context = config_thread.encryption_key.as_ref().and_then(|key| {
@@ -2162,6 +2163,7 @@ impl Hako {
                         false
                     };
                     if fresh {
+                        fresh_shards.push((col_name.clone(), Arc::clone(&shard)));
                         continue;
                     }
                 }
@@ -2200,6 +2202,7 @@ impl Hako {
                             *d == storage.wal.data_len() && *f == storage.wal.file_len()
                         },
                     );
+                    let fresh_here = fresh;
                     if !fresh {
                         if let Ok(data) = storage.scan_prefix("") {
                             let mut mgr = indexes_ptr.write().unwrap();
@@ -2266,7 +2269,41 @@ impl Hako {
                         // user made between open() and recovery completion
                         // (recovery is async, so this race was always possible
                         // under Manual durability where writes never fsync).
-                        shards.entry(col_name.clone()).or_insert_with(|| Arc::new(RwLock::new(storage)));
+                        let entry = shards
+                            .entry(col_name.clone())
+                            .or_insert_with(|| Arc::new(RwLock::new(storage)));
+                        if fresh_here {
+                            fresh_shards.push((col_name.clone(), Arc::clone(entry)));
+                        }
+                    }
+                }
+            }
+
+            // --- STEP C1.5: traverse backlinks for fresh shards ---
+            // Backlink edges are derived and never snapshotted. A stale
+            // rescan refills them through index_document, but the fresh
+            // snapshot fast path skips the rescan, which left inbound
+            // traversal empty after a clean reopen (#798). Refill from
+            // storage additively (index_doc dedupes; no other family is
+            // touched).
+            {
+                let tracked = indexes_ptr
+                    .read()
+                    .map(|m| !m.traverse.is_empty())
+                    .unwrap_or(false);
+                if tracked {
+                    for (col_name, shard_arc) in fresh_shards {
+                        let data = shard_arc
+                            .read()
+                            .ok()
+                            .and_then(|s| s.scan_prefix("").ok());
+                        let Some(data) = data else { continue };
+                        let mut mgr = indexes_ptr.write().unwrap();
+                        for (doc_id, bytes) in data {
+                            if let Some(doc) = HakoDoc::decode(&bytes) {
+                                mgr.traverse.index_doc(&col_name, &doc_id, &doc);
+                            }
+                        }
                     }
                 }
             }

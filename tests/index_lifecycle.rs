@@ -3,6 +3,8 @@
 
 #[path = "suites/index_lifecycle/field_stats.rs"]
 mod field_stats;
+#[path = "suites/index_lifecycle/family_delta.rs"]
+mod family_delta;
 #[path = "suites/index_lifecycle/fts_candidate_budget.rs"]
 mod fts_candidate_budget;
 #[path = "suites/index_lifecycle/fts_prefix.rs"]
