@@ -2,6 +2,16 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.26.14 - refactor round: one scan candidate stream, one index-family delta, one pre-write admission stage
+
+The **patch** release that carries the three consolidation refactors merged since v0.26.13 (no API break, no behaviour change; `hakodb.h` unchanged, `90BABF79...4A61D21`):
+
+* **#789** (PR #799) - one shared scan candidate stream and rule set for every scan path (`Candidate`, `Matcher`, shared cursor/offset/early-stop helpers); removes duplicate filter/scan code paths; also fixes a satisfied-parallel pushed-offset double-skip.
+* **#798** (PR #800) - one per-document `IndexManager::apply_doc_delta` covering secondary, composite, FTS, vector HNSW and traverse; one shared virtual-field encoder; traverse delta drops stale outbound edges; recovery refills backlinks on fresh snapshots and rescans clear only their own outbound edges.
+* **#797** (PR #804) - one pre-write admission and mutation-resolution stage in front of `write_batch_internal`: per-operation `Put`/`Delete`/`Batch` + read-only checks before side effects, one audit entry per write, shared mutation-resolver (index lane fails closed on ORDER BY/LIMIT/OFFSET), single `upsert` shares the batch conflict resolver.
+
+No API break; no FFI change (`hakodb.h` unchanged since v0.26.10, `90BABF79...4A61D21`).
+
 ### v0.26.13 - read-path round: dense postings, lazy row columns, OFFSET/cursor covering, pending-op overlay
 
 The **patch** release that carries the rounds merged since v0.26.12:
