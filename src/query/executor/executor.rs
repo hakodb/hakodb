@@ -17,9 +17,14 @@ use crate::storage::engine::{Pointer, StorageEngine};
 
 use super::super::plan::QueryPlan;
 // use super::result_stream::QueryResults;
+use super::scan::{
+    apply_cursor_window_bytes, early_stop_need, finish_ordered_rows, index_update_in_flight,
+    page_offset, scan_rows_are_matches, slice_page,
+    view_order_value, visit_candidates, Candidate, Matcher, ScanPass,
+};
 use super::scheduler::shard_tasks;
 use super::task::QueryTask;
-use super::worker::{cmp_sort_keys, matches_filters_view, run_task, run_task_projected};
+use super::worker::{matches_filters_view, run_task, run_task_projected};
 
 /// TopN lane firings since process start: operational visibility and test
 /// engagement proof (the parity suite asserts this moves). One Relaxed
@@ -286,98 +291,6 @@ fn encode_group_value(value: &Value, out: &mut Vec<u8>) {
     }
 }
 
-/// The live re-check of an index scan that cannot trust the tree (#444).
-///
-/// The index is **eventually consistent**: the worker applies an update
-/// asynchronously, so between the write and the worker's apply the tree
-/// still carries the document's OLD key. A composite key can therefore
-/// point at a row that no longer satisfies the filter - and a scan that
-/// trusts the tree would return it (a wrong row, not just a wasted fetch).
-///
-/// The scan re-checks the row it fetched: a stale entry then costs one
-/// wasted fetch instead of a wrong row. The check runs on the borrowed
-/// bytes (no decode), and the scan's budget counts the **verified** rows,
-/// so the page stays full.
-///
-/// The re-check is **conditional**: it runs only while an index update for
-/// the collection is in flight (the plan's pending counter). That is the
-/// only window in which the tree can disagree with the documents, and it
-/// keeps the index lanes free of the verification cost when nothing is
-/// being written (the measured cost of an unconditional re-check was +59%
-/// on the composite query lane).
-struct LiveCheck<'a> {
-    plan: &'a QueryPlan,
-    /// The prepared matcher - built on the first row that needs it (in the
-    /// steady state no row does, so the scan pays nothing).
-    matcher: std::cell::OnceCell<Option<crate::query::match_key::MatchKeys>>,
-    storage: &'a StorageEngine,
-    pending: &'a std::sync::atomic::AtomicUsize,
-}
-
-impl<'a> LiveCheck<'a> {
-    /// The checker for a plan whose scan claims to satisfy the filter.
-    /// `None` when the scan does not claim it (the residual lane already
-    /// re-checks) or when the plan carries no filter at all.
-    fn new(plan: &'a QueryPlan, storage: &'a StorageEngine) -> Option<Self> {
-        if !plan.filters_satisfied_by_index || plan.filters.is_empty() {
-            return None;
-        }
-        // #444: only an index update in flight can leave a stale key.
-        let pending = plan.index_pending.as_ref()?;
-        Some(LiveCheck {
-            plan,
-            matcher: std::cell::OnceCell::new(),
-            storage,
-            pending,
-        })
-    }
-
-    /// True when the row still satisfies the plan's filter.
-    fn accepts(&self, doc_id: &str, ptr: &Pointer) -> bool {
-        // #444: the counter is read PER ROW - a write that lands mid-scan
-        // raises it, and the rest of the scan verifies. Zero means the tree
-        // matches the documents (the worker applied every queued update).
-        if self.pending.load(std::sync::atomic::Ordering::Acquire) == 0 {
-            return true;
-        }
-        // #513: the matcher is compiled once; the plan is borrowed (the
-        // prepared copy was a plain clone since #521).
-        let keys = self
-            .matcher
-            .get_or_init(|| crate::query::match_key::MatchKeys::compile_fast_eq(&self.plan.filters));
-        let Ok(Some(bytes)) = self.storage.read_pointer_shared(ptr) else {
-            // A row that cannot be read cannot be proven to match: drop it
-            // (the pointer path drops an unreadable row too).
-            return false;
-        };
-        match keys {
-            Some(keys) => crate::query::executor::worker::matches_filters_view_cached(
-                doc_id,
-                &bytes,
-                self.plan,
-                keys,
-                false,
-                &mut crate::query::executor::worker::BlobCtx::new(self.storage.blob_manager.as_ref()),
-            ),
-            None => crate::query::executor::worker::matches_filters_view(
-                doc_id,
-                &bytes,
-                self.plan,
-                &mut crate::query::executor::worker::BlobCtx::new(self.storage.blob_manager.as_ref()),
-            ),
-        }
-    }
-}
-
-/// #444: true when an index update for the plan's collection is still in
-/// flight. The tree can then still carry a row's PREVIOUS value: a path that
-/// answers from the tree without reading the row cannot be trusted.
-fn index_update_in_flight(plan: &QueryPlan) -> bool {
-    plan.index_pending
-        .as_ref()
-        .is_some_and(|p| p.load(std::sync::atomic::Ordering::Acquire) != 0)
-}
-
 /// How many queries took the TopN lane (see `execute_topn`).
 pub fn topn_runs() -> usize {
     TOPN_RUNS.load(std::sync::atomic::Ordering::Relaxed)
@@ -454,20 +367,22 @@ pub struct ParallelQueryExecutor {
 ///
 /// One page, one context: the optimized plan, the compiled comparison keys
 /// and the projection prefixes are computed once and shared by every worker.
-struct ResidualCtx<'a> {
-    optimized: &'a QueryPlan,
-    keys: &'a crate::query::match_key::MatchKeys,
-    proj_prefixes: Vec<&'a str>,
-    // The storage the chunk's pointers live in. The workers read the
-    // candidates' bytes through it (#399 P2b): the read is a cache miss per
-    // candidate, and the serial walk must not pay it.
+/// The residual page's shared filter/build pipeline (#789): chunked parallel
+/// match, offset over matches, build only the page winners, early stop. The
+/// decoded, projected and raw egress variants pass their build closure; the
+/// scan source and the predicate rule are the same for all of them.
+struct ResidualPage<'a> {
     storage: &'a StorageEngine,
+    plan: &'a QueryPlan,
+    keys: &'a crate::query::match_key::MatchKeys,
     workers: usize,
     offset: usize,
     limit: usize,
+    strict_keys: bool,
+    count_built: bool,
 }
 
-impl<'a> ResidualCtx<'a> {
+impl<'a> ResidualPage<'a> {
     /// The first chunk: small, so a tiny page does not pay for a big one.
     const FIRST_CHUNK_ROWS: usize = 32;
 
@@ -479,11 +394,6 @@ impl<'a> ResidualCtx<'a> {
     const PAR_MIN_ROWS: usize = 256;
 
     /// The next chunk's row count, from the selectivity the last chunk showed.
-    ///
-    /// A sparse page needs many candidates per winner, a dense one few: the
-    /// next chunk is sized from the observed rate, so the walk stops close to
-    /// the limit instead of over-scanning a fixed block (a 1-row page must not
-    /// pay for 500 candidates) or stopping short.
     fn next_chunk_rows(found: usize, candidates: usize, need: usize) -> (usize, bool) {
         if found == 0 || need == 0 {
             return (Self::MAX_CHUNK_ROWS, false);
@@ -507,29 +417,28 @@ impl<'a> ResidualCtx<'a> {
     /// built: the rejected prefix costs the scan, not the decode.
     ///
     /// The candidate's pointer and bytes are resolved by the worker that
-    /// filters it, not by the serial walk: both are per-candidate work the
-    /// filter needs anyway, and the walk is the lane's serial path
-    /// (#399 P2b, #399 P2c).
-    ///
-    /// `exact` stops the filter at the limit (the page's last winner), so the
-    /// walk visits no candidate the sequential lane would not have visited.
-    /// Returns the number of matches the chunk found (the selectivity probe).
-    fn flush<T: Send>(
+    /// filters it, not by the serial walk (#399 P2b/P2c). `exact` stops the
+    /// filter at the limit (the page's last winner), so the walk visits no
+    /// candidate the sequential lane would not have visited. Returns the
+    /// number of matches the chunk found (the selectivity probe).
+    fn flush<T: Send, B>(
         &self,
-        chunk: &[(&str, Option<&Pointer>)],
+        chunk: &[Candidate<'_>],
         out: &mut Vec<(String, T)>,
         matched: &mut usize,
         exact: bool,
-        matches: &(impl Fn(&str, &[u8]) -> bool + Sync),
-        build: &(impl Fn(&str, &[u8]) -> Option<T> + Sync),
-    ) -> usize {
+        build: &B,
+    ) -> usize
+    where
+        B: Fn(&str, &Arc<Vec<u8>>) -> Option<T> + Sync,
+    {
         if !exact && self.workers > 1 && chunk.len() >= Self::PAR_MIN_ROWS {
             RESIDUAL_PARALLEL_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // The match runs over the whole chunk in parallel; the build runs
             // only for the rows the page keeps.
             let hits: Vec<bool> = chunk
                 .par_iter()
-                .map(|row| self.match_row(row, matches))
+                .map(|candidate| self.match_row(candidate))
                 .collect();
             let room = self.limit.saturating_sub(out.len());
             let mut page: Vec<usize> = Vec::new();
@@ -553,7 +462,7 @@ impl<'a> ResidualCtx<'a> {
                 .par_iter()
                 .map(|i| {
                     self.build_row(&chunk[*i], build)
-                        .map(|value| (chunk[*i].0.to_string(), value))
+                        .map(|value| (chunk[*i].id.to_string(), value))
                 })
                 .collect();
             for winner in winners.into_iter().flatten() {
@@ -565,8 +474,8 @@ impl<'a> ResidualCtx<'a> {
         // The sequential path stops at the limit: no candidate is visited that
         // the sequential lane would not have visited.
         let mut found = 0usize;
-        for row in chunk {
-            if !self.match_row(row, matches) {
+        for candidate in chunk {
+            if !self.match_row(candidate) {
                 continue;
             }
             found += 1;
@@ -575,11 +484,11 @@ impl<'a> ResidualCtx<'a> {
                 *matched += 1;
                 continue;
             }
-            let Some(value) = self.build_row(row, build) else {
+            let Some(value) = self.build_row(candidate, build) else {
                 continue;
             };
             *matched += 1;
-            out.push((row.0.to_string(), value));
+            out.push((candidate.id.to_string(), value));
             if out.len() >= self.limit {
                 break;
             }
@@ -587,41 +496,37 @@ impl<'a> ResidualCtx<'a> {
         found
     }
 
-    /// The match step: resolve the pointer, read the bytes and decide the
-    /// match. A row whose bytes cannot be read is dropped (never counted).
-    fn match_row(
-        &self,
-        row: &(&str, Option<&Pointer>),
-        matches: &(impl Fn(&str, &[u8]) -> bool + Sync),
-    ) -> bool {
-        let Some(bytes) = self.read_row(row) else {
+    /// The match step: resolve the pointer/bytes and decide the match through
+    /// the shared predicate rule.
+    #[inline]
+    fn match_row(&self, candidate: &Candidate<'_>) -> bool {
+        let Some(bytes) = candidate.bytes(self.storage) else {
             return false;
         };
-        matches(row.0, &bytes)
+        crate::query::executor::worker::matches_filters_view_cached(
+            candidate.id,
+            &bytes,
+            self.plan,
+            self.keys,
+            self.strict_keys,
+            &mut crate::query::executor::worker::BlobCtx::new(
+                self.storage.blob_manager.as_ref(),
+            ),
+        )
     }
 
-    /// The build step: the winner of a row the page keeps. `None` when the
-    /// winner cannot be built (the row is dropped, never counted).
-    fn build_row<T>(
-        &self,
-        row: &(&str, Option<&Pointer>),
-        build: &(impl Fn(&str, &[u8]) -> Option<T> + Sync),
-    ) -> Option<T> {
-        let bytes = self.read_row(row)?;
-        let value = build(row.0, &bytes)?;
-        RESIDUAL_BUILT_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    /// The build step for a row the page keeps: resolve the bytes again and
+    /// run the caller's output variant.
+    fn build_row<T, B>(&self, candidate: &Candidate<'_>, build: &B) -> Option<T>
+    where
+        B: Fn(&str, &Arc<Vec<u8>>) -> Option<T>,
+    {
+        let bytes = candidate.bytes(self.storage)?;
+        let value = build(candidate.id, &bytes)?;
+        if self.count_built {
+            RESIDUAL_BUILT_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         Some(value)
-    }
-
-    /// The row's bytes: the pointer the scan handed over, or the primary
-    /// index lookup for the arms whose source only knows the doc id
-    /// (#399 P2c).
-    fn read_row(&self, row: &(&str, Option<&Pointer>)) -> Option<std::sync::Arc<Vec<u8>>> {
-        let ptr: &Pointer = match row.1 {
-            Some(p) => p,
-            None => self.storage.index.get(row.0)?,
-        };
-        self.storage.read_pointer_shared(ptr).ok().flatten()
     }
 }
 
@@ -688,6 +593,26 @@ fn cmp_top(a: &TopEntry, b: &TopEntry, orders: &[OrderBy]) -> std::cmp::Ordering
     a.seq.cmp(&b.seq)
 }
 
+/// Offer one candidate to the K-best heap: the worst kept is evicted only by
+/// a strictly better arrival (NOT Reverse: that would freeze the heap on the
+/// first K scanned).
+fn topn_offer<'a>(
+    heap: &mut BinaryHeap<TopItem<'a>>,
+    k: usize,
+    entry: TopEntry,
+    orders: &'a [OrderBy],
+) {
+    let item = TopItem { entry, orders };
+    if heap.len() < k {
+        heap.push(item);
+    } else if let Some(worst) = heap.peek() {
+        if item < *worst {
+            heap.pop();
+            heap.push(item);
+        }
+    }
+}
+
 /// Pull one ORDER BY slot per doc from the view: header time, id compare
 /// needs nothing, fields decode a single value (never the whole doc).
 /// #661: a blob-backed field's link resolves to its bytes for the sort key.
@@ -703,39 +628,12 @@ fn top_keys(
             "_time" => TopKey::Time(view._time),
             // Dotted ORDER BY (hakodb#71 F2): nested walk off the raw
             // view, Map-only descent, fail-closed absent.
-            f if f.contains('.') => {
-                TopKey::Field(crate::query::executor::worker::resolve_opt_sort_key(view.get_path(f), blob_manager))
-            }
-            f => {
-                let value = view
-                    .iter()
-                    .find(|(k, _, _)| *k == f)
-                    .and_then(|(_, tag, data)| {
-                        crate::document::hako_doc::decode_value(tag, data)
-                    });
-                TopKey::Field(crate::query::executor::worker::resolve_opt_sort_key(value, blob_manager))
-            }
+            f => TopKey::Field(crate::query::executor::worker::resolve_opt_sort_key(
+                view_order_value(view, f),
+                blob_manager,
+            )),
         })
         .collect()
-}
-
-/// The ORDER BY value of a projected row (#467): the flat field, or the
-/// nested value under a dotted path. The row carries the top-level field
-/// (`profile`), so a dotted path descends into it - Map-only, like
-/// `HakoDoc::get_path`.
-fn projected_order_value<'a>(
-    fields: &'a [(String, Value)],
-    path: &str,
-) -> Option<&'a Value> {
-    let (top, rest) = match path.split_once('.') {
-        Some((top, rest)) => (top, Some(rest)),
-        None => (path, None),
-    };
-    let value = fields.iter().find(|(k, _)| k.as_str() == top).map(|(_, v)| v)?;
-    match rest {
-        Some(rest) => crate::document::value::value_at_path(value, rest),
-        None => Some(value),
-    }
 }
 
 /// Where a covering read's field values come from.
@@ -959,20 +857,6 @@ impl ParallelQueryExecutor {
         Ok(())
     }
 
-    /// True when **every row the scan yields is a match**: the index
-    /// answered every predicate and no matcher pass rides the plan.
-    ///
-    /// The offset may then skip the scan's own prefix (the deep-offset fast
-    /// path). A residual matcher (a `NOT` group, an `elemMatch`) makes the
-    /// scan yield **candidates**, so the offset must cut over the **matches**
-    /// instead - the scan may not skip anything (#553).
-    fn scan_rows_are_matches(plan: &QueryPlan) -> bool {
-        plan.filters_satisfied_by_index
-            && plan.or_groups.is_empty()
-            && plan.elem_match.is_empty()
-            && plan.not_groups.is_empty()
-    }
-
     pub fn new(workers: usize) -> Self {
         Self {
             workers: workers.max(1),
@@ -986,34 +870,77 @@ impl ParallelQueryExecutor {
         }
     }
 
-    /// True when a secondary index range matches no key.
-    ///
-    /// The bounds are compared in the VALUE domain (#472 for the secondary
-    /// index, #473 for the composite), so an inverted range (a filter that
-    /// cannot match: `x >= 10 AND x <= -10`) reaches the map as
-    /// `start > end` - which panics the BTreeMap. The range matches no
-    /// row, so it is answered as the empty range. The `start_at(v)` +
-    /// `end_before(v)` pair is the same shape (the map rejects an inclusive
-    /// start against an exclusive end of the same value).
-    fn range_is_empty<T: Ord>(
-        start: &std::ops::Bound<T>,
-        end: &std::ops::Bound<T>,
-    ) -> bool {
-        let (std::ops::Bound::Included(s) | std::ops::Bound::Excluded(s), std::ops::Bound::Included(e) | std::ops::Bound::Excluded(e)) =
-            (start, end)
-        else {
-            return false;
-        };
-        match s.cmp(e) {
-            std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Equal => {
-                matches!(
-                    (start, end),
-                    (std::ops::Bound::Included(_), std::ops::Bound::Excluded(_))
-                )
-            }
-            std::cmp::Ordering::Less => false,
+    /// Run the shared residual page pipeline: one candidate stream, one
+    /// predicate rule, offset/limit over matches, build only the winners.
+    #[allow(clippy::too_many_arguments)]
+    fn run_residual_page<T, B>(
+        storage: &StorageEngine,
+        indexes: &IndexManager,
+        plan: &QueryPlan,
+        keys: &crate::query::match_key::MatchKeys,
+        workers: usize,
+        strict_keys: bool,
+        count_built: bool,
+        cancel: Option<&CancelToken>,
+        build: B,
+    ) -> Result<Vec<(String, T)>>
+    where
+        T: Send,
+        B: Fn(&str, &Arc<Vec<u8>>) -> Option<T> + Sync,
+    {
+        let offset = plan.offset.unwrap_or(0);
+        let limit = plan.limit.unwrap_or(usize::MAX);
+        if limit == 0 {
+            return Ok(Vec::new());
         }
+        let page = ResidualPage {
+            storage,
+            plan,
+            keys,
+            workers,
+            offset,
+            limit,
+            strict_keys,
+            count_built,
+        };
+        let mut out: Vec<(String, T)> = Vec::with_capacity(limit.min(256));
+        let mut matched = 0usize;
+        let mut chunk: Vec<Candidate<'_>> =
+            Vec::with_capacity(ResidualPage::FIRST_CHUNK_ROWS);
+        let mut chunk_rows = ResidualPage::FIRST_CHUNK_ROWS;
+        let mut exact = true;
+        visit_candidates(
+            storage,
+            indexes,
+            plan,
+            &plan.scan,
+            ScanPass::stream(),
+            &mut |candidate, _, _| {
+                Self::check_cancel(cancel)?;
+                chunk.push(candidate);
+                if chunk.len() >= chunk_rows {
+                    let candidates = chunk.len();
+                    let found = page.flush(&chunk, &mut out, &mut matched, exact, &build);
+                    chunk.clear();
+                    // Size the next chunk from the selectivity this one
+                    // showed: the walk stops close to the limit instead of
+                    // over-scanning a fixed block.
+                    let need = offset.saturating_add(limit).saturating_sub(matched);
+                    let (rows, ends_here) =
+                        ResidualPage::next_chunk_rows(found, candidates, need);
+                    chunk_rows = rows;
+                    exact = ends_here;
+                    if out.len() >= limit {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            },
+        )?;
+        if !chunk.is_empty() {
+            page.flush(&chunk, &mut out, &mut matched, exact, &build);
+        }
+        Ok(out)
     }
 
     pub fn execute(
@@ -1095,27 +1022,9 @@ impl ParallelQueryExecutor {
         // scanned row is a match: a residual matcher (a NOT group, an
         // elemMatch) makes the scan yield candidates, and the offset must cut
         // over the MATCHES instead.
-        let mut offset_to_apply_later = match plan.scan {
-            ScanType::SortedKeys { .. } if !Self::scan_rows_are_matches(&plan) => {
-                plan.offset.unwrap_or(0)
-            }
-            ScanType::SortedKeys { .. } => 0,
-            _ => plan.offset.unwrap_or(0),
-        };
-        let can_push_offset = offset_to_apply_later > 0
-            && (plan.order_by.is_empty() || plan.order_by_satisfied)
-            && plan.filters_satisfied_by_index
-            && plan.or_groups.is_empty()
-            && plan.elem_match.is_empty()
-            && plan.not_groups.is_empty()
-            && !plan.has_cursor_bounds
-            && matches!(
-                plan.scan,
-                ScanType::SecondaryIndexRange { .. } | ScanType::CompositeIndexRange { .. }
-            );
-        if can_push_offset {
-            offset_to_apply_later = 0;
-        }
+        let page_offset = page_offset(&plan);
+        let offset_to_apply_later = page_offset.apply_later;
+        let can_push_offset = page_offset.push > 0;
 
         // Stream TopN directly from the scan source for the order-unsatisfied
         // bounded shape. Materialising every (doc_id, Pointer) before the heap
@@ -1150,7 +1059,7 @@ impl ParallelQueryExecutor {
                 .map(|l| if can_push_offset { l.saturating_sub(skip_in_scan) } else { l })
                 .unwrap_or(usize::MAX);
             if let Some(mut rows) =
-                self.execute_covering_scan(&storage_arc, indexes, &plan, skip_in_scan, max_ids)
+                self.execute_covering_scan(&storage_arc, indexes, &plan, skip_in_scan, max_ids)?
             {
                 // An empty exact-key result may hide cross-type matches (a
                 // stored Int against a String filter) — the pointer path
@@ -1159,12 +1068,7 @@ impl ParallelQueryExecutor {
                 // query without the projection.
                 let may_hide_xtype = rows.is_empty() && Self::index_may_hide_xtype(&plan);
                 if !may_hide_xtype {
-                    if offset_to_apply_later > 0 {
-                        rows.drain(..offset_to_apply_later);
-                    }
-                    if let Some(limit) = plan.limit {
-                        rows.truncate(limit);
-                    }
+                    slice_page(&mut rows, offset_to_apply_later, plan.limit);
                     return Ok(rows
                         .into_iter()
                         .map(|(id, doc)| (id, RowRef::Owned(doc)))
@@ -1257,20 +1161,7 @@ impl ParallelQueryExecutor {
         // scans with bounded need stop at the page. Output-identical to
         // full scan + truncate (scan-order prefix); cursor-bounded shapes
         // keep the legacy full path (post-filters could drop rows).
-        let early_need: Option<usize> = if plan.index_overlay.is_some() {
-            // #788: overlay candidates are re-verified and re-ordered, so
-            // the page cannot be cut before they are all merged in.
-            None
-        } else {
-            match (
-                plan.limit,
-                plan.order_by.is_empty() || plan.order_by_satisfied,
-                plan.has_cursor_bounds,
-            ) {
-                (Some(l), true, false) => Some(l + plan.offset.unwrap_or(0)),
-                _ => None,
-            }
-        };
+        let early_need = early_stop_need(&plan, can_push_offset);
 
         // --- THE FAST PATH: satisfied scans skip the heavy machinery ---
         // Bypasses physical sorting, String re-clones, rayon dispatch, and
@@ -1317,26 +1208,32 @@ impl ParallelQueryExecutor {
             // most 250. Unbounded small scans use the scan itself.
             let cache_budget = std::cell::Cell::new(early_need.unwrap_or(250).min(250));
             let proj_prefixes = crate::document::value::projection_prefixes(&plan.projection);
+            let match_keys =
+                crate::query::match_key::MatchKeys::compile_fast_eq(&plan.filters);
+            let matcher = Matcher::new(&plan, match_keys.as_ref());
             let push_row =
                 |id: String,
                  bytes: &[u8],
                  populate: Option<(&crate::engine::engine::Hako, u64)>,
                  results: &mut Vec<(String, RowRef)>| {
+                    if !matcher.accepts(&storage_guard, &id, bytes, false) {
+                        return;
+                    }
                     if !plan.projection.is_empty() {
                         // issue #234: selective decode; row cache is gated off for projections.
-                        if let Some(doc) = crate::query::executor::worker::unified_match_projected_doc(&id, bytes, &plan, &proj_prefixes, &mut crate::query::executor::worker::BlobCtx::new(blob_manager)) {
+                        if let Some(doc) = crate::query::executor::worker::matched_projected_doc(
+                            bytes,
+                            &plan,
+                            &proj_prefixes,
+                        ) {
                             results.push((id, RowRef::Owned(doc)));
                         }
-                    } else if plan.filters_satisfied_by_index {
-                        if let Some(doc) = HakoDoc::decode(bytes) {
-                            if let Some((hk, ver)) = populate {
-                                if !crate::query::executor::worker::doc_has_links(&doc) {
-                                    hk.row_cache_insert(collection, &id, ver, &doc);
-                                }
+                    } else if let Some(doc) = HakoDoc::decode(bytes) {
+                        if let Some((hk, ver)) = populate {
+                            if !crate::query::executor::worker::doc_has_links(&doc) {
+                                hk.row_cache_insert(collection, &id, ver, &doc);
                             }
-                            results.push((id, RowRef::Owned(doc)));
                         }
-                    } else if let Some(doc) = crate::query::executor::worker::unified_match_decode(&id, bytes, &plan, &mut crate::query::executor::worker::BlobCtx::new(blob_manager)) {
                         results.push((id, RowRef::Owned(doc)));
                     }
                 };
@@ -1376,11 +1273,7 @@ impl ParallelQueryExecutor {
                 // Early termination: the page is full (see above for why
                 // the prefix is output-identical). With offset pushed into
                 // the range walk, only `limit` winners reach this loop.
-                let stop_at = if can_push_offset {
-                    plan.limit.unwrap_or(usize::MAX)
-                } else {
-                    early_need.unwrap_or(usize::MAX)
-                };
+                let stop_at = early_need.unwrap_or(usize::MAX);
                 if results.len() >= stop_at {
                     break;
                 }
@@ -1413,50 +1306,12 @@ impl ParallelQueryExecutor {
 
             // 6. PHASE 6: FINAL SORTING & SLICING
             Self::check_cancel(cancel)?;
-            // #482: the cursor window, applied before the sort: the window
-            // lives in the ORDER BY key space, so the rows it drops are the
-            // same whether it runs before or after the sort.
-            if let Some(window) = &plan.cursor_window {
-                window.apply(&plan.order_by, &mut results, |field, id, row| {
-                    let doc = row.doc();
-                    match field {
-                        "id" => crate::document::value::Value::String(id.clone()),
-                        "_time" => crate::document::value::Value::Int(doc._time),
-                        _ => crate::query::executor::worker::resolve_sort_key(
-                            doc.get_path(field).cloned().unwrap_or(crate::document::value::Value::Null),
-                            blob_manager.map(|b| b.as_ref()),
-                        ),
-                    }
-                });
-            }
-            if !plan.order_by_satisfied && !plan.order_by.is_empty() {
-                results.sort_by(|(id_a, row_a), (id_b, row_b)| {
-                    let (doc_a, doc_b) = (row_a.doc(), row_b.doc());
-                    for order in &plan.order_by {
-                        let cmp = match order.field.as_str() {
-                            "id" => id_a.cmp(id_b),
-                            "_time" => doc_a._time.cmp(&doc_b._time),
-                            _ => cmp_sort_keys(
-                                doc_a.get_path(&order.field),
-                                doc_b.get_path(&order.field),
-                                blob_manager.map(|b| b.as_ref()),
-                            ),
-                        };
-                        if cmp != std::cmp::Ordering::Equal {
-                            return if order.ascending { cmp } else { cmp.reverse() };
-                        }
-                    }
-                    std::cmp::Ordering::Equal
-                });
-            }
-
-            if offset_to_apply_later > 0 {
-                results = results.into_iter().skip(offset_to_apply_later).collect();
-            }
-            if let Some(limit) = plan.limit {
-                results.truncate(limit);
-            }
-
+            finish_ordered_rows(
+                &mut results,
+                &plan,
+                blob_manager.map(|b| b.as_ref()),
+                offset_to_apply_later,
+           );
             return Ok(results);
         }
 
@@ -1608,53 +1463,7 @@ impl ParallelQueryExecutor {
         // #661: ORDER BY sort keys resolve blob links to their bytes (the
         // same rule `inflate_blobs` applies to the returned docs).
         let sort_blobs = storage_arc.read().ok().and_then(|g| g.blob_manager.clone());
-        // #482: the cursor window, applied before the sort (the window
-        // lives in the ORDER BY key space).
-        if let Some(window) = &plan.cursor_window {
-            window.apply(&plan.order_by, &mut results, |field, id, doc| {
-                match field {
-                    "id" => crate::document::value::Value::String(id.clone()),
-                    "_time" => crate::document::value::Value::Int(doc._time),
-                    _ => crate::query::executor::worker::resolve_sort_key(
-                        doc.get_path(field).cloned().unwrap_or(crate::document::value::Value::Null),
-                        sort_blobs.as_deref(),
-                    ),
-                }
-            });
-        }
-        // Manual sort if the Index couldn't satisfy the order_by clause
-        if !plan.order_by_satisfied && !plan.order_by.is_empty() {
-            results.sort_by(|(id_a, doc_a), (id_b, doc_b)| {
-                for order in &plan.order_by {
-                    let cmp = match order.field.as_str() {
-                        "id" => id_a.cmp(id_b),
-                        "_time" => doc_a._time.cmp(&doc_b._time),
-                    _ => {
-                        // Dotted ORDER BY (hakodb#71 F2) rides the fetch
-                        // hook; single segments behave like `get`.
-                        cmp_sort_keys(
-                            doc_a.get_path(&order.field),
-                            doc_b.get_path(&order.field),
-                            sort_blobs.as_deref(),
-                        )
-                    }
-                    };
-
-                    if cmp != std::cmp::Ordering::Equal {
-                        return if order.ascending { cmp } else { cmp.reverse() };
-                    }
-                }
-                std::cmp::Ordering::Equal
-            });
-        }
-
-        // Apply final Offset/Limit for non-indexed queries
-        if offset_to_apply_later > 0 {
-            results = results.into_iter().skip(offset_to_apply_later).collect();
-        }
-        if let Some(limit) = plan.limit {
-            results.truncate(limit);
-        }
+        finish_ordered_rows(&mut results, &plan, sort_blobs.as_deref(), offset_to_apply_later);
 
         Ok(results
             .into_iter()
@@ -1691,40 +1500,14 @@ impl ParallelQueryExecutor {
             return Ok(Vec::new());
         }
         let orders = &plan.order_by;
-        // Issue #503: a NOT group is a matcher pass too - the TopN heap may
-        // not skip it (the plan is never index-satisfied with a NOT group).
-        // Issue #508: an elemMatch clause is a matcher pass for the same
-        // reason - the heap may not keep a row the clause rejects.
-        let need_match = !plan.filters.is_empty()
-            || !plan.or_groups.is_empty()
-            || !plan.not_groups.is_empty()
-            || !plan.elem_match.is_empty();
-        // #444: the index is eventually consistent. While an index update is
-        // in flight, the tree can still carry a row's PREVIOUS value, so the
-        // row must be re-checked: the materializing scan does it per row (the
-        // LiveCheck), the fused walk does it here. The counter is read per
-        // row - a write that lands mid-walk flips it.
-        let stale = || index_update_in_flight(plan);
-        let trust_scan = plan.filters_satisfied_by_index;
-        // Compile once per page. The cached matcher uses thread-local scratch
-        // instead of allocating two Vecs per candidate; non-byte-safe shapes
-        // keep the generic matcher.
+        // Compile once per page; the shared Matcher owns the trust/stale and
+        // byte-key rule (the one predicate rule every scan path uses).
         let match_keys = crate::query::match_key::MatchKeys::compile_fast_eq(&plan.filters);
-        // #532: the guard moves above the closure so the matcher lanes can
-        // resolve blob links to their bytes (it was acquired just below).
+        let matcher = Matcher::new(plan, match_keys.as_ref());
+        // #532: the guard moves above the heap so the matcher lanes can
+        // resolve blob links to their bytes.
         let storage = storage_arc.read().unwrap();
         let sort_blobs = storage.blob_manager.as_deref();
-        let filter_match = |id: &str, bytes: &[u8]| -> bool {
-            if !need_match || (trust_scan && !stale()) {
-                return true;
-            }
-            match match_keys.as_ref() {
-                Some(keys) => crate::query::executor::worker::matches_filters_view_cached(
-                    id, bytes, plan, keys, false, &mut crate::query::executor::worker::BlobCtx::new(storage.blob_manager.as_ref()),
-                ),
-                None => matches_filters_view(id, bytes, plan, &mut crate::query::executor::worker::BlobCtx::new(storage.blob_manager.as_ref())),
-            }
-        };
         // Max-heap of the K best so far: peek is the worst kept; a better
         // arrival evicts it. (NOT Reverse: that would peak the best and
         // freeze the heap on the first K scanned.)
@@ -1732,10 +1515,10 @@ impl ParallelQueryExecutor {
         if let Some(keys) = keys {
             for (seq, (id, ptr)) in keys.iter().enumerate() {
                 Self::check_cancel(cancel)?;
-                let Some(shared) = storage.read_pointer_shared(ptr)? else { continue };
+                let Some(shared) = Candidate::bytes_of(&storage, ptr)? else { continue };
                 let bytes: &[u8] = &shared;
                 let Some(view) = HakoDocView::new(bytes) else { continue };
-                if !filter_match(id, bytes) {
+                if !matcher.accepts(&storage, id, bytes, false) {
                     continue;
                 }
                 let entry = TopEntry {
@@ -1744,38 +1527,27 @@ impl ParallelQueryExecutor {
                     id: id.clone(),
                     ptr: ptr.clone(),
                 };
-                let item = TopItem { entry, orders };
-                if heap.len() < k {
-                    heap.push(item);
-                } else if let Some(worst) = heap.peek() {
-                    if item < *worst {
-                        heap.pop();
-                        heap.push(item);
-                    }
-                }
+                topn_offer(&mut heap, k, entry, orders);
             }
         } else {
             // Stream the scan source directly: rejected rows are never
             // materialised as (String, Pointer) pairs.
             let mut seq = 0usize;
-            self.visit_scan_rows(
+            visit_candidates(
                 &storage,
                 indexes,
+                plan,
                 &plan.scan,
-                &plan.collection,
-                &mut |id, ptr| {
+                ScanPass::stream(),
+                &mut |candidate, _, _| {
                     Self::check_cancel(cancel)?;
                     // The scan source may hand over only the id (#399 P2c):
                     // look the pointer up, and skip the rows the walk used to
                     // skip (missing or deleted) without moving the sequence.
-                    let ptr = match ptr {
-                        Some(p) => p,
-                        None => match storage.index.get(id) {
-                            Some(p) if !matches!(p, Pointer::Deleted { .. }) => p,
-                            _ => return Ok(true),
-                        },
+                    let Some(ptr) = candidate.resolve_ptr(&storage) else {
+                        return Ok(true);
                     };
-                    let Some(shared) = storage.read_pointer_shared(ptr)? else {
+                    let Some(shared) = Candidate::bytes_of(&storage, ptr)? else {
                         seq += 1;
                         return Ok(true);
                     };
@@ -1784,25 +1556,17 @@ impl ParallelQueryExecutor {
                         seq += 1;
                         return Ok(true);
                     };
-                    if !filter_match(id, bytes) {
+                    if !matcher.accepts(&storage, candidate.id, bytes, false) {
                         seq += 1;
                         return Ok(true);
                     }
                     let entry = TopEntry {
                         keys: top_keys(&view, orders, sort_blobs),
                         seq,
-                        id: id.to_string(),
+                        id: candidate.id.to_string(),
                         ptr: ptr.clone(),
                     };
-                    let item = TopItem { entry, orders };
-                    if heap.len() < k {
-                        heap.push(item);
-                    } else if let Some(worst) = heap.peek() {
-                        if item < *worst {
-                            heap.pop();
-                            heap.push(item);
-                        }
-                    }
+                    topn_offer(&mut heap, k, entry, orders);
                     seq += 1;
                     Ok(true)
                 },
@@ -1823,15 +1587,15 @@ impl ParallelQueryExecutor {
             // page backfills from the heap remainder (same rows the legacy
             // full-decode-then-sort would have kept). Shared read: decode
             // borrows, no per-row clone.
-            let bytes = match storage.read_pointer_shared(&e.ptr)? {
+            let bytes = match Candidate::bytes_of(&storage, &e.ptr)? {
                 Some(b) => b,
                 None => continue,
             };
-            let Some(doc) = (if plan.projection.is_empty() {
-                HakoDoc::decode(&bytes)
-            } else {
-                crate::query::executor::worker::unified_match_projected_doc(&e.id, &bytes, plan, &proj_prefixes, &mut crate::query::executor::worker::BlobCtx::new(storage.blob_manager.as_ref()))
-            }) else {
+            let Some(doc) = crate::query::executor::worker::residual_build(
+                &bytes,
+                plan,
+                &proj_prefixes,
+            ) else {
                 continue;
             };
 
@@ -1858,28 +1622,13 @@ impl ParallelQueryExecutor {
         Ok(out)
     }
 
-    /// Decode only the page winners.
+    /// Decode only the page winners through the shared residual pipeline.
     ///
     /// The caller has already established: bounded page, no pushed scan page
     /// (`scan_limit == None`), not index-satisfied, scan order == output order,
-    /// no cursor bounds and no OR/elemMatch matcher passes.
-    ///
-    /// This lane walks the scan in order, tests the predicates on borrowed
-    /// bytes against keys compiled once per call and decodes only for rows
-    /// that pass the predicate; `offset` is counted over those decoded
-    /// matches, and `limit` bounds the page. The old pipeline decoded every
-    /// candidate before testing it, rejected or not; the returned row set and
-    /// order are identical.
-    ///
-    /// A projected page decodes its winners with the same projected decoder
-    /// the pointer path uses (#399), so both paths return the same document
-    /// shape. Projected pages used to decline this lane and materialised
-    /// every candidate - the same 8x cost the harness measured on the
-    /// projected `full_scan` shape.
-    ///
-    /// Returns `None` if the keys cannot cover the whole conjunct list (the
-    /// generic matcher keeps the row) so the caller falls back to the legacy
-    /// pipeline with unchanged semantics.
+    /// no cursor window and no OR/elemMatch matcher passes not handled by the
+    /// matcher. Returns `None` if the keys cannot cover the whole conjunct
+    /// list so the legacy pipeline keeps the row set unchanged.
     pub(crate) fn execute_scan_filter_decode(
         &self,
         storage_arc: Arc<RwLock<StorageEngine>>,
@@ -1887,119 +1636,44 @@ impl ParallelQueryExecutor {
         plan: &QueryPlan,
         cancel: Option<&CancelToken>,
     ) -> Result<Option<Vec<(String, RowRef)>>> {
-        // Unbounded filtered scans are the common full-scan shape. Treat them
-        // as an unlimited page so rejected rows are never materialised as
-        // (String, Pointer) pairs; the shape gate below is unchanged.
-        let limit = plan.limit.unwrap_or(usize::MAX);
         if !Self::residual_filter_eligible(plan) {
             return Ok(None);
         }
-        let offset = plan.offset.unwrap_or(0);
+        let limit = plan.limit.unwrap_or(usize::MAX);
         if limit == 0 {
             return Ok(Some(Vec::new()));
         }
         // The comparison values are query constants. Encode them once for this
-        // page; the gate is the same `Eq` + byte-safe rule the per-row fast lane
-        // applies, so an ineligible predicate declines here instead of taking a
+        // page; an ineligible predicate declines here instead of taking a
         // different semantic path.
         let Some(keys) = crate::query::match_key::MatchKeys::compile_fast_eq(&plan.filters) else {
             return Ok(None);
         };
         Self::check_cancel(cancel)?;
 
-        // #513: the plan is used as it is - `prepare_optimized_plan` is a
-        // plain copy since #521, and copying it per query allocated the
-        // plan's vectors and strings again.
         let defer = plan.defer_blobs;
-
         let storage = storage_arc.read().unwrap();
         let blob_manager = storage.blob_manager.as_ref();
-
-        let ctx = ResidualCtx {
-            optimized: plan,
-            keys: &keys,
-            proj_prefixes: crate::document::value::projection_prefixes(&plan.projection),
-            storage: &storage,
-            workers: self.workers,
-            offset,
-            limit,
-        };
-
-        // #577: the match and the build are two steps - the rows the offset
-        // rejects are matched but never built (the rejected prefix costs the
-        // scan, not the decode).
-        let matches = |id: &str, bytes: &[u8]| {
-            crate::query::executor::worker::matches_filters_view_cached(
-                id,
-                bytes,
-                ctx.optimized,
-                ctx.keys,
-                false,
-                &mut crate::query::executor::worker::BlobCtx::new(ctx.storage.blob_manager.as_ref()),
-            )
-        };
-        // The winner is decoded by the worker that filters the candidate.
-        let build = |_id: &str, bytes: &[u8]| {
-            crate::query::executor::worker::residual_build(
-                bytes,
-                ctx.optimized,
-                &ctx.proj_prefixes,
-            )
-            .map(RowRef::Owned)
-        };
-
-        // The scan source cannot page early (the caller excluded `scan_limit`),
-        // so this is the only page cut: over matches, in scan order. Walking the
-        // source directly means the rejected prefix is never materialised as
-        // `(String, Pointer)` pairs.
-        let mut out: Vec<(String, RowRef)> = Vec::with_capacity(limit.min(256));
-        let mut matched = 0usize;
-        // #399 P2: the candidates are filtered in parallel chunks - the lane is
-        // compute-bound per candidate (~630 ns measured), so the work is spread
-        // over the workers. The chunk order is the walk order, so the page is
-        // identical to the sequential lane's.
-        // #399 P2b: the chunk holds the pointers, not the bytes - the worker
-        // that filters a candidate reads it, so the serial walk does not pay
-        // the read's cache miss.
-        // #399 P2c: the chunk holds no pointer for the index-armed scans - the
-        // worker looks it up, so the serial walk does not pay the lookup.
-        let mut chunk: Vec<(&str, Option<&Pointer>)> =
-            Vec::with_capacity(ResidualCtx::FIRST_CHUNK_ROWS);
-        let mut chunk_rows = ResidualCtx::FIRST_CHUNK_ROWS;
-        // The first chunk is filtered exactly (it stops at the limit): it is
-        // the selectivity probe, and a tiny page ends inside it.
-        let mut exact = true;
-        self.visit_scan_rows(
+        let proj_prefixes = crate::document::value::projection_prefixes(&plan.projection);
+        let plan_ref = plan;
+        let mut out = Self::run_residual_page(
             &storage,
             indexes,
-            &plan.scan,
-            &plan.collection,
-            &mut |id, ptr| {
-                Self::check_cancel(cancel)?;
-                chunk.push((id, ptr));
-                if chunk.len() >= chunk_rows {
-                    let candidates = chunk.len();
-                    let found =
-                        ctx.flush(&chunk, &mut out, &mut matched, exact, &matches, &build);
-                    chunk.clear();
-                    // Size the next chunk from the selectivity this one
-                    // showed: the walk stops close to the limit instead of
-                    // over-scanning a fixed block.
-                    let need = offset.saturating_add(limit).saturating_sub(matched);
-                    let (rows, ends_here) =
-                        ResidualCtx::next_chunk_rows(found, candidates, need);
-                    chunk_rows = rows;
-                    exact = ends_here;
-                    if out.len() >= limit {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
+            plan,
+            &keys,
+            self.workers,
+            false,
+            true,
+            cancel,
+            |_id, bytes| {
+                crate::query::executor::worker::residual_build(
+                    bytes,
+                    plan_ref,
+                    &proj_prefixes,
+                )
+                .map(RowRef::Owned)
             },
         )?;
-        if !chunk.is_empty() {
-            ctx.flush(&chunk, &mut out, &mut matched, exact, &matches, &build);
-        }
 
         if !defer {
             if let Some(bm) = blob_manager {
@@ -2066,47 +1740,17 @@ impl ParallelQueryExecutor {
                     "query requires index-satisfied filters (decode to match)".into(),
                 ));
             };
-            let offset = plan.offset.unwrap_or(0);
-            let limit = plan.limit;
-
             let storage = storage_arc.read().unwrap();
-            let mut out: Vec<(String, Arc<Vec<u8>>)> =
-                Vec::with_capacity(limit.unwrap_or(0).min(256));
-            let mut matched = 0usize;
-            self.visit_scan_rows(
+            let out = Self::run_residual_page(
                 &storage,
                 indexes,
-                &plan.scan,
-                &plan.collection,
-                &mut |id, ptr| {
-                    // The scan source may hand over only the id (#399 P2c).
-                    let ptr = match ptr {
-                        Some(p) => p,
-                        None => match storage.index.get(id) {
-                            Some(p) => p,
-                            None => return Ok(true),
-                        },
-                    };
-                    let Some(bytes) = storage.read_pointer_shared(ptr).ok().flatten() else {
-                        return Ok(true);
-                    };
-                    if !crate::query::executor::worker::matches_filters_view_cached(
-                        id,
-                        &bytes,
-                        &plan,
-                        &keys,
-                        true,
-                        &mut crate::query::executor::worker::BlobCtx::new(storage.blob_manager.as_ref()),
-                    ) {
-                        return Ok(true);
-                    }
-                    matched += 1;
-                    if matched <= offset {
-                        return Ok(true);
-                    }
-                    out.push((id.to_string(), bytes));
-                    Ok(limit.map(|l| out.len() < l).unwrap_or(true))
-                },
+                &plan,
+                &keys,
+                1,
+                true,
+                false,
+                None,
+                |_id, bytes| Some(Arc::clone(bytes)),
             )?;
             return Ok(out);
         }
@@ -2139,23 +1783,7 @@ impl ParallelQueryExecutor {
         // gate above refuses an unsatisfied one) - the window is a plain
         // range over the rows. The ORDER BY values come from the borrowed
         // encoding (no document is built).
-        if let Some(window) = &plan.cursor_window {
-            let order_by = &plan.order_by;
-            out.retain(|(id, bytes)| {
-                let view = crate::document::hako_doc::DocView::new(bytes.clone());
-                window.keeps(order_by, |field| match field {
-                    "id" => crate::document::value::Value::String(id.clone()),
-                    "_time" => view
-                        .as_ref()
-                        .map(|v| crate::document::value::Value::Int(v.time()))
-                        .unwrap_or(crate::document::value::Value::Null),
-                    _ => view
-                        .as_ref()
-                        .and_then(|v| v.get_path(field))
-                        .unwrap_or(crate::document::value::Value::Null),
-                })
-            });
-        }
+        apply_cursor_window_bytes(&mut out, &plan, None);
 
         // Phase-6-style truncation for scans that didn't pre-apply it
         // (mirrors `execute`: SortedKeys pre-applied offset via the range).
@@ -2163,12 +1791,7 @@ impl ParallelQueryExecutor {
             ScanType::SortedKeys { .. } => 0,
             _ => plan.offset.unwrap_or(0),
         };
-        if skip > 0 {
-            out = out.into_iter().skip(skip).collect();
-        }
-        if let Some(limit) = plan.limit {
-            out.truncate(limit);
-        }
+        slice_page(&mut out, skip, plan.limit);
         Ok(out)
     }
 
@@ -2238,199 +1861,19 @@ impl ParallelQueryExecutor {
         crate::query::plan::residual_capable_scan(scan)
     }
 
-    /// Borrow-scoped walk over the scan sources the fused residual lane can
-    /// drive. No `Vec<(String, Pointer)>` is built: each row is presented to
-    /// `visit` in exactly the order [`Self::execute_single_scan`] would have
-    /// returned it, and `Ok(false)` stops the walk immediately.
-    ///
-    /// The row lifetimes are tied to the borrowed storage and indexes, so a
-    /// caller may **keep** a row (the id is borrowed, not copied) and decide
-    /// later - that is what lets the residual lane filter a chunk of rows in
-    /// parallel (#399 P2).
-    ///
-    /// The pointer is `None` for the arms whose source only knows the doc id
-    /// (the secondary and composite index entries): the consumer looks it up
-    /// in the primary index, because the worker that filters the candidate
-    /// needs the pointer anyway (#399 P2c). The arms that already hold the
-    /// pointer hand it over.
-    fn visit_scan_rows<'a, F>(
-        &self,
-        storage: &'a StorageEngine,
-        indexes: &'a IndexManager,
-        scan: &'a ScanType,
-        collection: &'a str,
-        visit: &mut F,
-    ) -> Result<bool>
-    where
-        F: FnMut(&'a str, Option<&'a Pointer>) -> Result<bool>,
-    {
-        match scan {
-            ScanType::FullCollection => {
-                for (key, ptr) in storage.index.iter() {
-                    if matches!(ptr, Pointer::Deleted { .. }) {
-                        continue;
-                    }
-                    if !visit(key.as_str(), Some(ptr))? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            ScanType::SortedKeys { start_key, start_exclusive, reverse } => {
-                let (start, end) = Self::sorted_walk_bounds(
-                    storage,
-                    start_key.as_deref(),
-                    *start_exclusive,
-                    None,
-                    None,
-                    *reverse,
-                );
-                if *reverse {
-                    for key in storage.sorted_keys[start..end].iter().rev() {
-                        let Some(ptr) = storage.index.get(key) else { continue };
-                        if matches!(ptr, Pointer::Deleted { .. }) {
-                            continue;
-                        }
-                        if !visit(key.as_str(), Some(ptr))? {
-                            return Ok(false);
-                        }
-                    }
-                } else {
-                    for key in &storage.sorted_keys[start..end] {
-                        let Some(ptr) = storage.index.get(key) else { continue };
-                        if matches!(ptr, Pointer::Deleted { .. }) {
-                            continue;
-                        }
-                        if !visit(key.as_str(), Some(ptr))? {
-                            return Ok(false);
-                        }
-                    }
-                }
-                Ok(true)
-            }
-            ScanType::SecondaryIndex { field, value } => {
-                if let Some(sec_map) = indexes.secondary.get(collection) {
-                    if let Some(index) = sec_map.get(field) {
-                        if let Some(doc_ids) = index.get_map().get(value) {
-                            for doc_id in doc_ids {
-                                // The id is borrowed from the index (the old
-                                // `make_key` copied it per row); the lookup and
-                                // the walk both want the same bytes.
-                                let key = doc_id.as_ref();
-                                // The primary lookup rides the consumer (#399
-                                // P2c): it needs the pointer anyway.
-                                if !visit(key, None)? {
-                                    return Ok(false);
-                                }
-                            }
-                        }
-                    }
-                }
-                Ok(true)
-            }
-            ScanType::SecondaryIndexRange { field, start, end, reverse } => {
-                if let Some(sec_map) = indexes.secondary.get(collection) {
-                    if let Some(index) = sec_map.get(field) {
-                        // An inverted range (a filter that cannot match:
-                        // `x >= 10 AND x <= -10`) would panic the map, and
-                        // it matches no row (#472).
-                        if !Self::range_is_empty(start, end) {
-                        let range_iter = index.get_map().range((start.clone(), end.clone()));
-                        if *reverse {
-                            for (_, ids) in range_iter.rev() {
-                                for doc_id in ids.iter().rev() {
-                                    // The primary lookup rides the consumer
-                                    // (#399 P2c).
-                                    if !visit(doc_id.as_ref(), None)? {
-                                        return Ok(false);
-                                    }
-                                }
-                            }
-                        } else {
-                            for (_, ids) in range_iter {
-                                for doc_id in ids {
-                                    if !visit(doc_id.as_ref(), None)? {
-                                        return Ok(false);
-                                    }
-                                }
-                            }
-                        }
-                        }
-                    }
-                }
-                Ok(true)
-            }
-            ScanType::CompositeIndex { index_id, values, reverse, .. } => {
-                if let Some(idx) = indexes.composite.get(*index_id) {
-                    let range = crate::index::composite::range_builder::build_prefix_range(
-                        &idx.definition,
-                        values,
-                    );
-                    let iter = idx.tree.range((
-                        std::ops::Bound::Included(range.start),
-                        std::ops::Bound::Included(range.end),
-                    ));
-                    if *reverse {
-                        for (_, doc_id) in iter.rev() {
-                            // The primary lookup rides the consumer (#399 P2c).
-                            if !visit(doc_id.as_ref(), None)? {
-                                return Ok(false);
-                            }
-                        }
-                    } else {
-                        for (_, doc_id) in iter {
-                            if !visit(doc_id.as_ref(), None)? {
-                                return Ok(false);
-                            }
-                        }
-                    }
-                }
-                Ok(true)
-            }
-            ScanType::CompositeIndexRange { index_id, ranges, reverse } => {
-                if let Some(idx) = indexes.composite.get(*index_id) {
-                    for (start_bound, end_bound) in ranges {
-                        // An inverted range (a filter that cannot match)
-                        // would panic the map, and it matches no row (#473).
-                        if Self::range_is_empty(start_bound, end_bound) {
-                            continue;
-                        }
-                        let iter = idx.tree.range((start_bound.clone(), end_bound.clone()));
-                        if *reverse {
-                            for (_, doc_id) in iter.rev() {
-                                // The primary lookup rides the consumer (#399 P2c).
-                                if !visit(doc_id.as_ref(), None)? {
-                                    return Ok(false);
-                                }
-                            }
-                        } else {
-                            for (_, doc_id) in iter {
-                                if !visit(doc_id.as_ref(), None)? {
-                                    return Ok(false);
-                                }
-                            }
-                        }
-                    }
-                }
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
-    }
-
     /// Zero-alloc scan walk: the engine lends each row (`&str` id borrowed
     /// from the sorted key vec, bytes borrowed from the resident Arc or a
     /// single reused scratch buffer) and the caller decides per row.
     /// Returning `false` stops early. Returns rows visited.
     ///
     /// Currently covers the SortedKeys fast path (order-by-id / no-order
-    /// scans — the hot shape); anything else is `QueryError`, extend
+    /// scans - the hot shape); anything else is `QueryError`, extend
     /// arm-by-arm on demand. Same index-satisfied requirements as raw.
     ///
     /// CONTRACT: the storage read lock is held for the whole walk, so the
     /// callback MUST NOT re-enter the engine (a waiting writer + second
     /// read-lock attempt deadlocks, same as nested MDBX txns). Keep it
-    /// short: count, hash, copy, compare — not queries.
+    /// short: count, hash, copy, compare - not queries.
     pub fn execute_walk<F>(
         &self,
         storage_arc: Arc<RwLock<StorageEngine>>,
@@ -2443,51 +1886,39 @@ impl ParallelQueryExecutor {
     {
         let _inflight = InflightGuard::take();
         Self::check_index_satisfied(&plan)?;
-        // ponytail: reserved for the non-SortedKeys arms when the walk
-        // grows beyond order-by-id (underscore until then, not dead).
-        let _ = indexes;
-        let (reverse, start_key, start_exclusive) = match &plan.scan {
-            ScanType::SortedKeys { start_key, start_exclusive, reverse } => {
-                (*reverse, start_key.clone(), *start_exclusive)
-            }
-            _ => {
-                return Err(crate::error::HakoError::QueryError(
-                    "walk supports SortedKeys scans only (order by id)".into(),
-                ))
-            }
-        };
-
-        // The guard lives to the end of the function — every borrow below
-        // (keys, resident Arcs) is covered by it. ponytail: one reused
-        // scratch buffer for the rare owned reads (segment/blob pointers)
-        // instead of a Vec per row.
-        let storage = storage_arc.read().unwrap();
-        if storage.sorted_keys.is_empty() {
-            return Ok(0);
+        if !matches!(plan.scan, ScanType::SortedKeys { .. }) {
+            return Err(crate::error::HakoError::QueryError(
+                "walk supports SortedKeys scans only (order by id)".into(),
+            ));
         }
-        let (start, end) = Self::sorted_walk_bounds(
-            &storage,
-            start_key.as_deref(),
-            start_exclusive,
-            plan.offset,
-            plan.limit,
-            reverse,
-        );
-        let limit = plan.limit.unwrap_or(usize::MAX);
+        let storage = storage_arc.read().unwrap();
         let mut scratch = Vec::new();
-        Self::drive_sorted_keys(&storage, start, end, reverse, limit, &mut |key, ptr| {
-            match ptr {
-                Pointer::Inlined(shared) => Ok(callback(key, shared)),
-                other => match storage.read_pointer_internal(other, true)? {
-                    Some(bytes) => {
-                        scratch.clear();
-                        scratch.extend_from_slice(&bytes);
-                        Ok(callback(key, &scratch))
-                    }
-                    None => Ok(true),
-                },
-            }
-        })
+        let mut visited = 0usize;
+        visit_candidates(
+            &storage,
+            indexes,
+            &plan,
+            &plan.scan,
+            ScanPass::walk(&plan),
+            &mut |candidate, _, _| {
+                visited += 1;
+                let ptr = candidate
+                    .ptr
+                    .expect("the sorted-key stream carries its pointer");
+                match ptr {
+                    Pointer::Inlined(shared) => Ok(callback(candidate.id, shared)),
+                    other => match storage.read_pointer_internal(other, true)? {
+                        Some(bytes) => {
+                            scratch.clear();
+                            scratch.extend_from_slice(&bytes);
+                            Ok(callback(candidate.id, &scratch))
+                        }
+                        None => Ok(true),
+                    },
+                }
+            },
+        )?;
+        Ok(visited)
     }
 
     /// View walk: like [`Self::execute_walk`] but lends each row as a
@@ -2507,122 +1938,46 @@ impl ParallelQueryExecutor {
     {
         let _inflight = InflightGuard::take();
         Self::check_index_satisfied(&plan)?;
-        let _ = indexes;
-        let (reverse, start_key, start_exclusive) = match &plan.scan {
-            ScanType::SortedKeys { start_key, start_exclusive, reverse } => {
-                (*reverse, start_key.clone(), *start_exclusive)
-            }
-            _ => {
-                return Err(crate::error::HakoError::QueryError(
-                    "view walk supports SortedKeys scans only (order by id)".into(),
-                ))
-            }
-        };
-
-        let storage = storage_arc.read().unwrap();
-        if storage.sorted_keys.is_empty() {
-            return Ok(0);
+        if !matches!(plan.scan, ScanType::SortedKeys { .. }) {
+            return Err(crate::error::HakoError::QueryError(
+                "view walk supports SortedKeys scans only (order by id)".into(),
+            ));
         }
-        let (start, end) = Self::sorted_walk_bounds(
+        let storage = storage_arc.read().unwrap();
+        let mut visited = 0usize;
+        visit_candidates(
             &storage,
-            start_key.as_deref(),
-            start_exclusive,
-            plan.offset,
-            plan.limit,
-            reverse,
-        );
-        let limit = plan.limit.unwrap_or(usize::MAX);
-        Self::drive_sorted_keys(&storage, start, end, reverse, limit, &mut |key, ptr| {
-            let shared = match ptr {
-                Pointer::Inlined(shared) => Arc::clone(shared),
-                Pointer::BlobPendingData { data, .. } => Arc::clone(data),
-                Pointer::BlobPending(doc) => Arc::new(doc.encode()),
-                Pointer::Deleted { .. } => return Ok(true),
-                other => match storage.read_pointer_internal(other, true)? {
-                    Some(bytes) => Arc::new(bytes),
-                    None => return Ok(true),
-                },
-            };
-            match DocView::new(shared) {
-                Some(view) => Ok(callback(key, &view)),
-                None => Ok(true),
-            }
-        })
+            indexes,
+            &plan,
+            &plan.scan,
+            ScanPass::walk(&plan),
+            &mut |candidate, _, _| {
+                visited += 1;
+                let ptr = candidate
+                    .ptr
+                    .expect("the sorted-key stream carries its pointer");
+                let shared = match ptr {
+                    Pointer::Inlined(shared) => Arc::clone(shared),
+                    Pointer::BlobPendingData { data, .. } => Arc::clone(data),
+                    Pointer::BlobPending(doc) => Arc::new(doc.encode()),
+                    Pointer::Deleted { .. } => return Ok(true),
+                    other => match storage.read_pointer_internal(other, true)? {
+                        Some(bytes) => Arc::new(bytes),
+                        None => return Ok(true),
+                    },
+                };
+                match DocView::new(shared) {
+                    Some(view) => Ok(callback(candidate.id, &view)),
+                    None => Ok(true),
+                }
+            },
+        )?;
+        Ok(visited)
     }
 
     #[inline]
     fn make_key(_collection: &str, doc_id: &str) -> String {
         doc_id.to_string()
-    }
-
-    /// Bounds for a SortedKeys walk in either direction: binary-search the
-    /// optional anchor, apply offset from the top, take limit downward.
-    /// Returns an empty range (never None-shaped) when there is nothing.
-    fn sorted_walk_bounds(
-        storage: &StorageEngine,
-        start_key: Option<&str>,
-        start_exclusive: bool,
-        offset: Option<usize>,
-        limit: Option<usize>,
-        reverse: bool,
-    ) -> (usize, usize) {
-        if reverse {
-            storage
-                .sorted_key_range_reverse(start_key, start_exclusive, offset, limit)
-                .unwrap_or((0, 0))
-        } else {
-            storage
-                .sorted_key_range(start_key, start_exclusive, offset, limit)
-                .unwrap_or((0, 0))
-        }
-    }
-
-    /// Drives a SortedKeys slice in either direction, invoking `f` per live
-    /// (non-deleted, indexed) row. `f` returns false to stop early. Returns
-    /// rows PRESENTED to `f`. Shared by the byte walk and the view walk —
-    /// one loop to maintain instead of per-arm duplicates.
-    fn drive_sorted_keys<F>(
-        storage: &StorageEngine,
-        start: usize,
-        end: usize,
-        reverse: bool,
-        limit: usize,
-        f: &mut F,
-    ) -> Result<usize>
-    where
-        F: FnMut(&str, &Pointer) -> Result<bool>,
-    {
-        let mut visited = 0usize;
-        if reverse {
-            for key in storage.sorted_keys[start..end].iter().rev() {
-                if visited >= limit {
-                    break;
-                }
-                let Some(ptr) = storage.index.get(key) else { continue };
-                if matches!(ptr, Pointer::Deleted { .. }) {
-                    continue;
-                }
-                visited += 1;
-                if !f(key.as_str(), ptr)? {
-                    return Ok(visited);
-                }
-            }
-        } else {
-            for key in &storage.sorted_keys[start..end] {
-                if visited >= limit {
-                    break;
-                }
-                let Some(ptr) = storage.index.get(key) else { continue };
-                if matches!(ptr, Pointer::Deleted { .. }) {
-                    continue;
-                }
-                visited += 1;
-                if !f(key.as_str(), ptr)? {
-                    return Ok(visited);
-                }
-            }
-        }
-        Ok(visited)
     }
 
     /// Parallel twin of the satisfied fast path above, for scans past the
@@ -2640,7 +1995,7 @@ impl ParallelQueryExecutor {
         cancel: Option<&CancelToken>,
     ) -> Result<Vec<(String, HakoDoc)>> {
         use crate::query::executor::worker::{doc_has_links, inflate_blobs};
-        let (staged, blob_manager) = {
+        let (mut staged, blob_manager) = {
             let storage = storage_arc.read().unwrap();
             let mut v = Vec::with_capacity(keys_from_index.len());
             for (id, ptr) in keys_from_index {
@@ -2653,17 +2008,12 @@ impl ParallelQueryExecutor {
         };
         // Early termination for satisfied scans (issue #22): every staged
         // row matches by construction, so truncating pointers pre-decode
-        // is output-identical. Unordered-or-satisfied only, no cursors
-        // (same rule as the sequential lane).
-        let early_all_match = (plan.order_by.is_empty() || plan.order_by_satisfied)
-            && !plan.has_cursor_bounds;
-        let mut staged = staged;
-        if early_all_match {
-            if let Some(l) = plan.limit {
-                let need = l + plan.offset.unwrap_or(0);
-                if staged.len() > need {
-                    staged.truncate(need);
-                }
+        // is output-identical (the shared early-stop rule).
+        let page = page_offset(&plan);
+        let offset_to_apply_later = page.apply_later;
+        if let Some(need) = early_stop_need(&plan, page.push > 0) {
+            if staged.len() > need {
+                staged.truncate(need);
             }
         }
         Self::check_cancel(cancel)?;
@@ -2684,25 +2034,7 @@ impl ParallelQueryExecutor {
         // #482: the cursor window, applied before the offset/limit. The
         // scan's order IS the ORDER BY order here, so the window is a
         // plain range over the rows.
-        if let Some(window) = &plan.cursor_window {
-            window.apply(&plan.order_by, &mut results, |field, id, doc| {
-                match field {
-                    "id" => crate::document::value::Value::String(id.clone()),
-                    "_time" => crate::document::value::Value::Int(doc._time),
-                    _ => doc.get_path(field).cloned().unwrap_or(crate::document::value::Value::Null),
-                }
-            });
-        }
-        let offset_to_apply_later = match plan.scan {
-            ScanType::SortedKeys { .. } => 0,
-            _ => plan.offset.unwrap_or(0),
-        };
-        if offset_to_apply_later > 0 {
-            results = results.into_iter().skip(offset_to_apply_later).collect();
-        }
-        if let Some(limit) = plan.limit {
-            results.truncate(limit);
-        }
+        finish_ordered_rows(&mut results, &plan, None, offset_to_apply_later);
         Ok(results)
     }
 
@@ -4243,26 +3575,11 @@ impl ParallelQueryExecutor {
     }
 
     #[allow(clippy::type_complexity)]
-    /// True when a projected page can use the residual byte filter: the scan
-    /// is the whole ordered stream, predicates are byte-safe Eq, and scan
-    /// order is output order. Projection is allowed here; only the page
-    /// winners are decoded into projected fields.
+    /// True when a projected page can use the residual byte filter. The
+    /// projection is only a build variant of the shared residual lane, so the
+    /// gate is the decoded/raw lane's gate.
     fn projected_residual_eligible(plan: &QueryPlan) -> bool {
-        plan.index_overlay.is_none()
-            && plan.scan_limit.is_none()
-            && !plan.filters.is_empty()
-            && !plan.filters_satisfied_by_index
-            // #579 (#407 G7): the OR groups, the elemMatch clauses and the
-            // NOT groups are decided by the same per-row matcher (see
-            // `residual_filter_eligible`).
-            && !plan.has_cursor_bounds
-            && (plan.order_by.is_empty() || plan.order_by_satisfied)
-            // #577: the same rule as the decoded lane - since #553 the
-            // SortedKeys scan applies its own offset only when every row it
-            // yields is a match, and this lane serves only the residual
-            // plans, so the offset cuts over the MATCHES here too.
-            && crate::query::match_key::has_byte_safe_eq(&plan.filters)
-            && Self::residual_scan_supported(&plan.scan)
+        Self::residual_filter_eligible(plan)
     }
 
     /// Opt-in dense columnar residual path (#337). Returns `Ok(None)` for any
@@ -4275,13 +3592,8 @@ impl ParallelQueryExecutor {
         storage_arc: Arc<RwLock<StorageEngine>>,
         plan: &QueryPlan,
     ) -> Result<Option<Vec<(String, Vec<(String, Value)>)>>> {
-        // #579: the sidecar answers the AND conjuncts only - a matcher pass
-        // (an OR group, an elemMatch clause, a NOT group) decides rows the
-        // dense arrays cannot see, so the sidecar must not serve them. (The
-        // caller's gate used to refuse those shapes; now that the gate
-        // admits them, the guard lives here, where the doc comment says it
-        // is.)
-        if !plan.or_groups.is_empty()
+        if plan.has_cursor_bounds
+            || !plan.or_groups.is_empty()
             || !plan.elem_match.is_empty()
             || !plan.not_groups.is_empty()
         {
@@ -4404,9 +3716,9 @@ impl ParallelQueryExecutor {
                 plan.projection.push(field.to_string());
             }
         }
-        // Residual byte filter for projected pages: reject candidates on
-        // borrowed bytes, count offset/limit over survivors, and decode only
-        // the winners' projection fields. Unsupported shapes fall through.
+        // Residual byte filter for projected pages: the same shared page
+        // pipeline as the decoded lane, with the projected fields as the
+        // build variant.
         if Self::projected_residual_eligible(&plan) {
             // Opt-in dense columnar sidecar (#337): when it is enabled and the
             // sidecar is current, projected residual rows come from dense arrays
@@ -4416,93 +3728,36 @@ impl ParallelQueryExecutor {
                 return Ok(page);
             }
             if let Some(keys) = crate::query::match_key::MatchKeys::compile_fast_eq(&plan.filters) {
-                let offset = plan.offset.unwrap_or(0);
-                let limit = plan.limit;
                 let storage = storage_arc.read().unwrap();
-                let ctx = ResidualCtx {
-                    optimized: &plan,
-                    keys: &keys,
-                    proj_prefixes: crate::document::value::projection_prefixes(&plan.projection),
-                    storage: &storage,
-                    workers: self.workers,
-                    offset,
-                    limit: limit.unwrap_or(usize::MAX),
-                };
-                // #577: the match and the build are two steps - the rows the
-                // offset rejects are matched but never built (the rejected
-                // prefix costs the scan, not the decode).
-                let matches = |id: &str, bytes: &[u8]| -> bool {
-                    crate::query::executor::worker::matches_filters_view_cached(
-                        id, bytes, &plan, &keys, false,
-                        &mut crate::query::executor::worker::BlobCtx::new(storage.blob_manager.as_ref()),
-                    )
-                };
-                // The worker that filters a candidate also decodes the winner's
-                // fields (#399 P3 - the same worker-side treatment the decoded
-                // lane got in P2/P2b/P2c). A match whose projection cannot be
-                // decoded is dropped from the page but still counts as a match:
-                // the legacy projected contract.
-                // #577 split the match from the build: a winner's blob
-                // is read once in each pass (cached within the pass);
-                // rejected rows read once. Sharing one ctx across the
-                // split needs visit_scan_rows to own it per row.
-                let build_prefixes = &ctx.proj_prefixes;
-                let build = |_id: &str, bytes: &[u8]| -> Option<Option<Vec<(String, Value)>>> {
-                    // #778: the match pass already accepted these bytes -
-                    // decode the winner's projection without re-matching.
-                    Some(crate::query::executor::worker::matched_projected_fields(
-                        bytes, &plan, build_prefixes,
-                    ))
-                };
-                let mut winners: Vec<(String, Option<Vec<(String, Value)>>)> =
-                    Vec::with_capacity(limit.unwrap_or(0).min(256));
-                let mut matched = 0usize;
-                // The candidates are filtered in parallel chunks: the chunk
-                // order is the walk order, so the page is row-for-row
-                // identical to the sequential lane's.
-                let mut chunk: Vec<(&str, Option<&Pointer>)> =
-                    Vec::with_capacity(ResidualCtx::FIRST_CHUNK_ROWS);
-                let mut chunk_rows = ResidualCtx::FIRST_CHUNK_ROWS;
-                let mut exact = true;
-                self.visit_scan_rows(
-                    &storage,
-                    indexes,
-                    &plan.scan,
-                    &plan.collection,
-                    &mut |id, ptr| {
-                        Self::check_cancel(cancel)?;
-                        chunk.push((id, ptr));
-                        if chunk.len() >= chunk_rows {
-                            let candidates = chunk.len();
-                            let found = ctx.flush(
-                                &chunk,
-                                &mut winners,
-                                &mut matched,
-                                exact,
-                                &matches,
-                                &build,
-                            );
-                            chunk.clear();
-                            // Size the next chunk from the selectivity this one
-                            // showed: the walk stops close to the limit instead
-                            // of over-scanning a fixed block.
-                            let need = offset.saturating_add(ctx.limit).saturating_sub(matched);
-                            let (rows, ends_here) =
-                                ResidualCtx::next_chunk_rows(found, candidates, need);
-                            chunk_rows = rows;
-                            exact = ends_here;
-                            if winners.len() >= ctx.limit {
-                                return Ok(false);
-                            }
-                        }
-                        Ok(true)
-                    },
-                )?;
-                if !chunk.is_empty() {
-                    ctx.flush(&chunk, &mut winners, &mut matched, exact, &matches, &build);
-                }
+                let build_prefixes =
+                    crate::document::value::projection_prefixes(&plan.projection);
+                let plan_ref = &plan;
+                let winners: Vec<(String, Option<Vec<(String, Value)>>)> =
+                    Self::run_residual_page(
+                        &storage,
+                        indexes,
+                        &plan,
+                        &keys,
+                        self.workers,
+                        false,
+                        true,
+                        cancel,
+                        |_id, bytes| {
+                            // #778: the match pass already accepted these
+                            // bytes - decode the winner's projection without
+                            // re-matching. A projection that cannot be decoded
+                            // is a counted match (Some(None)) that the page
+                            // tail drops, the projected contract.
+                            Some(crate::query::executor::worker::matched_projected_fields(
+                                bytes,
+                                plan_ref,
+                                &build_prefixes,
+                            ))
+                        },
+                    )?;
 
-                let prefixes = crate::document::value::projection_prefixes(&original_projection);
+                let prefixes =
+                    crate::document::value::projection_prefixes(&original_projection);
                 let blob_manager = storage.blob_manager.as_ref();
                 let mut projected = Vec::with_capacity(winners.len());
                 for (id, fields) in winners {
@@ -4531,27 +3786,9 @@ impl ParallelQueryExecutor {
         // drained it — pure work for a page the caller never sees.
         // #553: same rule as the decoded lane - the SortedKeys scan may skip
         // its own prefix only when every row it yields is a match.
-        let mut offset_to_apply_later = match plan.scan {
-            ScanType::SortedKeys { .. } if !Self::scan_rows_are_matches(&plan) => {
-                plan.offset.unwrap_or(0)
-            }
-            ScanType::SortedKeys { .. } => 0,
-            _ => plan.offset.unwrap_or(0),
-        };
-        let can_push_offset = offset_to_apply_later > 0
-            && (plan.order_by.is_empty() || plan.order_by_satisfied)
-            && plan.filters_satisfied_by_index
-            && plan.or_groups.is_empty()
-            && plan.elem_match.is_empty()
-            && plan.not_groups.is_empty()
-            && !plan.has_cursor_bounds
-            && matches!(
-                plan.scan,
-                ScanType::SecondaryIndexRange { .. } | ScanType::CompositeIndexRange { .. }
-            );
-        if can_push_offset {
-            offset_to_apply_later = 0;
-        }
+        let page_offset = page_offset(&plan);
+        let offset_to_apply_later = page_offset.apply_later;
+        let can_push_offset = page_offset.push > 0;
 
         // Covering read (#388/#774) for the projected lane: the same shared
         // setup as the decoded lane. `clear` only when the store is empty
@@ -4563,17 +3800,11 @@ impl ParallelQueryExecutor {
                 .map(|l| if can_push_offset { l.saturating_sub(skip_in_scan) } else { l })
                 .unwrap_or(usize::MAX);
             if let Some(mut rows) =
-                self.execute_covering_scan(&storage_arc, indexes, &plan, skip_in_scan, max_ids)
+                self.execute_covering_scan(&storage_arc, indexes, &plan, skip_in_scan, max_ids)?
             {
                 let may_hide_xtype = rows.is_empty() && Self::index_may_hide_xtype(&plan);
                 if !may_hide_xtype {
-                    if offset_to_apply_later > 0 {
-                        let skip = offset_to_apply_later.min(rows.len());
-                        rows.drain(..skip);
-                    }
-                    if let Some(limit) = plan.limit {
-                        rows.truncate(limit);
-                    }
+                    slice_page(&mut rows, offset_to_apply_later, plan.limit);
                     let prefixes = crate::document::value::projection_prefixes(&original_projection);
                     let mut projected = Vec::with_capacity(rows.len());
                     for (id, doc) in rows {
@@ -4638,23 +3869,22 @@ impl ParallelQueryExecutor {
         // match (#421). With a residual filter the offset must cut over the
         // MATCHES, not over the candidates - the decoded lane counts the
         // matches, and the two lanes must return the same page.
+        let mut offset_to_apply_later = offset_to_apply_later;
+        let early_all_match = plan.order_by_satisfied
+            && scan_rows_are_matches(&plan)
+            && plan.cursor_window.is_none();
         let mut docs_to_process = docs;
-        if !can_push_offset
-            && plan.order_by_satisfied
-            && plan.filters_satisfied_by_index
-            && plan.or_groups.is_empty()
-            && plan.elem_match.is_empty()
-            && plan.not_groups.is_empty()
-            && offset_to_apply_later > 0
-        {
-            let skip = offset_to_apply_later.min(docs_to_process.len());
-            docs_to_process.drain(0..skip);
-            offset_to_apply_later = 0;
-        }
-        if plan.order_by_satisfied && plan.filters_satisfied_by_index && plan.cursor_window.is_none() {
-            // #482: a plan that applies the cursor window itself must keep
-            // every candidate: the window can exclude an arbitrary prefix
-            // of them (the page would come up short).
+        if early_all_match {
+            // Early termination: every candidate is a match, so the scan-order
+            // prefix is the page (same rule as the decoded lane's early stop).
+            if let Some(need) = early_stop_need(&plan, can_push_offset) {
+                docs_to_process.truncate(need);
+            }
+            if offset_to_apply_later > 0 {
+                let skip = offset_to_apply_later.min(docs_to_process.len());
+                docs_to_process.drain(0..skip);
+                offset_to_apply_later = 0;
+            }
             if let Some(limit) = plan.limit { docs_to_process.truncate(limit); }
         }
         let doc_count = docs_to_process.len();
@@ -4710,22 +3940,26 @@ impl ParallelQueryExecutor {
         // --- FAST PATH ---
             let storage_guard = storage_arc.read().unwrap();
             let blob_manager = storage_guard.blob_manager.clone();
+            let build_prefixes =
+                crate::document::value::projection_prefixes(&plan.projection);
+            let match_keys =
+                crate::query::match_key::MatchKeys::compile_fast_eq(&plan.filters);
+            let matcher = Matcher::new(&plan, match_keys.as_ref());
 
             for (id, pointer) in docs_to_process {
                 Self::check_cancel(cancel)?;
-                if plan.filters_satisfied_by_index
-                    && plan.or_groups.is_empty()
-                    && plan.elem_match.is_empty()
-                    && plan.not_groups.is_empty()
-                {
+                if scan_rows_are_matches(&plan) {
                     if let Some(cached) = storage_guard.projected_sidecar_get(&id, &plan.projection) {
                         results.push((id, cached));
                         continue;
                     }
                 }
-                // ponytail: shared read — projected match borrows, no clone.
+                // ponytail: shared read - projected match borrows, no clone.
                 if let Ok(Some(bytes)) = storage_guard.read_pointer_shared(&pointer) {
-                    if let Some(mut fields) = crate::query::executor::worker::unified_match_projected(&id, &bytes, &plan, &mut crate::query::executor::worker::BlobCtx::new(blob_manager.as_ref())) {
+                    if !matcher.accepts(&storage_guard, &id, &bytes, false) {
+                        continue;
+                    }
+                    if let Some(mut fields) = crate::query::executor::worker::matched_projected_fields(&bytes, &plan, &build_prefixes) {
                         storage_guard.projected_sidecar_put(&id, &fields);
                         if let Some(ref manager) = blob_manager {
                             for (_, val) in fields.iter_mut() {
@@ -4750,63 +3984,9 @@ impl ParallelQueryExecutor {
 
         // #661: ORDER BY sort keys resolve blob links to their bytes.
         let sort_blobs = storage_arc.read().ok().and_then(|g| g.blob_manager.clone());
-        // #482: the cursor window, applied before the sort (the window
-        // lives in the ORDER BY key space). The ORDER BY fields ride the
-        // projection (see the note above), so the row carries them.
-        if let Some(window) = &plan.cursor_window {
-            window.apply(&plan.order_by, &mut results, |field, id, fields| {
-                match field {
-                    "id" => crate::document::value::Value::String(id.clone()),
-                    _ => crate::query::executor::worker::resolve_sort_key(
-                        projected_order_value(fields, field)
-                            .cloned()
-                            .unwrap_or(crate::document::value::Value::Null),
-                        sort_blobs.as_deref(),
-                    ),
-                }
-            });
-        }
-        if !plan.order_by_satisfied && !plan.order_by.is_empty() {
-            results.sort_by(|(id_a, fields_a), (id_b, fields_b)| {
-                for order in &plan.order_by {
-                    let cmp = match order.field.as_str() {
-                        "id" => id_a.cmp(id_b),
-                        // issue #412: `_time` is a header pseudo-field the
-                        // decoder emits into the projection when the query
-                        // orders by it (the ORDER BY fields are added to the
-                        // projection above), so the generic lookup below
-                        // finds it. This arm used to compare the id - a
-                        // placeholder - so the projected path sorted by id
-                        // while the decoded path sorted by time.
-                        _ => crate::query::executor::worker::cmp_sort_keys(
-                            projected_order_value(fields_a, &order.field),
-                            projected_order_value(fields_b, &order.field),
-                            sort_blobs.as_deref(),
-                        ),
-                    };
-                    if cmp != std::cmp::Ordering::Equal {
-                        return if order.ascending { cmp } else { cmp.reverse() };
-                    }
-                }
-                std::cmp::Ordering::Equal
-            });
-        }
+        finish_ordered_rows(&mut results, &plan, sort_blobs.as_deref(), offset_to_apply_later);
 
-        // let mut final_results = if let Some(offset) = plan.offset {
-        //     results.into_iter().skip(offset).collect()
-        // } else {
-        //     results
-        // };
-
-        // if let Some(limit) = plan.limit {
-        //     final_results.truncate(limit);
-        // }
-        let mut final_results = if offset_to_apply_later > 0 {
-            results.into_iter().skip(offset_to_apply_later).collect()
-        } else { results };
-
-        if let Some(limit) = plan.limit { final_results.truncate(limit); }
-
+        let mut final_results = results;
         if !original_projection.is_empty() {
             for (_, fields) in final_results.iter_mut() {
                 fields.retain(|(key, _)| prefixes.contains(&key.as_str()));
@@ -4946,10 +4126,9 @@ impl ParallelQueryExecutor {
         }
         out.retain(|(id, _)| ids.binary_search(id).is_err());
         for id in &ids {
-            if let Some(ptr) = storage.index.get(id) {
-                if !matches!(ptr, Pointer::Deleted { .. }) {
-                    out.push((id.clone(), ptr.clone()));
-                }
+            let candidate = Candidate { id, ptr: None };
+            if let Some(ptr) = candidate.resolve_ptr(storage) {
+                out.push((id.clone(), ptr.clone()));
             }
         }
     }
@@ -5004,403 +4183,28 @@ impl ParallelQueryExecutor {
     ) -> Result<Vec<(String, Pointer)>> {
         // Change from Vec<u8> to Pointer. When offset is pushed into the
         // bounded range walk, the page budget excludes the skipped prefix.
-        let skip_in_scan = if apply_offset { offset.unwrap_or(0) } else { 0 };
-        let max_ids = limit
-            .map(|l| if apply_offset { l.saturating_sub(skip_in_scan) } else { l })
-            .unwrap_or(usize::MAX);
+        let pass = ScanPass::collect(plan, limit, offset, apply_offset);
+        let max_ids = pass.max_ids();
         let collection = plan.collection.as_str();
 
         match scan {
-            ScanType::FullCollection => {
-                Ok(storage
-                    .index
-                    .iter()
-                    // FIX: Added check to skip Pointer::Deleted
-                    .filter(|(_, p)| !matches!(p, Pointer::Deleted { .. }))
-                    .take(max_ids)
-                    .map(|(k, p)| (k.clone(), p.clone()))
-                    .collect())
-            }
-
-            // Direct slice over sorted_keys. Used by the planner for queries
-            // that order by `id` (or no order at all) and have no usable
-            // filter index — turns offset-of-N from O(N) into O(log N + limit).
-            ScanType::SortedKeys { start_key, start_exclusive, reverse } => {
-                let total = storage.sorted_keys.len();
-                if total == 0 {
-                    return Ok(Vec::new());
-                }
-                // #553: the offset may skip RAW sorted keys only when every
-                // row the scan yields is a match. A residual matcher (a NOT
-                // group, an elemMatch) makes the scan yield candidates: the
-                // offset must cut over the matches, so the scan starts at
-                // the anchor and the caller applies the offset.
-                let raw_offset = if Self::scan_rows_are_matches(plan) { offset } else { None };
-                // Descending, optional upper cursor bound (planner
-                // guarantee): binary-search the anchor, walk backward —
-                // O(log N + limit), no sort pass needed.
-                if *reverse {
-                    let (start, end) = match storage.sorted_key_range_reverse(
-                        start_key.as_deref(),
-                        *start_exclusive,
-                        raw_offset,
-                        limit,
-                    ) {
-                        Some(r) => r,
-                        None => return Ok(Vec::new()),
-                    };
-                    let mut out = Vec::with_capacity(end.saturating_sub(start));
-                    for key in storage.sorted_keys[start..end].iter().rev() {
-                        if let Some(ptr) = storage.index.get(key) {
-                            if !matches!(ptr, Pointer::Deleted { .. }) {
-                                out.push((key.clone(), ptr.clone()));
-                                if out.len() >= max_ids { break; }
-                            }
-                        }
-                    }
-                    return Ok(out);
-                }
-
-                // Ascending, optional cursor bound: binary search + slice.
-                let (start_pos, end_pos) = match storage.sorted_key_range(
-                    start_key.as_deref(),
-                    *start_exclusive,
-                    raw_offset,
-                    limit,
-                ) {
-                    Some(r) => r,
-                    None => return Ok(Vec::new()),
-                };
-                let mut out = Vec::with_capacity(end_pos.saturating_sub(start_pos));
-                for key in &storage.sorted_keys[start_pos..end_pos] {
-                    if let Some(ptr) = storage.index.get(key) {
-                        if !matches!(ptr, Pointer::Deleted { .. }) {
-                            out.push((key.clone(), ptr.clone()));
-                            if out.len() >= max_ids { break; }
-                        }
-                    }
-                }
+            ScanType::FullCollection
+            | ScanType::SortedKeys { .. }
+            | ScanType::SecondaryIndex { .. }
+            | ScanType::SecondaryIndexRange { .. }
+            | ScanType::CompositeIndex { .. }
+            | ScanType::CompositeIndexRange { .. }
+            | ScanType::CursorIndex { .. } => {
+                let mut out = Vec::new();
+                visit_candidates(storage, indexes, plan, scan, pass, &mut |candidate, _, _| {
+                    let ptr = candidate
+                        .ptr
+                        .expect("the materialising pass resolves every candidate");
+                    out.push((candidate.id.to_string(), ptr.clone()));
+                    Ok(true)
+                })?;
                 Ok(out)
             }
-
-            ScanType::SecondaryIndex { field, value } => {
-                // let mut out = Vec::new();
-                // if let Some(sec_map) = indexes.secondary.get(collection) {
-                //     if let Some(index) = sec_map.get(field) {
-                //         for doc_id in index.range_scan(value, value).iter() {
-                //             let key = Self::make_key(collection, doc_id);
-                //             if let Some(ptr) = storage.index.get(&key) {
-                //                 // FIX: Ensure we don't return a deleted pointer found in secondary index
-                //                 if !matches!(ptr, Pointer::Deleted { .. }) {
-                //                     out.push((key, ptr.clone()));
-                //                     if out.len() >= max_ids {
-                //                         break;
-                //                     }
-                //                 }
-                //             }
-                //         }
-                //     }
-                // }
-                // Ok(out)
-                // CRITICAL FIX: Direct `get()` on the BTreeMap prevents array allocation
-                let mut out = Vec::with_capacity(max_ids.min(256));
-                if let Some(sec_map) = indexes.secondary.get(collection) {
-                    if let Some(index) = sec_map.get(field) {
-                        
-                        // CRITICAL FIX: Direct `get()` on the BTreeMap prevents array allocation
-                        if let Some(doc_ids) = index.get_map().get(value) {
-                            // #452: the posting list is eventually consistent -
-                            // re-check the row it returns while an index
-                            // update is in flight (the plan carries the
-                            // per-collection pending counter). The budget
-                            // counts the VERIFIED rows, so a stale posting
-                            // costs a fetch, never a wrong row and never a
-                            // short page.
-                            let live = LiveCheck::new(plan, storage);
-                            for doc_id in doc_ids {
-                                let key = Self::make_key(collection, doc_id);
-                                let Some(ptr) = storage.index.get(&key) else {
-                                    continue;
-                                };
-                                if matches!(ptr, Pointer::Deleted { .. }) {
-                                    continue;
-                                }
-                                if let Some(live) = &live {
-                                    if !live.accepts(&key, ptr) {
-                                        continue;
-                                    }
-                                }
-                                out.push((key, ptr.clone()));
-                                if out.len() >= max_ids {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                Ok(out)
-            }
-
-            ScanType::CompositeIndex {
-                index_id,
-                fields: _,
-                values,
-                reverse,
-            } => {
-                let mut out = Vec::with_capacity(max_ids.min(256));
-                if let Some(idx) = indexes.composite.get(*index_id) {
-                    let range = crate::index::composite::range_builder::build_prefix_range(&idx.definition, values);
-                    // ponytail: bounded walk — the old code materialized the
-                    // ENTIRE prefix (e.g. 666 keys for a hot value) and only
-                    // then truncated via max_ids below.
-                    // #444: the tree is eventually consistent, so the walk
-                    // re-checks the row it fetched; the budget counts the
-                    // VERIFIED rows, so a stale key costs a fetch, not a
-                    // wrong row and not a short page.
-                    let live = LiveCheck::new(plan, storage);
-                    let mut push = |doc_id: &Arc<str>| -> bool {
-                        if out.len() >= max_ids {
-                            return false;
-                        }
-                        let Some(ptr) = storage.index.get(doc_id.as_ref()) else {
-                            return true;
-                        };
-                        if matches!(ptr, Pointer::Deleted { .. }) {
-                            return true;
-                        }
-                        if let Some(live) = &live {
-                            if !live.accepts(doc_id.as_ref(), ptr) {
-                                return true;
-                            }
-                        }
-                        out.push((doc_id.to_string(), ptr.clone()));
-                        true
-                    };
-                    let iter = idx.tree.range((
-                        std::ops::Bound::Included(range.start),
-                        std::ops::Bound::Included(range.end),
-                    ));
-                    // ponytail: the tree yields the rows in scan order
-                    // (ascending, or descending when reverse), so no
-                    // re-reversal — the old code rev'd because it always
-                    // materialized ascending first.
-                    if *reverse {
-                        for (_, doc_id) in iter.rev() {
-                            if !push(doc_id) {
-                                break;
-                            }
-                        }
-                    } else {
-                        for (_, doc_id) in iter {
-                            if !push(doc_id) {
-                                break;
-                            }
-                        }
-                    }
-                }
-                Ok(out)
-            }
-
-            ScanType::CompositeIndexRange { index_id, ranges, reverse } => {
-                let mut out = Vec::with_capacity(max_ids.min(256));
-                let mut skipped = 0usize;
-                if let Some(idx) = indexes.composite.get(*index_id) {
-                    // #444: the tree is eventually consistent — re-check the
-                    // row; the offset and the budget count the VERIFIED rows.
-                    let live = LiveCheck::new(plan, storage);
-                    let mut push = |doc_id: &Arc<str>| -> bool {
-                        if out.len() >= max_ids {
-                            return false;
-                        }
-                        let Some(ptr) = storage.index.get(doc_id.as_ref()) else {
-                            return true;
-                        };
-                        if matches!(ptr, Pointer::Deleted { .. }) {
-                            return true;
-                        }
-                        if let Some(live) = &live {
-                            if !live.accepts(doc_id.as_ref(), ptr) {
-                                return true;
-                            }
-                        }
-                        // The offset counts the verified rows: a stale key must
-                        // not eat one of the skipped slots.
-                        if skipped < skip_in_scan {
-                            skipped += 1;
-                            return true;
-                        }
-                        out.push((doc_id.to_string(), ptr.clone()));
-                        true
-                    };
-                    for (start_bound, end_bound) in ranges {
-                        // An inverted range (a filter that cannot match)
-                        // would panic the map, and it matches no row (#473).
-                        if Self::range_is_empty(start_bound, end_bound) {
-                            continue;
-                        }
-                        let iter = idx.tree.range((start_bound.clone(), end_bound.clone()));
-
-                        let mut full = false;
-                        if *reverse {
-                            for (_, doc_id) in iter.rev() {
-                                if !push(doc_id) {
-                                    full = true;
-                                    break;
-                                }
-                            }
-                        } else {
-                            for (_, doc_id) in iter {
-                                if !push(doc_id) {
-                                    full = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if full { break; }
-                    }
-                }
-                Ok(out)
-            }
-
-            // ScanType::SecondaryIndexRange { field, start, end, reverse } => {
-            //     let mut out = Vec::new();
-            //     if let Some(sec_map) = indexes.secondary.get(collection) {
-            //         if let Some(index) = sec_map.get(field) {
-            //             let range_iter = index.get_map().range((start.clone(), end.clone()));
-                        
-            //             // CRITICAL FIX: Iterate lazily
-            //             if *reverse {
-            //                 for (_, ids) in range_iter.rev() {
-            //                     for doc_id in ids {
-            //                         if let Some(ptr) = storage.index.get(doc_id) {
-            //                             if !matches!(ptr, Pointer::Deleted { .. }) {
-            //                                 out.push((doc_id.clone(), ptr.clone()));
-            //                                 if out.len() >= max_ids { break; }
-            //                             }
-            //                         }
-            //                     }
-            //                     if out.len() >= max_ids { break; }
-            //                 }
-            //             } else {
-            //                 for (_, ids) in range_iter {
-            //                     for doc_id in ids {
-            //                         if let Some(ptr) = storage.index.get(doc_id) {
-            //                             if !matches!(ptr, Pointer::Deleted { .. }) {
-            //                                 out.push((doc_id.clone(), ptr.clone()));
-            //                                 if out.len() >= max_ids { break; }
-            //                             }
-            //                         }
-            //                     }
-            //                     if out.len() >= max_ids { break; }
-            //                 }
-            //             }
-            //         }
-            //     }
-            //     Ok(out)
-            // }
-
-            ScanType::SecondaryIndexRange { field, start, end, reverse } => {
-                let mut out = Vec::with_capacity(max_ids.min(256));
-                let mut skipped = 0usize;
-                if let Some(sec_map) = indexes.secondary.get(collection) {
-                    if let Some(index) = sec_map.get(field) {
-                        // An inverted range (a filter that cannot match:
-                        // `x >= 10 AND x <= -10`) would panic the map, and
-                        // it matches no row (#472).
-                        if !Self::range_is_empty(start, end) {
-                        let range_iter = index.get_map().range((start.clone(), end.clone()));
-
-                        // #452: the posting list is eventually consistent -
-                        // re-check the row it returns while an index update
-                        // is in flight. The budget counts the VERIFIED rows,
-                        // so a stale posting costs a fetch, never a wrong row
-                        // and never a short page.
-                        //
-                        // The OFFSET skip stays ahead of the storage lookup:
-                        // the pushdown's whole point is to walk the skipped
-                        // prefix without touching the storage (the skipped
-                        // postings are not read, so they cost nothing).
-                        let live = LiveCheck::new(plan, storage);
-                        let mut push = |doc_id: &Arc<str>| -> bool {
-                            if out.len() >= max_ids {
-                                return false;
-                            }
-                            if skipped < skip_in_scan {
-                                skipped += 1;
-                                return true;
-                            }
-                            let Some(ptr) = storage.index.get(doc_id.as_ref()) else {
-                                return true;
-                            };
-                            if matches!(ptr, Pointer::Deleted { .. }) {
-                                return true;
-                            }
-                            if let Some(live) = &live {
-                                if !live.accepts(doc_id.as_ref(), ptr) {
-                                    return true;
-                                }
-                            }
-                            out.push((doc_id.to_string(), ptr.clone()));
-                            true
-                        };
-
-                        let mut full = false;
-                        if *reverse {
-                            for (_, ids) in range_iter.rev() {
-                                for doc_id in ids.iter().rev() {
-                                    if !push(doc_id) {
-                                        full = true;
-                                        break;
-                                    }
-                                }
-                                if full { break; }
-                            }
-                        } else {
-                            for (_, ids) in range_iter {
-                                for doc_id in ids {
-                                    if !push(doc_id) {
-                                        full = true;
-                                        break;
-                                    }
-                                }
-                                if full { break; }
-                            }
-                        }
-                        }
-                    }
-                }
-                Ok(out)
-            }
-
-            ScanType::CursorIndex { index_id, start, end, reverse } => {
-                let mut out = Vec::with_capacity(max_ids.min(256));
-                if let Some(idx) = indexes.composite.get(*index_id) {
-                    let iter = idx.tree.range((start.clone(), end.clone()));
-                    
-                    // CRITICAL FIX: Iterate lazily to prevent massive memory allocation
-                    if *reverse {
-                        for (_, doc_id) in iter.rev() {
-                            if let Some(ptr) = storage.index.get(doc_id.as_ref()) {
-                                if !matches!(ptr, Pointer::Deleted { .. }) {
-                                    out.push((doc_id.to_string(), ptr.clone()));
-                                    if out.len() >= max_ids { break; }
-                                }
-                            }
-                        }
-                    } else {
-                        for (_, doc_id) in iter {
-                            if let Some(ptr) = storage.index.get(doc_id.as_ref()) {
-                                if !matches!(ptr, Pointer::Deleted { .. }) {
-                                    out.push((doc_id.to_string(), ptr.clone()));
-                                    if out.len() >= max_ids { break; }
-                                }
-                            }
-                        }
-                    }
-                }
-                Ok(out)
-            }
-
             ScanType::VectorKnn { field, query, metric, extra } => {
                 // Two-stage rescore: the search's int8 distances prune to
                 // rescore_n, then exact rescore orders THOSE. ANN can only
@@ -5611,14 +4415,16 @@ impl ParallelQueryExecutor {
         }
     }
 
-    /// Covering read (hakodb#388): a composite scan whose fields cover the
-    /// result answers from the index bytes — the document body is never
-    /// walked, so a page costs one header parse per row instead of a full
-    /// field walk.
+    /// Covering read (hakodb#388): a composite/secondary range scan whose
+    /// fields cover the result answers from the index key bytes - the
+    /// document body is never walked, so a page costs one header parse per
+    /// row instead of a full field walk.
     ///
-    /// Fail-closed: a shape the index cannot answer (a field the composite
-    /// does not carry, a value the key does not encode losslessly) falls
-    /// back to the pointer path — row by row.
+    /// The rows come from the shared candidate stream; the offset page uses
+    /// the shared offset rule and the tombstone/pointer resolution is the
+    /// candidate's `resolve_ptr` rule. Fail-closed: a shape the index cannot
+    /// answer (a field the composite does not carry, a value the key does not
+    /// encode losslessly) falls back to the pointer path - row by row.
     fn execute_covering_scan(
         &self,
         storage_arc: &Arc<RwLock<StorageEngine>>,
@@ -5626,96 +4432,88 @@ impl ParallelQueryExecutor {
         plan: &QueryPlan,
         skip_in_scan: usize,
         max_ids: usize,
-    ) -> Option<Vec<(String, HakoDoc)>> {
-        let cover = prepare_covering(plan, indexes)?;
+    ) -> Result<Option<Vec<(String, HakoDoc)>>> {
+        let Some(cover) = prepare_covering(plan, indexes) else {
+            return Ok(None);
+        };
         let storage = storage_arc.read().unwrap();
         let mut out: Vec<(String, HakoDoc)> = Vec::new();
         let mut values: Vec<Value> = Vec::with_capacity(match &cover.source {
             CoveringSource::Composite { wanted, .. } => wanted.len(),
             CoveringSource::Secondary { .. } => 0,
         });
-        let mut skipped = 0usize;
+        let pass = ScanPass {
+            limit: None,
+            offset: Some(skip_in_scan),
+            apply_offset: skip_in_scan > 0,
+            sorted_offset: None,
+            resolve: false,
+        };
         match &plan.scan {
-            ScanType::CompositeIndexRange { index_id, ranges, reverse } => {
-                let idx = indexes.composite.get(*index_id)?;
+            ScanType::CompositeIndexRange { index_id, .. } => {
+                let Some(idx) = indexes.composite.get(*index_id) else {
+                    return Ok(None);
+                };
                 let def = &idx.definition;
-                for (start_bound, end_bound) in ranges {
-                    // An inverted range (a filter that cannot match) would panic
-                    // the map, and it matches no row (#473).
-                    if Self::range_is_empty(start_bound, end_bound) {
-                        continue;
-                    }
-                    let iter = idx.tree.range((start_bound.clone(), end_bound.clone()));
-                    if *reverse {
-                        for (key, doc_id) in iter.rev() {
-                            if skipped < skip_in_scan {
-                                skipped += 1;
-                                continue;
-                            }
-                            if Self::covering_composite_row(
-                                &storage, plan, &cover, def, key.as_bytes(), doc_id,
-                                &mut values, &mut out,
-                            ) && out.len() >= max_ids
-                            {
-                                break;
-                            }
-                        }
-                    } else {
-                        for (key, doc_id) in iter {
-                            if skipped < skip_in_scan {
-                                skipped += 1;
-                                continue;
-                            }
-                            if Self::covering_composite_row(
-                                &storage, plan, &cover, def, key.as_bytes(), doc_id,
-                                &mut values, &mut out,
-                            ) && out.len() >= max_ids
-                            {
-                                break;
-                            }
-                        }
-                    }
-                    if out.len() >= max_ids {
-                        break;
-                    }
-                }
-            }
-            ScanType::SecondaryIndexRange { field, start, end, reverse } => {
-                let sec = indexes.secondary.get(&plan.collection)?.get(field.as_str())?;
-                if !Self::range_is_empty(start, end) {
-                    let range_iter = sec.get_map().range((start.clone(), end.clone()));
-                    let mut push = |key: &crate::index::index_key::IndexKey,
-                                    doc_id: &Arc<str>|
-                     -> bool {
-                        if skipped < skip_in_scan {
-                            skipped += 1;
-                            return true;
-                        }
-                        Self::covering_secondary_row(
-                            &storage, plan, &cover, key.as_bytes(), doc_id, &mut out,
+                visit_candidates(
+                    &storage,
+                    indexes,
+                    plan,
+                    &plan.scan,
+                    pass,
+                    &mut |candidate, key, _| {
+                        let Some(ptr) = candidate.resolve_ptr(&storage) else {
+                            return Ok(out.len() < max_ids);
+                        };
+                        let Some(key) = key else {
+                            return Ok(out.len() < max_ids);
+                        };
+                        Self::covering_composite_row(
+                            &storage,
+                            plan,
+                            &cover,
+                            def,
+                            key,
+                            candidate.id,
+                            ptr,
+                            &mut values,
+                            &mut out,
                         );
-                        out.len() < max_ids
-                    };
-                    if *reverse {
-                        'scan: for (key, ids) in range_iter.rev() {
-                            for doc_id in ids.iter().rev() {
-                                if !push(key, doc_id) {
-                                    break 'scan;
-                                }
-                            }
-                        }
-                    } else {
-                        'scan: for (key, ids) in range_iter {
-                            for doc_id in ids.iter() {
-                                if !push(key, doc_id) {
-                                    break 'scan;
-                                }
-                            }
-                        }
-                    }
-                }
+                        Ok(out.len() < max_ids)
+                    },
+                )?;
             }
-            _ => return None,
+            ScanType::SecondaryIndexRange { .. } => {
+                visit_candidates(
+                    &storage,
+                    indexes,
+                    plan,
+                    &plan.scan,
+                    pass,
+                    &mut |candidate, key, shared_id| {
+                        let Some(ptr) = candidate.resolve_ptr(&storage) else {
+                            return Ok(out.len() < max_ids);
+                        };
+                        let Some(key) = key else {
+                            return Ok(out.len() < max_ids);
+                        };
+                        let Some(shared_id) = shared_id else {
+                            return Ok(out.len() < max_ids);
+                        };
+                        Self::covering_secondary_row(
+                            &storage,
+                            plan,
+                            &cover,
+                            key,
+                            shared_id,
+                            ptr,
+                            &mut out,
+                        );
+                        Ok(out.len() < max_ids)
+                    },
+                )?;
+            }
+            _ => return Ok(None),
         }
         // A row that fell back to the document can carry a blob link - the
         // fast path resolves those after its decode loop, so do the same.
@@ -5733,28 +4531,19 @@ impl ParallelQueryExecutor {
             }
         }
         COVERING_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(out)
+        Ok(Some(out))
     }
 
-    /// The live pointer for a covering row and its write timestamp (#774):
-    /// the timestamp is parsed from the document header bytes; liveness is
-    /// the primary map's tombstone check.
-    fn covering_live_time(storage: &StorageEngine, doc_id: &str) -> Option<i64> {
-        let ptr = storage.index.get(doc_id)?;
-        Self::covering_live_time_of(storage, ptr)
-    }
-
+    /// The write timestamp of a covering row (#774): parsed from the document
+    /// header bytes; the pointer is already resolved live by the candidate.
     fn covering_live_time_of(storage: &StorageEngine, ptr: &Pointer) -> Option<i64> {
-        if matches!(ptr, Pointer::Deleted { .. }) {
-            return None;
-        }
         match ptr {
             Pointer::Inlined(shared) | Pointer::BlobPendingData { data: shared, .. } => {
                 crate::document::hako_doc::encoded_time(shared)
             }
             Pointer::BlobPending(doc) => Some(doc._time),
             other => {
-                let bytes = storage.read_pointer_shared(other).ok().flatten()?;
+                let bytes = Candidate::bytes_of(storage, other).ok().flatten()?;
                 crate::document::hako_doc::encoded_time(&bytes)
             }
         }
@@ -5771,6 +4560,7 @@ impl ParallelQueryExecutor {
         def: &crate::index::composite::definition::CompositeIndexDefinition,
         key: &[u8],
         doc_id: &str,
+        ptr: &Pointer,
         values: &mut Vec<Value>,
         out: &mut Vec<(String, HakoDoc)>,
     ) -> bool {
@@ -5790,9 +4580,9 @@ impl ParallelQueryExecutor {
         // apart - that row comes from the document.
         let ambiguous_null = decoded && values.iter().any(|v| matches!(v, Value::Null));
         if !decoded || ambiguous_null {
-            return Self::covering_doc_fallback(storage, plan, cover, doc_id, out);
+            return Self::covering_doc_fallback(storage, plan, cover, doc_id, ptr, out);
         }
-        let time = match Self::covering_live_time(storage, doc_id) {
+        let time = match Self::covering_live_time_of(storage, ptr) {
             Some(t) => t,
             None => return false,
         };
@@ -5815,41 +4605,34 @@ impl ParallelQueryExecutor {
         cover: &CoveringScan<'_>,
         key: &[u8],
         doc_id: &Arc<str>,
+        ptr: &Pointer,
         out: &mut Vec<(String, HakoDoc)>,
     ) {
         let value = match crate::index::index_key::decode_scalar(key) {
             Some(v) if !matches!(v, Value::Null) => v,
             _ => {
-                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), out);
+                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), ptr, out);
                 return;
             }
         };
         let extra = match &cover.source {
             CoveringSource::Secondary { extra } => extra.as_deref(),
             CoveringSource::Composite { .. } => {
-                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), out);
+                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), ptr, out);
                 return;
             }
         };
-        // One primary-map lookup per retained row: liveness, timestamp and
-        // the dense column's pointer proof share it (#786).
-        let Some(ptr) = storage.index.get(doc_id.as_ref()) else {
-            return;
-        };
-        if matches!(ptr, Pointer::Deleted { .. }) {
-            return;
-        }
         let time = match Self::covering_live_time_of(storage, ptr) {
             Some(t) => t,
             None => {
-                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), out);
+                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), ptr, out);
                 return;
             }
         };
         let scan_field = match &plan.scan {
             ScanType::SecondaryIndexRange { field, .. } => field.as_str(),
             _ => {
-                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), out);
+                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), ptr, out);
                 return;
             }
         };
@@ -5858,19 +4641,19 @@ impl ParallelQueryExecutor {
         for name in &cover.names {
             if name.as_ref() == scan_field {
                 let Some(v) = scan_value.take() else {
-                    let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), out);
+                    let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), ptr, out);
                     return;
                 };
                 fields.push((name.clone(), v));
             } else if extra.is_some_and(|e| e == name.as_ref()) {
                 let Some(v) = storage.column_value_shared(doc_id, name, ptr) else {
-                    let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), out);
+                    let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), ptr, out);
                     return;
                 };
                 fields.push((name.clone(), v));
             } else {
                 // Name outside the claimed key + column source: fail closed.
-                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), out);
+                let _ = Self::covering_doc_fallback(storage, plan, cover, doc_id.as_ref(), ptr, out);
                 return;
             }
         }
@@ -5884,19 +4667,14 @@ impl ParallelQueryExecutor {
         plan: &QueryPlan,
         cover: &CoveringScan<'_>,
         doc_id: &str,
+        ptr: &Pointer,
         out: &mut Vec<(String, HakoDoc)>,
     ) -> bool {
-        let Some(ptr) = storage.index.get(doc_id) else { return false; };
-        if matches!(ptr, Pointer::Deleted { .. }) {
-            return false;
-        }
-        let Ok(Some(bytes)) = storage.read_pointer_shared(ptr) else { return false; };
-        if let Some(doc) = crate::query::executor::worker::unified_match_projected_doc(
-            doc_id,
+        let Ok(Some(bytes)) = Candidate::bytes_of(storage, ptr) else { return false; };
+        if let Some(doc) = crate::query::executor::worker::residual_build(
             &bytes,
             plan,
             &cover.prefixes,
-            &mut crate::query::executor::worker::BlobCtx::new(storage.blob_manager.as_ref()),
         ) {
             out.push((doc_id.to_string(), doc));
             true
