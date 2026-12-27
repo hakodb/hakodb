@@ -202,6 +202,7 @@ pub fn run_task(task: QueryTask) -> Vec<(String, HakoDoc)> {
     let proj_prefixes = crate::document::value::projection_prefixes(&task.plan.projection);
     let match_keys = crate::query::match_key::MatchKeys::compile_fast_eq(&task.plan.filters);
     let matcher = super::scan::Matcher::new(&task.plan, match_keys.as_ref());
+    let mut blob_ctx = BlobCtx::new(storage_guard.blob_manager.as_ref());
 
     for (id, pointer) in task.docs {
         // ponytail: same borrowed-Inlined fast path as execute() - decode
@@ -213,8 +214,8 @@ pub fn run_task(task: QueryTask) -> Vec<(String, HakoDoc)> {
                     &shared,
                     &task.plan,
                     &matcher,
-                    &storage_guard,
                     &proj_prefixes,
+                    &mut blob_ctx,
                     &mut out,
                 );
             }
@@ -225,8 +226,8 @@ pub fn run_task(task: QueryTask) -> Vec<(String, HakoDoc)> {
                         &bytes,
                         &task.plan,
                         &matcher,
-                        &storage_guard,
                         &proj_prefixes,
+                        &mut blob_ctx,
                         &mut out,
                     );
                 }
@@ -258,11 +259,11 @@ fn decode_row(
     bytes: &[u8],
     plan: &crate::query::plan::QueryPlan,
     matcher: &super::scan::Matcher<'_>,
-    storage: &crate::storage::engine::StorageEngine,
     prefixes: &[&str],
+    blob_ctx: &mut BlobCtx<'_>,
     out: &mut Vec<(String, HakoDoc)>,
 ) {
-    if !matcher.accepts(storage, &id, bytes, false) {
+    if !matcher.accepts(&id, bytes, false, blob_ctx) {
         return;
     }
     if let Some(doc) = residual_build(bytes, plan, prefixes) {
@@ -278,6 +279,7 @@ pub fn run_task_projected(task: QueryTask) -> Vec<(String, Vec<(String, Value)>)
     let match_keys = crate::query::match_key::MatchKeys::compile_fast_eq(&task.plan.filters);
     let matcher = super::scan::Matcher::new(&task.plan, match_keys.as_ref());
     let trusted = super::scan::scan_rows_are_matches(&task.plan);
+    let mut blob_ctx = BlobCtx::new(storage_guard.blob_manager.as_ref());
 
     for (id, pointer) in task.docs {
         if trusted {
@@ -288,7 +290,7 @@ pub fn run_task_projected(task: QueryTask) -> Vec<(String, Vec<(String, Value)>)
         }
         // ponytail: shared read - projected match borrows, no clone.
         if let Ok(Some(bytes)) = storage_guard.read_pointer_shared(&pointer) {
-            if !matcher.accepts(&storage_guard, &id, &bytes, false) {
+            if !matcher.accepts(&id, &bytes, false, &mut blob_ctx) {
                 continue;
             }
             if let Some(fields) = matched_projected_fields(&bytes, &task.plan, &proj_prefixes) {

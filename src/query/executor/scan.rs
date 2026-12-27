@@ -77,6 +77,27 @@ impl<'a> Candidate<'a> {
         Self::bytes_of(storage, ptr).ok().flatten()
     }
 
+    /// The candidate's bytes as a borrowed slice when the pointer already
+    /// holds them (`Inlined` / `BlobPendingData`), else one owned read with
+    /// no `Arc` wrapping (#803): the hot residual match path needs no shared
+    /// ownership per candidate.
+    #[inline(always)]
+    pub(crate) fn borrowed_bytes<'s>(
+        &'s self,
+        storage: &'s StorageEngine,
+    ) -> Option<std::borrow::Cow<'s, [u8]>> {
+        use std::borrow::Cow;
+        let ptr = self.raw_ptr(storage)?;
+        match ptr {
+            Pointer::Inlined(shared) => Some(Cow::Borrowed(shared.as_slice())),
+            Pointer::BlobPendingData { data, .. } => Some(Cow::Borrowed(data.as_slice())),
+            other => storage
+                .read_pointer_internal(other, true)
+                .ok()
+                .flatten()
+                .map(Cow::Owned),
+        }
+    }
 }
 
 /// The scan window passed into the candidate stream. The offset/limit rules
@@ -465,7 +486,11 @@ where
                 return Ok(true);
             }
             // Collect the per-posting walk in one closure so the direction
-            // arms share the same offset/budget/liveness rule.
+            // arms share the same offset/budget/liveness rule. The OFFSET
+            // skip is handled per posting bucket beforehand (#803): a whole
+            // bucket inside the skipped prefix costs one length check, not a
+            // per-posting branch/closure call, and it stays ahead of the
+            // storage lookup.
             let mut push = |key: &'a crate::index::index_key::IndexKey,
                             doc_id: &'a Arc<str>|
              -> Result<bool> {
@@ -474,28 +499,26 @@ where
                     if emitted >= max_ids {
                         return Ok(false);
                     }
-                    // The OFFSET skip stays ahead of the storage lookup: the
-                    // skipped postings are not read.
-                    if skipped < skip_in_scan {
-                        skipped += 1;
-                        return Ok(true);
-                    }
                     let Some(ptr) = resolve_live(storage, live.as_ref(), id, None) else {
                         return Ok(true);
                     };
                     emitted += 1;
                     visit(Candidate { id, ptr: Some(ptr) }, Some(key.as_bytes()), Some(doc_id))
                 } else {
-                    if skipped < skip_in_scan {
-                        skipped += 1;
-                        return Ok(true);
-                    }
                     visit(Candidate { id, ptr: None }, Some(key.as_bytes()), Some(doc_id))
                 }
             };
             if *reverse {
                 'scan: for (key, ids) in range_iter.rev() {
-                    for doc_id in ids.iter().rev() {
+                    let n = ids.len();
+                    let rem = if skipped < skip_in_scan {
+                        let rem = (skip_in_scan - skipped).min(n);
+                        skipped += rem;
+                        rem
+                    } else {
+                        0
+                    };
+                    for doc_id in ids[..n - rem].iter().rev() {
                         if !push(key, doc_id)? {
                             break 'scan;
                         }
@@ -503,7 +526,15 @@ where
                 }
             } else {
                 'scan: for (key, ids) in range_iter {
-                    for doc_id in ids.iter() {
+                    let n = ids.len();
+                    let rem = if skipped < skip_in_scan {
+                        let rem = (skip_in_scan - skipped).min(n);
+                        skipped += rem;
+                        rem
+                    } else {
+                        0
+                    };
+                    for doc_id in ids[rem..].iter() {
                         if !push(key, doc_id)? {
                             break 'scan;
                         }
@@ -735,33 +766,30 @@ impl<'a> Matcher<'a> {
 
     pub(crate) fn accepts(
         &self,
-        storage: &StorageEngine,
         id: &str,
         bytes: &[u8],
         strict_keys: bool,
+        blob_ctx: &mut crate::query::executor::worker::BlobCtx<'_>,
     ) -> bool {
         if !self.need_match
             || (self.plan.filters_satisfied_by_index && !index_update_in_flight(self.plan))
         {
             return true;
         }
-        self.accepts_untrusted(storage, id, bytes, strict_keys)
+        self.accepts_untrusted_with(id, bytes, strict_keys, blob_ctx)
     }
 
     /// The untrusted residual lane decision: every predicate goes through the
     /// compiled keys or the generic matcher (the one matcher rule; no
     /// trust/stale branch on the per-candidate hot path).
     #[inline]
-    pub(crate) fn accepts_untrusted(
+    pub(crate) fn accepts_untrusted_with(
         &self,
-        storage: &StorageEngine,
         id: &str,
         bytes: &[u8],
         strict_keys: bool,
+        blob_ctx: &mut crate::query::executor::worker::BlobCtx<'_>,
     ) -> bool {
-        let blob_ctx = &mut crate::query::executor::worker::BlobCtx::new(
-            storage.blob_manager.as_ref(),
-        );
         match self.keys {
             Some(keys) => crate::query::executor::worker::matches_filters_view_cached(
                 id, bytes, self.plan, keys, strict_keys, blob_ctx,

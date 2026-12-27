@@ -440,3 +440,139 @@ fn traverse_cursor_over_dotted_order_matches_the_oracle() {
     q.start_after = Some(vec![Value::Int(1)]);
     assert_eq!(ids(q), vec!["c", "d"]);
 }
+
+#[test]
+fn pushed_offset_range_skips_whole_postings_and_slices_the_boundary_bucket() {
+    let db = open("offset-buckets");
+    // Duplicate keys put several docs in one posting bucket; the query is
+    // index-satisfied so the OFFSET rides the range walk (skip_in_scan > 0).
+    for i in 0..90usize {
+        let mut d = HakoDoc::default();
+        d.insert("key", Value::String(format!("k{:02}", i / 6)));
+        d.insert("score", Value::Int(i as i64));
+        db.put(COLL, &format!("q{i:03}"), &d).expect("put");
+    }
+    assert!(db.await_quiescent(Duration::from_secs(60)));
+
+    // Oracle: the unpaged ordered scan (id order for ties within each key).
+    let full_asc = decoded_ids(
+        &db,
+        Query::new(COLL).order_by("key", true).limit(500),
+    );
+    let full_desc = decoded_ids(
+        &db,
+        Query::new(COLL).order_by("key", false).limit(500),
+    );
+    assert_eq!(full_asc.len(), DOCS + 90);
+    assert_eq!(full_desc.len(), DOCS + 90);
+    for (offset, limit) in [
+        (0usize, 5usize),
+        (1, 4),
+        (6, 7),
+        (35, 10),
+        (89, 5),
+        (500, 5),
+    ] {
+        let q_asc = Query::new(COLL)
+            .order_by("key", true)
+            .offset(offset)
+            .limit(limit);
+        let want_asc: Vec<String> = full_asc.iter().skip(offset).take(limit).cloned().collect();
+        assert_eq!(decoded_ids(&db, q_asc.clone()), want_asc, "asc offset={offset}");
+        assert_eq!(
+            projected_ids(&db, q_asc, &["key", "score"]),
+            want_asc,
+            "asc projected offset={offset}"
+        );
+        let q_desc = Query::new(COLL)
+            .order_by("key", false)
+            .offset(offset)
+            .limit(limit);
+        let want_desc: Vec<String> = full_desc.iter().skip(offset).take(limit).cloned().collect();
+        assert_eq!(decoded_ids(&db, q_desc.clone()), want_desc, "desc offset={offset}");
+        assert_eq!(
+            projected_ids(&db, q_desc, &["key", "score"]),
+            want_desc,
+            "desc projected offset={offset}"
+        );
+    }
+}
+
+#[test]
+fn blob_link_filter_agrees_on_inlined_segment_and_blob_docs() {
+    let dir = dir("blob-link");
+    let cfg = HakoConfig {
+        durability_mode: DurabilityMode::Manual,
+        background_maintenance: false,
+        value_blob_threshold_bytes: 64,
+        max_inlined_memory_bytes: 4096,
+        ..Default::default()
+    };
+    let db = Hako::open(&dir, cfg).expect("open");
+    let blob = vec![9u8; 256];
+    let mut batch = Vec::new();
+    for i in 0..80usize {
+        let mut d = doc(i);
+        // Out-of-line blob on every row (over the 64-byte threshold); the
+        // filter below compares the resolved bytes, so only the i%5==0 rows
+        // carry the target content.
+        let mut bytes = vec![7u8; 256];
+        if i % 5 == 0 {
+            bytes = blob.clone();
+        }
+        d.insert("token", Value::Binary(bytes));
+        if i % 5 == 0 {
+            d.insert("label", Value::String("hit".into()));
+        }
+        batch.push(BatchMutation::Put {
+            collection: COLL.to_string(),
+            doc_id: format!("b{i:04}"),
+            doc: d,
+        });
+    }
+    db.write_batch(batch).expect("seed");
+    db.create_index(COLL, "key").expect("key index");
+    assert!(db.await_quiescent(Duration::from_secs(60)));
+
+    let q = Query::new(COLL)
+        .where_filter("token", Operator::Eq, Value::Binary(blob.clone()))
+        .order_by("key", true)
+        .limit(25)
+        .offset(2);
+    let query_all = |label: &str| {
+        let rows = db.query(q.clone()).expect("decoded");
+        let proj = db
+            .query_projected(q.clone(), &["key".to_string(), "score".to_string()])
+            .expect("projected");
+        let raw = db.query_raw(q.clone()).expect("raw");
+        let json = db.query_json(q.clone()).expect("json");
+        let got: Vec<String> = rows.iter().map(|(id, _)| id.clone()).collect();
+        assert_eq!(got.len(), 14, "{label}: page size (16 matches, offset 2)");
+        assert!(got.iter().all(|id| {
+            let n: usize = id[1..].parse().unwrap();
+            n.is_multiple_of(5)
+        }));
+        assert_eq!(
+            proj.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+            got,
+            "{label}: projected"
+        );
+        assert_eq!(
+            raw.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+            got,
+            "{label}: raw"
+        );
+        assert_eq!(
+            json.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+            got,
+            "{label}: json"
+        );
+        got
+    };
+    let inlined = query_all("inlined");
+    // Compact moves rows into segments; the same page must come back.
+    db.compact().expect("compact");
+    assert!(db.await_quiescent(Duration::from_secs(60)));
+    assert_eq!(query_all("segment"), inlined);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -435,10 +435,18 @@ impl<'a> ResidualPage<'a> {
         if !exact && self.workers > 1 && chunk.len() >= Self::PAR_MIN_ROWS {
             RESIDUAL_PARALLEL_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // The match runs over the whole chunk in parallel; the build runs
-            // only for the rows the page keeps.
+            // only for the rows the page keeps. One BlobCtx per rayon worker
+            // (#803): no per-candidate construction.
             let hits: Vec<bool> = chunk
                 .par_iter()
-                .map(|candidate| self.match_row(candidate))
+                .map_init(
+                    || {
+                        crate::query::executor::worker::BlobCtx::new(
+                            self.storage.blob_manager.as_ref(),
+                        )
+                    },
+                    |blob_ctx, candidate| self.match_row(candidate, blob_ctx),
+                )
                 .collect();
             let room = self.limit.saturating_sub(out.len());
             let mut page: Vec<usize> = Vec::new();
@@ -473,9 +481,12 @@ impl<'a> ResidualPage<'a> {
         }
         // The sequential path stops at the limit: no candidate is visited that
         // the sequential lane would not have visited.
+        let mut blob_ctx = crate::query::executor::worker::BlobCtx::new(
+            self.storage.blob_manager.as_ref(),
+        );
         let mut found = 0usize;
         for candidate in chunk {
-            if !self.match_row(candidate) {
+            if !self.match_row(candidate, &mut blob_ctx) {
                 continue;
             }
             found += 1;
@@ -497,10 +508,15 @@ impl<'a> ResidualPage<'a> {
     }
 
     /// The match step: resolve the pointer/bytes and decide the match through
-    /// the shared predicate rule.
+    /// the shared predicate rule. Bytes are borrowed on the inlined share
+    /// (#803); the blob context is owned by the caller's chunk/worker loop.
     #[inline]
-    fn match_row(&self, candidate: &Candidate<'_>) -> bool {
-        let Some(bytes) = candidate.bytes(self.storage) else {
+    fn match_row(
+        &self,
+        candidate: &Candidate<'_>,
+        blob_ctx: &mut crate::query::executor::worker::BlobCtx<'_>,
+    ) -> bool {
+        let Some(bytes) = candidate.borrowed_bytes(self.storage) else {
             return false;
         };
         crate::query::executor::worker::matches_filters_view_cached(
@@ -509,9 +525,7 @@ impl<'a> ResidualPage<'a> {
             self.plan,
             self.keys,
             self.strict_keys,
-            &mut crate::query::executor::worker::BlobCtx::new(
-                self.storage.blob_manager.as_ref(),
-            ),
+            blob_ctx,
         )
     }
 
@@ -1211,12 +1225,14 @@ impl ParallelQueryExecutor {
             let match_keys =
                 crate::query::match_key::MatchKeys::compile_fast_eq(&plan.filters);
             let matcher = Matcher::new(&plan, match_keys.as_ref());
-            let push_row =
+            let mut push_blob_ctx =
+                crate::query::executor::worker::BlobCtx::new(storage_guard.blob_manager.as_ref());
+            let mut push_row =
                 |id: String,
                  bytes: &[u8],
                  populate: Option<(&crate::engine::engine::Hako, u64)>,
                  results: &mut Vec<(String, RowRef)>| {
-                    if !matcher.accepts(&storage_guard, &id, bytes, false) {
+                    if !matcher.accepts(&id, bytes, false, &mut push_blob_ctx) {
                         return;
                     }
                     if !plan.projection.is_empty() {
@@ -1508,6 +1524,8 @@ impl ParallelQueryExecutor {
         // resolve blob links to their bytes.
         let storage = storage_arc.read().unwrap();
         let sort_blobs = storage.blob_manager.as_deref();
+        let mut blob_ctx =
+            crate::query::executor::worker::BlobCtx::new(storage.blob_manager.as_ref());
         // Max-heap of the K best so far: peek is the worst kept; a better
         // arrival evicts it. (NOT Reverse: that would peak the best and
         // freeze the heap on the first K scanned.)
@@ -1518,7 +1536,7 @@ impl ParallelQueryExecutor {
                 let Some(shared) = Candidate::bytes_of(&storage, ptr)? else { continue };
                 let bytes: &[u8] = &shared;
                 let Some(view) = HakoDocView::new(bytes) else { continue };
-                if !matcher.accepts(&storage, id, bytes, false) {
+                if !matcher.accepts(id, bytes, false, &mut blob_ctx) {
                     continue;
                 }
                 let entry = TopEntry {
@@ -1556,7 +1574,7 @@ impl ParallelQueryExecutor {
                         seq += 1;
                         return Ok(true);
                     };
-                    if !matcher.accepts(&storage, candidate.id, bytes, false) {
+                    if !matcher.accepts(candidate.id, bytes, false, &mut blob_ctx) {
                         seq += 1;
                         return Ok(true);
                     }
@@ -3945,6 +3963,8 @@ impl ParallelQueryExecutor {
             let match_keys =
                 crate::query::match_key::MatchKeys::compile_fast_eq(&plan.filters);
             let matcher = Matcher::new(&plan, match_keys.as_ref());
+            let mut fast_blob_ctx =
+                crate::query::executor::worker::BlobCtx::new(storage_guard.blob_manager.as_ref());
 
             for (id, pointer) in docs_to_process {
                 Self::check_cancel(cancel)?;
@@ -3956,7 +3976,7 @@ impl ParallelQueryExecutor {
                 }
                 // ponytail: shared read - projected match borrows, no clone.
                 if let Ok(Some(bytes)) = storage_guard.read_pointer_shared(&pointer) {
-                    if !matcher.accepts(&storage_guard, &id, &bytes, false) {
+                    if !matcher.accepts(&id, &bytes, false, &mut fast_blob_ctx) {
                         continue;
                     }
                     if let Some(mut fields) = crate::query::executor::worker::matched_projected_fields(&bytes, &plan, &build_prefixes) {
