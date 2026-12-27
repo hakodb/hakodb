@@ -301,6 +301,113 @@ fn an_impossible_range_answers_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #802: the chunked posting map (several chunks at 300 distinct keys) must
+/// keep range/point/cursor/offset walks identical to the scan oracle across
+/// inserts, deletes and a snapshot reopen.
+#[test]
+fn chunked_index_range_cursor_and_offset_walks_match_the_scan_oracle() {
+    let dir = temp_dir("chunked-walk");
+    let mut cfg = HakoConfig::default();
+    cfg.durability_mode = DurabilityMode::Manual;
+    {
+        let db = Hako::open(&dir, cfg.clone()).expect("open");
+        let mut docs = Vec::new();
+        for i in 0..300usize {
+            let mut doc = HakoDoc::default();
+            doc.insert("rank", Value::Int(i as i64));
+            // Duplicate bucket for the range-set parity below.
+            doc.insert("bucket", Value::Int((i % 17) as i64));
+            docs.push((format!("d{i:04}"), doc));
+        }
+        seed(&db, &docs);
+        db.create_index("idx", "rank").expect("rank index");
+        db.create_index("idx", "bucket").expect("bucket index");
+        ready(&db);
+
+        let check = |db: &Hako, label: &str| {
+            for (asc, offset, limit) in [
+                (true, 0usize, 25usize),
+                (true, 1, 20),
+                (true, 63, 10),
+                (true, 64, 10),
+                (true, 128, 30),
+                (true, 299, 5),
+                (true, 400, 5),
+                (false, 0, 25),
+                (false, 64, 10),
+                (false, 250, 40),
+            ] {
+                let base = |c: &str| {
+                    Query::new(c)
+                        .order_by("rank", asc)
+                        .offset(offset)
+                        .limit(limit)
+                };
+                same_order(db, &format!("{label} asc={asc} off={offset}"), base);
+            }
+            // Cursor anchors around chunk boundaries.
+            for asc in [true, false] {
+                for anchor in [0i64, 63, 64, 127, 128, 299] {
+                    let base = |c: &str| {
+                        let mut q = Query::new(c).order_by("rank", asc);
+                        if asc {
+                            q.start_after = Some(vec![Value::Int(anchor)]);
+                        } else {
+                            q.end_before = Some(vec![Value::Int(anchor)]);
+                        }
+                        q
+                    };
+                    same_order(db, &format!("{label} cursor asc={asc} anchor={anchor}"), base);
+                }
+            }
+            // Multi-doc buckets: range sets agree with the scan (order is
+            // the same within a bucket; the set check covers unordered).
+            same_set(db, &format!("{label} bucket-range"), |c| {
+                Query::new(c)
+                    .where_filter("bucket", Operator::Gte, Value::Int(3))
+                    .where_filter("bucket", Operator::Lte, Value::Int(11))
+            });
+            // Point lookup on both sides of a chunk and at the end.
+            for key in [0i64, 63, 64, 127, 200, 299, 350] {
+                let q = |c: &str| {
+                    Query::new(c).where_filter("rank", Operator::Eq, Value::Int(key))
+                };
+                let mut got = ids(db, q("idx"));
+                let mut want = ids(db, q("scan"));
+                got.sort();
+                want.sort();
+                assert_eq!(got, want, "{label} point {key}");
+            }
+        };
+        check(&db, "initial");
+
+        // Delete rows across chunk boundaries, then re-check.
+        for i in (0..300).step_by(7) {
+            db.delete("idx", &format!("d{i:04}")).expect("delete idx");
+            db.delete("scan", &format!("d{i:04}")).expect("delete scan");
+        }
+        ready(&db);
+        check(&db, "deleted");
+        db.export_index_snapshot().expect("snapshot");
+    }
+    {
+        let db = Hako::open(&dir, cfg).expect("reopen");
+        ready(&db);
+        for asc in [true, false] {
+            for (offset, limit) in [(0usize, 25usize), (64, 10), (250, 40)] {
+                let base = |c: &str| {
+                    Query::new(c)
+                        .order_by("rank", asc)
+                        .offset(offset)
+                        .limit(limit)
+                };
+                same_order(&db, &format!("reopen asc={asc} off={offset}"), base);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The same for the numeric types: the two's-complement bytes and the raw
 /// IEEE bits put the negatives after the positives.
 #[test]

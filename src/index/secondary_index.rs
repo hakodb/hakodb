@@ -1,8 +1,7 @@
 use crate::index::index_key::IndexKey;
 use smallvec::SmallVec;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
-use std::ops::{Bound, Deref};
+use std::ops::{Bound, Deref, RangeBounds};
 use std::sync::Arc;
 use serde::{Serialize, Deserialize};
 
@@ -76,6 +75,461 @@ impl<'a> IntoIterator for &'a PostingList {
     }
 }
 
+/// Keys per chunk of [`PostingMap`] (#802). A new unique key shifts at most
+/// one chunk's entries; a range walk iterates contiguous chunk slices.
+const CHUNK_KEYS: usize = 64;
+
+/// Chunked sorted map from an encoded index key to its posting list (#802).
+///
+/// Replaces the outer `BTreeMap<IndexKey, PostingList>`: the sorted entries
+/// live in contiguous chunks (at most `CHUNK_KEYS` entries), so a range walk
+/// steps flat slices instead of chasing tree nodes, can be split at chunk
+/// boundaries, and a write never memmoves the whole collection. The
+/// persisted bytes are the old map's bytes: length followed by sorted
+/// `(key, posting)` entries (custom `Serialize`/`Deserialize` below).
+#[derive(Default, Debug)]
+pub struct PostingMap {
+    chunks: Vec<Vec<(IndexKey, PostingList)>>,
+    len: usize,
+}
+
+impl PostingMap {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.chunks.clear();
+        self.len = 0;
+    }
+
+    /// First chunk whose last key is >= `key` (chunks are non-empty and
+    /// ordered, so the predicate is monotonic).
+    fn chunk_index(&self, key: &IndexKey) -> usize {
+        self.chunks.partition_point(|chunk| {
+            chunk
+                .last()
+                .is_some_and(|(last, _)| last.cmp(key) == Ordering::Less)
+        })
+    }
+
+    pub fn get(&self, key: &IndexKey) -> Option<&PostingList> {
+        let ci = self.chunk_index(key);
+        let chunk = self.chunks.get(ci)?;
+        match chunk.binary_search_by(|(k, _)| k.cmp(key)) {
+            Ok(i) => Some(&chunk[i].1),
+            Err(_) => None,
+        }
+    }
+
+    /// Add `doc_id` to the key's posting bucket, creating the bucket when the
+    /// key is new. Returns whether the posting was added (dedupe keeps the
+    /// old answer false).
+    fn insert_doc(&mut self, key: IndexKey, doc_id: Arc<str>) -> bool {
+        if self.chunks.is_empty() {
+            let mut ids = PostingList::default();
+            ids.insert(doc_id);
+            self.chunks.push(vec![(key, ids)]);
+            self.len = 1;
+            return true;
+        }
+        // Sorted bulk load: the new key sorts after the tail entry.
+        let tail = self.chunks.last().expect("chunks are never empty");
+        if tail
+            .last()
+            .is_some_and(|(last, _)| last.cmp(&key) == Ordering::Less)
+        {
+            if tail.len() >= CHUNK_KEYS {
+                self.chunks.push(Vec::with_capacity(CHUNK_KEYS / 2));
+            }
+            let tail = self.chunks.last_mut().expect("chunks are never empty");
+            let mut ids = PostingList::default();
+            ids.insert(doc_id);
+            tail.push((key, ids));
+            self.len += 1;
+            return true;
+        }
+        let ci = self.chunk_index(&key);
+        if ci == self.chunks.len() {
+            let mut ids = PostingList::default();
+            ids.insert(doc_id);
+            self.chunks.last_mut().expect("chunks are never empty").push((key, ids));
+            self.len += 1;
+            return true;
+        }
+        let chunk = &mut self.chunks[ci];
+        match chunk.binary_search_by(|(k, _)| k.cmp(&key)) {
+            Ok(i) => chunk[i].1.insert(doc_id),
+            Err(i) => {
+                let mut ids = PostingList::default();
+                ids.insert(doc_id);
+                chunk.insert(i, (key, ids));
+                self.len += 1;
+                if chunk.len() > CHUNK_KEYS {
+                    let tail = chunk.split_off(chunk.len() / 2);
+                    self.chunks.insert(ci + 1, tail);
+                }
+                true
+            }
+        }
+    }
+
+    /// Remove `doc_id` from the key's bucket; an emptied bucket drops the key,
+    /// and an emptied chunk drops (small neighbours merge when they fit).
+    fn remove_doc(&mut self, key: &IndexKey, doc_id: &str) -> bool {
+        let ci = self.chunk_index(key);
+        if ci >= self.chunks.len() {
+            return false;
+        }
+        let pos = match self.chunks[ci].binary_search_by(|(k, _)| k.cmp(key)) {
+            Ok(pos) => pos,
+            Err(_) => return false,
+        };
+        if !self.chunks[ci][pos].1.remove(doc_id) {
+            return false;
+        }
+        if self.chunks[ci][pos].1.is_empty() {
+            self.chunks[ci].remove(pos);
+            self.len -= 1;
+            if self.chunks[ci].is_empty() {
+                self.chunks.remove(ci);
+            } else if self.chunks[ci].len() < CHUNK_KEYS / 2 {
+                if ci + 1 < self.chunks.len()
+                    && self.chunks[ci].len() + self.chunks[ci + 1].len() <= CHUNK_KEYS
+                {
+                    let next = self.chunks.remove(ci + 1);
+                    self.chunks[ci].extend(next);
+                } else if ci > 0
+                    && self.chunks[ci - 1].len() + self.chunks[ci].len() <= CHUNK_KEYS
+                {
+                    let cur = self.chunks.remove(ci);
+                    self.chunks[ci - 1].extend(cur);
+                }
+            }
+        }
+        true
+    }
+
+    /// First position (chunk, index) whose key is `>` `key` when `strict`,
+    /// else `>=` `key`. `(chunks.len(), 0)` means past the last entry.
+    fn first_accepting(chunks: &[Vec<(IndexKey, PostingList)>], key: &IndexKey, strict: bool) -> (usize, usize) {
+        let ci = chunks.partition_point(|chunk| match chunk.last() {
+            Some((last, _)) => {
+                if strict {
+                    last.cmp(key) != Ordering::Greater
+                } else {
+                    last.cmp(key) == Ordering::Less
+                }
+            }
+            None => true,
+        });
+        let Some(chunk) = chunks.get(ci) else {
+            return (chunks.len(), 0);
+        };
+        let idx = chunk.partition_point(|(k, _)| {
+            if strict {
+                k.cmp(key) != Ordering::Greater
+            } else {
+                k.cmp(key) == Ordering::Less
+            }
+        });
+        (ci, idx)
+    }
+
+    fn start_pos(chunks: &[Vec<(IndexKey, PostingList)>], bound: Bound<&IndexKey>) -> (usize, usize) {
+        match bound {
+            Bound::Unbounded => (0, 0),
+            Bound::Included(k) => Self::first_accepting(chunks, k, false),
+            Bound::Excluded(k) => Self::first_accepting(chunks, k, true),
+        }
+    }
+
+    fn end_pos(chunks: &[Vec<(IndexKey, PostingList)>], bound: Bound<&IndexKey>) -> (usize, usize) {
+        match bound {
+            Bound::Unbounded => (chunks.len(), 0),
+            Bound::Included(k) => Self::first_accepting(chunks, k, true),
+            Bound::Excluded(k) => Self::first_accepting(chunks, k, false),
+        }
+    }
+
+    /// Forward/reverse iterator over `(key, posting)` entries in the range,
+    /// in the same value order as the old `BTreeMap::range`.
+    pub fn range<R: RangeBounds<IndexKey>>(&self, bounds: R) -> PostingIter<'_> {
+        let (front_chunk, front_idx) = Self::start_pos(&self.chunks, bounds.start_bound());
+        let (back_chunk, back_idx) = Self::end_pos(&self.chunks, bounds.end_bound());
+        PostingIter {
+            chunks: &self.chunks,
+            front_chunk,
+            front_idx,
+            back_chunk,
+            back_idx,
+        }
+    }
+
+    pub fn iter(&self) -> PostingIter<'_> {
+        self.range(..)
+    }
+
+    pub fn keys(&self) -> impl DoubleEndedIterator<Item = &IndexKey> + '_ {
+        self.iter().map(|(k, _)| k)
+    }
+
+    pub fn values(&self) -> impl DoubleEndedIterator<Item = &PostingList> + '_ {
+        self.iter().map(|(_, v)| v)
+    }
+
+    /// Contiguous chunk slices covering the range in ascending order; the
+    /// caller walks slices in reverse (and each slice reversed) for the
+    /// descending order. Splittable by chunk boundary without changing row
+    /// order or early stop (#802).
+    pub fn range_slices<R: RangeBounds<IndexKey>>(&self, bounds: R) -> PostingSlices<'_> {
+        let (front_chunk, front_idx) = Self::start_pos(&self.chunks, bounds.start_bound());
+        let (back_chunk, back_idx) = Self::end_pos(&self.chunks, bounds.end_bound());
+        PostingSlices {
+            chunks: &self.chunks,
+            front_chunk,
+            front_idx,
+            back_chunk,
+            back_idx,
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a PostingMap {
+    type Item = (&'a IndexKey, &'a PostingList);
+    type IntoIter = PostingIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Range iterator over [`PostingMap`] entries, double-ended for `.rev()`.
+pub struct PostingIter<'a> {
+    chunks: &'a [Vec<(IndexKey, PostingList)>],
+    /// Inclusive front position.
+    front_chunk: usize,
+    front_idx: usize,
+    /// Exclusive back position; `(chunks.len(), 0)` is past the last entry.
+    back_chunk: usize,
+    back_idx: usize,
+}
+
+impl<'a> PostingIter<'a> {
+    #[inline]
+    fn exhausted(&self) -> bool {
+        (self.front_chunk, self.front_idx) >= (self.back_chunk, self.back_idx)
+    }
+
+    #[inline]
+    fn advance_front(&mut self) {
+        if self.front_chunk < self.chunks.len()
+            && self.front_idx >= self.chunks[self.front_chunk].len()
+        {
+            self.front_chunk += 1;
+            self.front_idx = 0;
+        }
+    }
+}
+
+impl<'a> Iterator for PostingIter<'a> {
+    type Item = (&'a IndexKey, &'a PostingList);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.exhausted() || self.front_chunk >= self.chunks.len() {
+                return None;
+            }
+            let chunk = &self.chunks[self.front_chunk];
+            if self.front_idx < chunk.len() {
+                let (key, posting) = &chunk[self.front_idx];
+                self.front_idx += 1;
+                self.advance_front();
+                return Some((key, posting));
+            }
+            self.front_chunk += 1;
+            self.front_idx = 0;
+        }
+    }
+}
+
+impl<'a> DoubleEndedIterator for PostingIter<'a> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.exhausted() {
+                return None;
+            }
+            if self.back_chunk >= self.chunks.len() {
+                let last = self.chunks.len().checked_sub(1)?;
+                self.back_chunk = last;
+                self.back_idx = self.chunks[last].len();
+                continue;
+            }
+            if self.back_idx == 0 {
+                if self.back_chunk == 0 {
+                    return None;
+                }
+                self.back_chunk -= 1;
+                self.back_idx = self.chunks[self.back_chunk].len();
+                continue;
+            }
+            self.back_idx -= 1;
+            let (key, posting) = &self.chunks[self.back_chunk][self.back_idx];
+            return Some((key, posting));
+        }
+    }
+}
+
+/// Double-ended iterator over the contiguous chunk slices of a range.
+pub struct PostingSlices<'a> {
+    chunks: &'a [Vec<(IndexKey, PostingList)>],
+    front_chunk: usize,
+    front_idx: usize,
+    back_chunk: usize,
+    back_idx: usize,
+}
+
+impl<'a> Iterator for PostingSlices<'a> {
+    type Item = &'a [(IndexKey, PostingList)];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if (self.front_chunk, self.front_idx) >= (self.back_chunk, self.back_idx)
+                || self.front_chunk >= self.chunks.len()
+            {
+                return None;
+            }
+            let chunk = &self.chunks[self.front_chunk];
+            let start = self.front_idx;
+            let end = if self.front_chunk == self.back_chunk {
+                self.back_idx
+            } else {
+                chunk.len()
+            };
+            if start < end {
+                if self.front_chunk == self.back_chunk {
+                    self.front_idx = self.back_idx;
+                } else {
+                    self.front_chunk += 1;
+                    self.front_idx = 0;
+                }
+                return Some(&chunk[start..end]);
+            }
+            self.front_chunk += 1;
+            self.front_idx = 0;
+        }
+    }
+}
+
+impl<'a> DoubleEndedIterator for PostingSlices<'a> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        loop {
+            if (self.front_chunk, self.front_idx) >= (self.back_chunk, self.back_idx) {
+                return None;
+            }
+            if self.back_chunk >= self.chunks.len() {
+                let last = self.chunks.len().checked_sub(1)?;
+                self.back_chunk = last;
+                self.back_idx = self.chunks[last].len();
+                continue;
+            }
+            if self.back_idx == 0 {
+                if self.back_chunk == 0 {
+                    return None;
+                }
+                self.back_chunk -= 1;
+                self.back_idx = self.chunks[self.back_chunk].len();
+                continue;
+            }
+            let chunk = &self.chunks[self.back_chunk];
+            let start = if self.front_chunk == self.back_chunk {
+                self.front_idx
+            } else {
+                0
+            };
+            let end = self.back_idx;
+            if start < end {
+                if self.front_chunk == self.back_chunk {
+                    self.back_idx = self.front_idx;
+                } else {
+                    self.back_chunk -= 1;
+                    self.back_idx = if self.back_chunk < self.chunks.len() {
+                        self.chunks[self.back_chunk].len()
+                    } else {
+                        0
+                    };
+                }
+                return Some(&chunk[start..end]);
+            }
+            self.back_idx = 0;
+        }
+    }
+}
+
+impl Serialize for PostingMap {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.len))?;
+        for (key, posting) in self.iter() {
+            map.serialize_entry(key, posting)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for PostingMap {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MapVisitor;
+        impl<'de> serde::de::Visitor<'de> for MapVisitor {
+            type Value = PostingMap;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a posting map")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut entries: Vec<(IndexKey, PostingList)> =
+                    Vec::with_capacity(map.size_hint().unwrap_or(0));
+                while let Some((key, posting)) = map.next_entry::<IndexKey, PostingList>()? {
+                    entries.push((key, posting));
+                }
+                if !entries.windows(2).all(|w| w[0].0.cmp(&w[1].0) != Ordering::Greater) {
+                    // Old snapshots persisted the raw-byte map order; the
+                    // BTreeMap load re-sorted by value order - same here.
+                    entries.sort_by(|a, b| a.0.cmp(&b.0));
+                }
+                let mut chunks: Vec<Vec<(IndexKey, PostingList)>> =
+                    Vec::with_capacity(entries.len() / CHUNK_KEYS + 1);
+                let mut iter = entries.into_iter().peekable();
+                let mut len = 0usize;
+                while iter.peek().is_some() {
+                    let mut chunk = Vec::with_capacity(CHUNK_KEYS);
+                    while chunk.len() < CHUNK_KEYS {
+                        if let Some(entry) = iter.next() {
+                            chunk.push(entry);
+                        } else {
+                            break;
+                        }
+                    }
+                    len += chunk.len();
+                    chunks.push(chunk);
+                }
+                Ok(PostingMap { chunks, len })
+            }
+        }
+        deserializer.deserialize_map(MapVisitor)
+    }
+}
+
 #[derive(Default, Debug, Serialize)]
 pub struct SecondaryIndex {
     /// The postings, keyed by the encoded value. The map orders the keys by
@@ -83,7 +537,7 @@ pub struct SecondaryIndex {
     /// order put the negative Ints after the positives and sorted the
     /// Strings by length first, so a range pushdown and an ORDER BY that
     /// rode the index answered with the wrong rows.
-    map: BTreeMap<IndexKey, PostingList>,
+    map: PostingMap,
     /// The number of documents in the postings (#476). The index holds only
     /// the documents that CARRY the field, so this count is what tells the
     /// planner whether the index covers the whole collection - without it
@@ -210,7 +664,7 @@ fn is_bridge_int_key(bytes: &[u8]) -> bool {
 /// snapshot written before the count existed still loads.
 impl<'de> Deserialize<'de> for SecondaryIndex {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let map = BTreeMap::<IndexKey, PostingList>::deserialize(deserializer)?;
+        let map = PostingMap::deserialize(deserializer)?;
         let doc_count = map.values().map(|ids| ids.len()).sum();
         let (mut has_noncanonical_numeric_string, mut has_numeric_string, mut has_bool_key) =
             (false, false, false);
@@ -246,7 +700,7 @@ impl<'de> Deserialize<'de> for SecondaryIndex {
 
 impl SecondaryIndex {
 
-    pub fn get_map(&self) -> &BTreeMap<IndexKey, PostingList> {
+    pub fn get_map(&self) -> &PostingMap {
         &self.map
     }
 
@@ -321,7 +775,7 @@ impl SecondaryIndex {
 
     pub fn insert(&mut self, key: IndexKey, doc_id: String) {
         self.note_key(key.as_bytes());
-        if self.map.entry(key).or_default().insert(Arc::from(doc_id)) {
+        if self.map.insert_doc(key, Arc::from(doc_id)) {
             self.doc_count += 1;
         }
     }
@@ -333,24 +787,15 @@ impl SecondaryIndex {
     pub fn insert_borrowed(&mut self, key: &[u8], doc_id: Arc<str>) {
         self.note_key(key);
         let probe = IndexKey::from_bytes(key);
-        let added = match self.map.get_mut(&probe) {
-            Some(ids) => ids.insert(doc_id),
-            None => self.map.entry(probe).or_default().insert(doc_id),
-        };
-        if added {
+        if self.map.insert_doc(probe, doc_id) {
             self.doc_count += 1;
         }
     }
 
     pub fn remove(&mut self, key: &[u8], doc_id: &str) {
         let probe = IndexKey::from_bytes(key);
-        if let Some(ids) = self.map.get_mut(&probe) {
-            if ids.remove(doc_id) {
-                self.doc_count -= 1;
-            }
-            if ids.is_empty() {
-                self.map.remove(&probe);
-            }
+        if self.map.remove_doc(&probe, doc_id) {
+            self.doc_count -= 1;
         }
     }
 
@@ -381,6 +826,7 @@ impl SecondaryIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::document::value::Value;
     use std::collections::{BTreeMap, BTreeSet};
 
     /// The persisted bytes must not change: the map's key type changed (the
@@ -526,5 +972,153 @@ mod tests {
         assert_eq!(ids, vec!["d0", "d2", "d3"]);
         let back = bincode::serialize(&loaded).expect("re-serialize");
         assert_eq!(bytes, back, "snapshot bytes stable across load");
+    }
+
+    /// #802: the chunked map must answer exactly like the old `BTreeMap`
+    /// for get/insert/remove/range/reverse/slices, split and merge the
+    /// chunks on growth and shrink, and keep the persisted bytes identical.
+    #[test]
+    fn posting_map_matches_btreemap_across_chunk_boundaries() {
+        use std::ops::Bound;
+        let mut oracle: BTreeMap<IndexKey, BTreeSet<Arc<str>>> = BTreeMap::new();
+        let mut map = PostingMap::default();
+        // Deterministic pseudo-random keys/ids crossing several chunks.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for step in 0..600usize {
+            let k = (next() % 200) as i64 - 100;
+            let key_bytes = crate::index::index_key::encode_scalar(&Value::Int(k));
+            let id = format!("d{:04}", next() % 40);
+            let key = IndexKey::from_bytes(&key_bytes);
+            if step % 3 == 2 {
+                // Remove path (bucket empty drops the key and may merge).
+                let existed = oracle
+                    .get_mut(&key)
+                    .map(|set| set.remove(id.as_str()))
+                    .unwrap_or(false);
+                assert_eq!(map.remove_doc(&key, &id), existed, "remove step {step}");
+                if oracle.get(&key).is_some_and(|set| set.is_empty()) {
+                    // Oracle drops the emptied bucket like the index does.
+                    oracle.remove(&key);
+                }
+            } else {
+                let added = oracle
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(Arc::<str>::from(id.as_str()));
+                assert_eq!(map.insert_doc(key.clone(), Arc::from(id.as_str())), added, "insert step {step}");
+            }
+            assert_eq!(map.len(), oracle.len(), "len step {step}");
+            if step % 50 == 0 {
+                for (k, ids) in &oracle {
+                    let got = map.get(k).expect("key present");
+                    let want: Vec<&str> = ids.iter().map(|s| s.as_ref()).collect();
+                    let got: Vec<&str> = got.iter().map(|s| s.as_ref()).collect();
+                    assert_eq!(got, want, "get step {step}");
+                }
+            }
+        }
+        // Full walk, reverse walk, range bounds in both directions.
+        let full: Vec<(Vec<u8>, Vec<String>)> = map
+            .iter()
+            .map(|(k, ids)| (k.as_bytes().to_vec(), ids.iter().map(|s| s.to_string()).collect()))
+            .collect();
+        let want_full: Vec<(Vec<u8>, Vec<String>)> = oracle
+            .iter()
+            .map(|(k, ids)| (k.as_bytes().to_vec(), ids.iter().map(|s| s.to_string()).collect()))
+            .collect();
+        assert_eq!(full, want_full, "full order");
+        let rev_keys: Vec<Vec<u8>> = map.keys().rev().map(|k| k.as_bytes().to_vec()).collect();
+        let want_rev: Vec<Vec<u8>> = oracle.keys().rev().map(|k| k.as_bytes().to_vec()).collect();
+        assert_eq!(rev_keys, want_rev, "reverse order");
+        for (lo, hi, lo_inc, hi_inc) in [
+            (-50i64, 50i64, true, true),
+            (-50, 50, false, true),
+            (-50, 50, true, false),
+            (-100, 20, false, false),
+            (-20, 200, true, true),
+        ] {
+            let lo_key = IndexKey::from_bytes(&crate::index::index_key::encode_scalar(&Value::Int(lo)));
+            let hi_key = IndexKey::from_bytes(&crate::index::index_key::encode_scalar(&Value::Int(hi)));
+            let sb = if lo_inc { Bound::Included(lo_key.clone()) } else { Bound::Excluded(lo_key.clone()) };
+            let eb = if hi_inc { Bound::Included(hi_key.clone()) } else { Bound::Excluded(hi_key.clone()) };
+            let got: Vec<Vec<u8>> = map
+                .range((sb.clone(), eb.clone()))
+                .map(|(k, _)| k.as_bytes().to_vec())
+                .collect();
+            let want: Vec<Vec<u8>> = oracle
+                .range((sb.clone(), eb.clone()))
+                .map(|(k, _)| k.as_bytes().to_vec())
+                .collect();
+            assert_eq!(got, want, "range {lo}..{hi} inc={lo_inc}/{hi_inc}");
+            // The chunk slices flatten to the same sequence, both directions.
+            let flat: Vec<Vec<u8>> = map
+                .range_slices((sb.clone(), eb.clone()))
+                .flat_map(|chunk| chunk.iter())
+                .map(|(k, _)| k.as_bytes().to_vec())
+                .collect();
+            assert_eq!(flat, want, "slices forward {lo}..{hi}");
+            let flat_rev: Vec<Vec<u8>> = map
+                .range_slices((sb.clone(), eb.clone()))
+                .rev()
+                .flat_map(|chunk| chunk.iter().rev())
+                .map(|(k, _)| k.as_bytes().to_vec())
+                .collect();
+            let want_rev: Vec<Vec<u8>> = want.iter().rev().cloned().collect();
+            assert_eq!(flat_rev, want_rev, "slices reverse {lo}..{hi}");
+        }
+        // Snapshot bytes: the same serialized map as before chunking, the
+        // same bytes on re-serialize, and the map survives a load.
+        let bytes = bincode::serialize(&map).expect("serialize");
+        let old_shape: BTreeMap<IndexKey, PostingList> = oracle
+            .iter()
+            .map(|(k, ids)| {
+                (
+                    k.clone(),
+                    {
+                        let mut list = PostingList::default();
+                        for id in ids {
+                            list.insert(id.clone());
+                        }
+                        list
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(
+            bytes,
+            bincode::serialize(&old_shape).expect("serialize old"),
+            "persisted bytes equal the BTreeMap shape"
+        );
+        let loaded: PostingMap = bincode::deserialize(&bytes).expect("deserialize");
+        assert_eq!(loaded.len(), map.len());
+        assert_eq!(bincode::serialize(&loaded).expect("re-serialize"), bytes);
+    }
+
+    /// #802: the deserializer also accepts an old raw-byte-ordered snapshot
+    /// (the BTreeMap load re-sorted by value order) and chunks it.
+    #[test]
+    fn posting_map_deserializes_old_ordered_snapshots() {
+        let mut old: BTreeMap<IndexKey, PostingList> = BTreeMap::new();
+        for (raw, id) in [
+            (vec![2u8, 0, 0, 0, 0, 0, 0, 0, 7], "positive"),
+            (vec![2u8, 255, 255, 255, 255, 255, 255, 255, 249], "negative"),
+            (vec![4u8, 0, 0, 0, 2, b'a', b'z'], "string"),
+        ] {
+            let mut list = PostingList::default();
+            list.insert(Arc::from(id));
+            old.insert(IndexKey::from_bytes(&raw), list);
+        }
+        let bytes = bincode::serialize(&old).expect("serialize");
+        let loaded: PostingMap = bincode::deserialize(&bytes).expect("deserialize");
+        let order: Vec<&[u8]> = loaded.keys().map(|k| k.as_bytes()).collect();
+        assert_eq!(order[0], &[2u8, 255, 255, 255, 255, 255, 255, 255, 249][..]);
+        assert_eq!(order[1], &[2u8, 0, 0, 0, 0, 0, 0, 0, 7][..]);
+        assert_eq!(order[2], &[4u8, 0, 0, 0, 2, b'a', b'z'][..]);
     }
 }
