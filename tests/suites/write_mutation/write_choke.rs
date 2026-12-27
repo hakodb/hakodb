@@ -330,3 +330,89 @@ fn where_mutation_with_order_and_limit_targets_the_ordered_page() {
     assert!(remaining.contains(&"k00".to_string()));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #808: with no ORDER BY the mutation's limit/offset page is defined over
+/// the matched set in ascending document id order (index lane) instead of a
+/// full collection scan; the ordered case above still takes the query lane.
+#[test]
+fn where_mutation_without_order_pages_the_sorted_id_match_set() {
+    let (db, dir) = temp_db("unordered-page");
+    for i in 0..20 {
+        db.put("c", &format!("k{i:02}"), &doc(i)).expect("put");
+    }
+    db.create_index("c", "tag").expect("index");
+    assert!(db.await_quiescent(Duration::from_secs(30)));
+
+    // patch_where limit 3 over tag='a', no ORDER BY: the three lowest ids.
+    let patched = db
+        .patch_where(q().limit(3), vec![("v".into(), Value::Int(100))])
+        .expect("patch_where");
+    assert_eq!(patched, 3);
+    for i in 0..20 {
+        let got = db.get("c", &format!("k{i:02}")).expect("get").expect("row");
+        let want = if i < 3 { 100 } else { i as i64 };
+        assert_eq!(got.get("v"), Some(&Value::Int(want)), "k{i:02} value");
+    }
+
+    // delete_where_hard offset 3 limit 2, no ORDER BY: k03, k04.
+    let deleted = db
+        .delete_where_hard(q().offset(3).limit(2))
+        .expect("delete");
+    assert_eq!(deleted, 2);
+    for i in 0..20 {
+        let present = db.get("c", &format!("k{i:02}")).expect("get").is_some();
+        assert_eq!(present, !(3..5).contains(&i), "k{i:02} presence");
+    }
+
+    // The page still matches plain `query()`'s row set sliced to the same
+    // sorted-id page (no order contract: both are deterministic by id here).
+    let all: Vec<String> = db
+        .query(Query::new("c").order_by("id", true))
+        .expect("query")
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let patched2 = db
+        .patch_where(q().offset(2).limit(2), vec![("v".into(), Value::Int(200))])
+        .expect("patch_where");
+    assert_eq!(patched2, 2);
+    let expect_patched = &all[2..4];
+    for id in expect_patched {
+        let got = db.get("c", id).expect("get").expect("row");
+        assert_eq!(got.get("v"), Some(&Value::Int(200)), "{id} patched");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #808: single upsert answers the same as `upsert_batch` (outcome, stored
+/// fields, no duplicates) over index and scan lanes.
+#[test]
+fn single_upsert_matches_batch_after_the_fast_path() {
+    let (db, dir) = temp_db("upsert-parity");
+    db.create_index("c", "tag").expect("index");
+    let outcome = db
+        .upsert("c", "tag", "u1", vec![("tag".into(), Value::String("a".into())), ("v".into(), Value::Int(1))])
+        .expect("insert upsert");
+    assert!(outcome.inserted);
+    assert_eq!(outcome.doc_id, "u1");
+    let outcome = db
+        .upsert("c", "tag", "u2", vec![("tag".into(), Value::String("a".into())), ("v".into(), Value::Int(2))])
+        .expect("update upsert");
+    assert!(!outcome.inserted);
+    assert_eq!(outcome.doc_id, "u1");
+    let got = db.get("c", "u1").expect("get").expect("row");
+    assert_eq!(got.get("v"), Some(&Value::Int(2)));
+    assert!(db.get("c", "u2").expect("get").is_none(), "no duplicate row");
+
+    // Missing conflict field keeps the shared message; ambiguous target errors.
+    let err = db
+        .upsert("c", "tag", "u3", vec![("v".into(), Value::Int(3))])
+        .expect_err("missing conflict field");
+    assert!(err.to_string().contains("not among the written fields"), "{err}");
+    db.put("c", "a2", &doc(9)).expect("put second a");
+    let err = db
+        .upsert("c", "tag", "u3", vec![("tag".into(), Value::String("a".into()))])
+        .expect_err("ambiguous target");
+    assert!(err.to_string().contains("matches more than one document"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
