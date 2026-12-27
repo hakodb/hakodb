@@ -109,9 +109,10 @@ impl BacklinkIndex {
         }
     }
 
-    /// Hook: drop edges touching a deleted doc — outbound (from its refs)
-    /// and inbound (others pointing at it).
-    pub fn remove_doc(&mut self, collection: &str, doc_id: &str, doc: &HakoDoc) {
+    /// Hook: drop only outbound edges from `collection`/`doc_id` that the
+    /// old doc carried. Used by deltas and unputs: a doc that still exists
+    /// keeps its inbound edges.
+    pub fn remove_outbound(&mut self, collection: &str, doc_id: &str, doc: &HakoDoc) {
         if self.edges.is_empty() {
             return;
         }
@@ -130,6 +131,13 @@ impl BacklinkIndex {
                 }
             }
         }
+    }
+
+    /// Hook: drop every inbound edge pointing at a deleted doc.
+    pub fn remove_inbound(&mut self, collection: &str, doc_id: &str) {
+        if self.edges.is_empty() {
+            return;
+        }
         if let Some(map) = self.edges.get_mut(collection) {
             map.remove(doc_id);
         }
@@ -140,6 +148,51 @@ impl BacklinkIndex {
         {
             self.edges.remove(collection);
         }
+    }
+
+    /// Hook: delta update of one live doc: drop old outbound edges whose
+    /// field no longer carries the same reference, then add the new ones.
+    /// Inbound edges into the doc stay (other docs still point at it).
+    pub fn update_doc(&mut self, collection: &str, doc_id: &str, old: &HakoDoc, new: &HakoDoc) {
+        if self.edges.is_empty() {
+            return;
+        }
+        for (field, value) in old.fields.iter() {
+            let Value::Reference { collection: tgt, doc_id: tid } = value else {
+                continue;
+            };
+            let unchanged = matches!(
+                new.get(field),
+                Some(Value::Reference { collection: nt, doc_id: nid })
+                    if nt == tgt && nid == tid
+            );
+            if unchanged {
+                continue;
+            }
+            if let Some(map) = self.edges.get_mut(tgt) {
+                if let Some(edges) = map.get_mut(tid) {
+                    edges.retain(|e| {
+                        !(e.src_col == collection
+                            && e.src_id == doc_id
+                            && e.field.as_str() == &**field)
+                    });
+                }
+                if map.get(tid).is_some_and(|e| e.is_empty()) {
+                    map.remove(tid);
+                }
+            }
+            if self.edges.get(tgt).is_some_and(|m| m.is_empty()) {
+                self.edges.remove(tgt);
+            }
+        }
+        self.index_doc(collection, doc_id, new);
+    }
+
+    /// Hook: drop edges touching a deleted doc — outbound (from its refs)
+    /// and inbound (others pointing at it).
+    pub fn remove_doc(&mut self, collection: &str, doc_id: &str, doc: &HakoDoc) {
+        self.remove_outbound(collection, doc_id, doc);
+        self.remove_inbound(collection, doc_id);
     }
 
     /// Inbound edges to one doc (caller verifies against storage —
@@ -155,10 +208,11 @@ impl BacklinkIndex {
         self.tracked.remove(collection)
     }
 
-    /// Drop derived state touching `collection` (registrations stay —
-    /// rescan refills, same rule as every other family).
-    pub fn clear_collection(&mut self, collection: &str) {
-        self.edges.remove(collection);
+    /// Drop only outbound edges sourced from `collection` (rescan refill:
+    /// inbound edges from other collections into `collection` stay, or a
+    /// rescan of the target collection would wipe refs a source rescanned
+    /// earlier just added).
+    pub fn clear_outbound(&mut self, collection: &str) {
         let mut empty_maps = Vec::new();
         for (tgt, map) in self.edges.iter_mut() {
             for edges in map.values_mut() {
@@ -172,6 +226,13 @@ impl BacklinkIndex {
         for tgt in empty_maps {
             self.edges.remove(&tgt);
         }
+    }
+
+    /// Drop derived state touching `collection` (registrations stay — rescan
+    /// refills, same rule as every other family).
+    pub fn clear_collection(&mut self, collection: &str) {
+        self.edges.remove(collection);
+        self.clear_outbound(collection);
     }
 
     #[cfg(test)]

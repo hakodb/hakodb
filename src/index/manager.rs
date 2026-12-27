@@ -225,109 +225,59 @@ impl IndexManager {
             .exact_match_doc_ids(collection, fields, values)
     }
 
-    pub fn index_document(&mut self, collection: &str, doc_id: &str, doc: &HakoDoc) {
-        // 1. Update Composite
-        self.composite.index_document(collection, doc_id, doc);
-
-        // 2. Update FTS
-        if let Some(fields) = self.fts.get_mut(collection) {
-            for (field_name, index) in fields.iter_mut() {
-                if let Some(Value::String(text)) = doc.get(field_name) {
-                    index.insert(text, doc_id.to_string());
-                }
-            }
-        }
-
-        // 3. ADD THIS: Update Secondary Indexes automatically
-        // ponytail: one shared id Arc across every field of this doc (was a
-        // String clone per field), keys encoded into a reused scratch buffer
-        // with zero-alloc hits for hot values via `insert_borrowed`, and no
-        // deep Value clone — `encode_scalar_into` borrows straight from the
-        // doc (the old code cloned every indexed String value per write).
-        if let Some(sec_map) = self.secondary.get_mut(collection) {
-            let id_shared: Arc<str> = Arc::from(doc_id);
-            crate::index::index_key::ENC_SCRATCH.with(|scratch| {
-                let mut enc = scratch.borrow_mut();
-                for (field_name, index) in sec_map.iter_mut() {
-                    enc.clear();
-                    if field_name.as_str() == "id" {
-                        crate::index::index_key::encode_str_scalar_into(doc_id, &mut enc);
-                    } else if field_name.as_str() == "_time" {
-                        crate::index::index_key::encode_scalar_into(&Value::Int(doc._time), &mut enc);
-                    } else if let Some(val) = doc.get(field_name) {
-                        crate::index::index_key::encode_scalar_into(val, &mut enc);
-                    } else {
-                        continue;
-                    }
-                    index.insert_borrowed(&enc, id_shared.clone());
-                }
-            });
-        }
-
-        // 4. Vector HNSW (P1): upsert the embedding when the doc carries
-        // an indexed binary field. Deletes intentionally need no hook
-        // (liveness is external — see HnswIndex docs).
-        self.index_vector(collection, doc_id, doc);
-
-        // 5. Graph backlinks (issue #53): index outbound refs into
-        // tracked targets. Self-gated (no-op when nothing tracked).
-        self.traverse.index_doc(collection, doc_id, doc);
-    }
-
-    pub fn index_batch<'a, I>(&mut self, collection: &str, docs: I)
-    where
-        I: IntoIterator<Item = (&'a str, &'a HakoDoc)> + Clone,
-    {
-        for (doc_id, doc) in docs {
-            self.index_document(collection, doc_id, doc);
-        }
-    }
-
-    /// True when the collection carries an index family whose postings a
-    /// write can stale (the secondary, composite and FTS families). The
-    /// index worker asks this while it holds the lock; the write path
-    /// must not (that would couple every write to the worker) (#438).
-    pub fn has_posting_indexes(&self, collection: &str) -> bool {
-        self.secondary.get(collection).is_some_and(|m| !m.is_empty())
-            || self.fts.get(collection).is_some_and(|m| !m.is_empty())
-            || self.composite.indexes_for_collection(collection).next().is_some()
-    }
-
-    /// Drop the postings of the doc's PREVIOUS state (the secondary,
-    /// composite and FTS families). An update must not leave the old
-    /// posting behind (#438): the index-only paths (the count, the sum)
-    /// trust the posting list, so a stale entry is a wrong answer, not
-    /// only wasted work.
+    /// One per-document update across the five index families (#798).
+    /// `old = None` is an insert, `new = None` a removal, both present a
+    /// delta. Family coverage:
     ///
-    /// The removal mirrors the insertion, virtual fields included ("id"
-    /// resolves from the key, "_time" from the metadata). The graph
-    /// traverse edges stay: they are not postings (the traverse index
-    /// has its own lifecycle).
-    /// Update one document's postings from `old` to `new`: a field/family
-    /// whose value (or encoded key) is unchanged is left alone, instead of
-    /// removing and re-inserting every posting of the document. Returns the
-    /// composite log ops `(index_id, key_bytes, is_insert)` for the entries
-    /// that actually changed.
-    pub fn update_document(
+    /// | family | insert | remove | delta |
+    /// |---|---|---|---|
+    /// | secondary | encoded field insert | encoded field remove | skip equal encoded key (#761) |
+    /// | composite | tree insert | tree remove | `update_document` (equal key skip, log ops) |
+    /// | FTS | text insert | text remove | skip equal text (#442) |
+    /// | vector HNSW | upsert binary | no-op (query liveness filters) | upsert changed, decodable binary |
+    /// | traverse | outbound add | outbound remove | remove changed old outbound, add new (inbound kept) |
+    ///
+    /// Virtual fields resolve from `doc_id`/`doc._time` only in the shared
+    /// `encode_index_field`. `remove_document` additionally drops inbound
+    /// traverse edges. Callers fail closed to the full unindex + index path
+    /// when the old state is unreadable; this helper never guesses a delta.
+    pub fn apply_doc_delta(
         &mut self,
         collection: &str,
         doc_id: &str,
-        old: &HakoDoc,
-        new: &HakoDoc,
+        old: Option<&HakoDoc>,
+        new: Option<&HakoDoc>,
     ) -> Vec<(u32, crate::index::composite::composite_index::KeyBytes, bool)> {
-        let log = self.composite.update_document(collection, doc_id, old, new);
+        if old.is_none() && new.is_none() {
+            return Vec::new();
+        }
 
+        // 1. Composite (+ its change log for an update).
+        let log = match (old, new) {
+            (Some(old), Some(new)) => self.composite.update_document(collection, doc_id, old, new),
+            (None, Some(new)) => {
+                self.composite.index_document(collection, doc_id, new);
+                Vec::new()
+            }
+            (Some(old), None) => {
+                self.composite.remove_document(collection, doc_id, old);
+                Vec::new()
+            }
+            (None, None) => unreachable!(),
+        };
+
+        // 2. FTS: an unchanged field value is left alone (#442).
         if let Some(fields) = self.fts.get_mut(collection) {
             for (field_name, index) in fields.iter_mut() {
-                let old_text = match old.get(field_name) {
+                let old_text = old.and_then(|d| match d.get(field_name) {
                     Some(Value::String(text)) => Some(text.as_str()),
                     _ => None,
-                };
-                let new_text = match new.get(field_name) {
+                });
+                let new_text = new.and_then(|d| match d.get(field_name) {
                     Some(Value::String(text)) => Some(text.as_str()),
                     _ => None,
-                };
-                if old_text == new_text {
+                });
+                if old.is_some() && new.is_some() && old_text == new_text {
                     continue;
                 }
                 if let Some(text) = old_text {
@@ -339,54 +289,148 @@ impl IndexManager {
             }
         }
 
+        // 3. Secondary: encoded-key comparison skips unchanged keys (#761).
+        // ponytail: one shared id Arc across every field of this doc, keys
+        // encoded into a reused scratch buffer with zero-alloc hits for hot
+        // values via `insert_borrowed`, and no deep Value clone -
+        // `encode_index_field` borrows straight from the doc.
         if let Some(sec_map) = self.secondary.get_mut(collection) {
             let id_shared: Arc<str> = Arc::from(doc_id);
-            let mut old_enc = Vec::new();
-            let mut new_enc = Vec::new();
-            for (field_name, index) in sec_map.iter_mut() {
-                old_enc.clear();
-                new_enc.clear();
-                let field = field_name.as_str();
-                let old_has = Self::encode_index_field(old, doc_id, field, &mut old_enc);
-                let new_has = Self::encode_index_field(new, doc_id, field, &mut new_enc);
-                if old_has == new_has && (!old_has || old_enc == new_enc) {
-                    continue;
+            crate::index::index_key::ENC_SCRATCH.with(|scratch| {
+                let mut old_enc = scratch.borrow_mut();
+                let mut new_enc = Vec::new();
+                let delta = old.is_some() && new.is_some();
+                for (field_name, index) in sec_map.iter_mut() {
+                    let field = field_name.as_str();
+                    if delta {
+                        old_enc.clear();
+                        new_enc.clear();
+                        let old_has = old
+                            .is_some_and(|d| Self::encode_index_field(d, doc_id, field, &mut old_enc));
+                        let new_has = new
+                            .is_some_and(|d| Self::encode_index_field(d, doc_id, field, &mut new_enc));
+                        if old_has == new_has && (!old_has || old_enc[..] == new_enc[..]) {
+                            continue;
+                        }
+                        if old_has {
+                            index.remove(&old_enc, doc_id);
+                        }
+                        if new_has {
+                            index.insert_borrowed(&new_enc, id_shared.clone());
+                        }
+                        continue;
+                    }
+                    old_enc.clear();
+                    if old.is_some_and(|d| Self::encode_index_field(d, doc_id, field, &mut old_enc)) {
+                        index.remove(&old_enc, doc_id);
+                    }
+                    if new.is_some_and(|d| Self::encode_index_field(d, doc_id, field, &mut old_enc)) {
+                        index.insert_borrowed(&old_enc, id_shared.clone());
+                    }
                 }
-                if old_has {
-                    index.remove(&old_enc, doc_id);
-                }
-                if new_has {
-                    index.insert_borrowed(&new_enc, id_shared.clone());
-                }
-            }
+            });
         }
 
+        // 4. Vector HNSW (P1): upsert changed embeddings only when the doc
+        // carries a decodable binary field. Removal needs no hook (query
+        // liveness filters graph candidates outside the graph).
         if let Some(graphs) = self.hnsw.get_mut(collection) {
-            for (field_name, graph) in graphs.iter_mut() {
-                if old.get(field_name) == new.get(field_name) {
-                    continue;
-                }
-                if let Some(Value::Binary(b)) = new.get(field_name) {
-                    if let Ok(v) = decode_f32s(b) {
-                        graph.upsert(doc_id, v);
+            let update = old.is_some() && new.is_some();
+            if let Some(new_doc) = new {
+                for (field_name, graph) in graphs.iter_mut() {
+                    if update && old.and_then(|d| d.get(field_name)) == new_doc.get(field_name) {
+                        continue;
+                    }
+                    if let Some(Value::Binary(b)) = new_doc.get(field_name) {
+                        if let Ok(v) = decode_f32s(b) {
+                            graph.upsert(doc_id, v);
+                        }
                     }
                 }
             }
         }
-        self.traverse.index_doc(collection, doc_id, new);
+
+        // 5. Graph backlinks (issue #53): self-gated (no-op when nothing
+        // tracked). Delta preserves inbound edges into the still-live doc.
+        match (old, new) {
+            (Some(old), Some(new)) => self.traverse.update_doc(collection, doc_id, old, new),
+            (Some(old), None) => self.traverse.remove_outbound(collection, doc_id, old),
+            (None, Some(new)) => self.traverse.index_doc(collection, doc_id, new),
+            (None, None) => {}
+        }
         log
     }
 
-    /// Encode one indexed field value the way `index_document` does.
-    /// Returns false when the doc does not carry the field.
-    fn encode_index_field(doc: &HakoDoc, doc_id: &str, field: &str, out: &mut Vec<u8>) -> bool {
+    pub fn index_document(&mut self, collection: &str, doc_id: &str, doc: &HakoDoc) {
+        let _ = self.apply_doc_delta(collection, doc_id, None, Some(doc));
+    }
+
+    pub fn index_batch<'a, I>(&mut self, collection: &str, docs: I)
+    where
+        I: IntoIterator<Item = (&'a str, &'a HakoDoc)> + Clone,
+    {
+        for (doc_id, doc) in docs {
+            self.index_document(collection, doc_id, doc);
+        }
+    }
+
+    /// True when the collection carries an index family whose state depends
+    /// on the document's previous version (secondary, composite, FTS, vector
+    /// or tracked traverse targets). The index worker asks this while it
+    /// holds the lock; the write path must not (that would couple every
+    /// write to the worker) (#438).
+    pub fn has_posting_indexes(&self, collection: &str) -> bool {
+        self.secondary.get(collection).is_some_and(|m| !m.is_empty())
+            || self.fts.get(collection).is_some_and(|m| !m.is_empty())
+            || self.composite.indexes_for_collection(collection).next().is_some()
+            || self.hnsw.get(collection).is_some_and(|m| !m.is_empty())
+            || !self.traverse.is_empty()
+    }
+
+    /// Update one document's index state from `old` to `new`, skipping
+    /// unchanged keys (#761). Returns the composite log ops
+    /// `(index_id, key_bytes, is_insert)` for the entries that changed.
+    pub fn update_document(
+        &mut self,
+        collection: &str,
+        doc_id: &str,
+        old: &HakoDoc,
+        new: &HakoDoc,
+    ) -> Vec<(u32, crate::index::composite::composite_index::KeyBytes, bool)> {
+        self.apply_doc_delta(collection, doc_id, Some(old), Some(new))
+    }
+
+    /// Encode a virtual secondary-index field ("id" from the key, "_time"
+    /// from the doc metadata). Returns false for a normal field.
+    pub(crate) fn encode_virtual_field(
+        doc_id: &str,
+        time: i64,
+        field: &str,
+        out: &mut Vec<u8>,
+    ) -> bool {
         if field == "id" {
             crate::index::index_key::encode_str_scalar_into(doc_id, out);
             true
         } else if field == "_time" {
-            crate::index::index_key::encode_scalar_into(&Value::Int(doc._time), out);
+            crate::index::index_key::encode_scalar_into(&Value::Int(time), out);
             true
-        } else if let Some(val) = doc.get(field) {
+        } else {
+            false
+        }
+    }
+
+    /// Encode one indexed field value for every secondary path (insert,
+    /// remove and delta). Returns false when the doc does not carry it.
+    pub(crate) fn encode_index_field(
+        doc: &HakoDoc,
+        doc_id: &str,
+        field: &str,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        if Self::encode_virtual_field(doc_id, doc._time, field, out) {
+            return true;
+        }
+        if let Some(val) = doc.get(field) {
             crate::index::index_key::encode_scalar_into(val, out);
             true
         } else {
@@ -394,48 +438,18 @@ impl IndexManager {
         }
     }
 
+    /// Drop every non-inbound index state of the doc's PREVIOUS version.
+    /// Used by the full fallback path (unput then put) and by delete.
     pub fn unindex_document(&mut self, collection: &str, doc_id: &str, old: &HakoDoc) {
-        self.composite.remove_document(collection, doc_id, old);
-
-        if let Some(fields) = self.fts.get_mut(collection) {
-            for (field_name, index) in fields.iter_mut() {
-                if let Some(Value::String(text)) = old.get(field_name) {
-                    index.remove(text, doc_id);
-                }
-            }
-        }
-
-        if let Some(sec_map) = self.secondary.get_mut(collection) {
-            crate::index::index_key::ENC_SCRATCH.with(|scratch| {
-                let mut enc = scratch.borrow_mut();
-                for (field_name, index) in sec_map.iter_mut() {
-                    enc.clear();
-                    if field_name.as_str() == "id" {
-                        crate::index::index_key::encode_str_scalar_into(doc_id, &mut enc);
-                    } else if field_name.as_str() == "_time" {
-                        crate::index::index_key::encode_scalar_into(&Value::Int(old._time), &mut enc);
-                    } else if let Some(val) = old.get(field_name) {
-                        crate::index::index_key::encode_scalar_into(val, &mut enc);
-                    } else {
-                        continue;
-                    }
-                    index.remove(&enc, doc_id);
-                }
-            });
-        }
+        let _ = self.apply_doc_delta(collection, doc_id, Some(old), None);
     }
 
     pub fn remove_document(&mut self, collection: &str, doc_id: &str, doc: &HakoDoc) {
-        // ponytail (#441): the removal must mirror the insertion - the
-        // virtual fields ("id"/"_time") resolve from the key and the
-        // metadata on BOTH sides. The shared helper does it; the delete
-        // path used to look them up as doc fields and left their posting
-        // behind (the index-only count then counted a deleted doc).
-        self.unindex_document(collection, doc_id, doc);
-
+        let _ = self.apply_doc_delta(collection, doc_id, Some(doc), None);
         // Graph backlinks: drop edges touching the deleted doc (both
-        // directions; the old doc rides along on this path).
-        self.traverse.remove_doc(collection, doc_id, doc);
+        // directions; inbound edges survive unindex_document because the
+        // doc may still exist after an unput).
+        self.traverse.remove_inbound(collection, doc_id);
     }
 
     pub fn remove_batch<'a, I>(&mut self, collection: &str, docs: I)
@@ -734,8 +748,10 @@ impl IndexManager {
             }
         }
         // Traverse defs stay registered; backlinks reset (rescan refills
-        // via the hook — same order).
-        self.traverse.clear_collection(collection);
+        // via the hook - same order). Only this collection's outbound
+        // edges drop: other collections' inbound refs into it survive
+        // until their own clear/rescan or hook.
+        self.traverse.clear_outbound(collection);
         self.composite.clear_collection(collection);
     }
 
@@ -934,6 +950,76 @@ mod tests {
     /// #189: a snapshot-carried graph restores node-for-node, gates ANN
     /// off (complete=false) until the repair pass ran, and a def mismatch
     /// (different metric) drops the graph to the rebuild path.
+    #[test]
+    fn fallback_unindex_plus_index_matches_delta_and_unchanged_rewrite_skips() {
+        let setup = || {
+            let mut m = IndexManager::default();
+            m.create_secondary_index("records", "tenant");
+            m.create_secondary_index("records", "id");
+            m.create_index(CompositeIndexDefinition::new("records").with_fields(vec![
+                ("tenant".to_string(), SortDirection::Asc),
+                ("score".to_string(), SortDirection::Asc),
+            ]));
+            m.create_fts_index("records", "text");
+            let mut old = HakoDoc::default();
+            old.insert("score", Value::Int(1));
+            old.insert("tenant", Value::String("t1".into()));
+            old.insert("text", Value::String("alpha beta".into()));
+            let mut new = old.clone();
+            new.insert("tenant", Value::String("t2".into()));
+            new.insert("score", Value::Int(2));
+            new.insert("text", Value::String("gamma".into()));
+            m.index_document("records", "r1", &old);
+            (m, old, new)
+        };
+        let (mut delta, old, new) = setup();
+        let (mut fallback, _, _) = setup();
+        let log = delta.update_document("records", "r1", &old, &new);
+        assert_eq!(log.len(), 2, "changed composite key logs delete+insert");
+        fallback.unindex_document("records", "r1", &old);
+        fallback.index_document("records", "r1", &new);
+        assert_eq!(
+            delta.export_state().unwrap(),
+            fallback.export_state().unwrap(),
+            "full fallback path must equal the delta path"
+        );
+        // #761: an unchanged rewrite must not rewrite or log the key.
+        let log = delta.update_document("records", "r1", &new, &new);
+        assert!(log.is_empty(), "unchanged composite key must not be logged");
+        // Delta on the same doc leaves postings in place.
+        let log = delta.update_document("records", "r1", &old, &old);
+        assert!(log.is_empty());
+    }
+
+    #[test]
+    fn doc_delta_update_removes_stale_traverse_outbound_and_keeps_inbound() {
+        let mut m = IndexManager::default();
+        m.traverse.track("target");
+        let mut target = HakoDoc::default();
+        target.insert("link", Value::Reference { collection: "target".into(), doc_id: "t".into() });
+        let mut src_old = HakoDoc::default();
+        src_old.insert("link", Value::Reference { collection: "target".into(), doc_id: "old".into() });
+        let mut src_new = HakoDoc::default();
+        src_new.insert("link", Value::Reference { collection: "target".into(), doc_id: "new".into() });
+        m.index_document("src", "target", &target);
+        m.index_document("src", "s", &src_old);
+        m.index_document("target", "t", &HakoDoc::default());
+        assert!(m.traverse.inbound("target", "old").is_some());
+        // Delta: old outbound goes, new outbound lands, inbound into `t` stays.
+        let log = m.update_document("src", "s", &src_old, &src_new);
+        assert!(log.is_empty());
+        assert!(m.traverse.inbound("target", "old").is_none(), "old outbound edge must go");
+        assert!(m.traverse.inbound("target", "new").is_some(), "new outbound edge must land");
+        assert!(m.traverse.inbound("target", "t").is_some(), "inbound into live doc must stay");
+        // Delete: both directions go.
+        m.remove_document("src", "s", &src_new);
+        assert!(m.traverse.inbound("target", "new").is_none());
+        m.remove_document("target", "t", &HakoDoc::default());
+        assert!(m.traverse.inbound("target", "t").is_none());
+        m.remove_document("src", "target", &target);
+        assert!(m.traverse.inbound("target", "t").is_none());
+    }
+
     #[test]
     fn hnsw_graph_roundtrips_through_snapshot() {
         let mut m = IndexManager::default();
