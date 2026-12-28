@@ -2,6 +2,20 @@
 
 Full per-release history for HakoDB. The README keeps only the latest three.
 
+### v0.26.15 - mutation-resolution round: unordered limit/offset index pages, single-upsert fast path, chunked postings, stream hot-path
+
+The **patch** release that carries the rounds merged since v0.26.14 (no API break, no behaviour change beyond the faster paths; `hakodb.h` unchanged, `90BABF79...4A61D21`):
+
+**Query and index performance**
+
+* **#803** (PR #806) - stream hot-path cleanup (caller-owned `BlobCtx`, borrowed candidate bytes, posting-bucket offset skip in the index ranges); cold `offset` 0.98x (was 1.04-1.08x), no warm regression.
+* **#802** (PR #807) - `PostingMap` chunked secondary-index posting map (64 keys per chunk, split at chunk boundaries, DoubleEnded ranges, byte-identical snapshot layout); warm range/cursor/offset ~3-5% faster, writes flat.
+* **#808** (PR #809) - `patch_where` / `delete_where` / HQL BATCH keep the index lane for `limit`/`offset` without `ORDER BY` (defined unordered page = ascending doc id; `ORDER BY`/cursor bounds still fail closed to the query lane), and single `upsert` gets a direct one-conflict-probe fast path with the same rules/messages/outcomes as `upsert_batch`: `patch` warm 6.295 -> 1.137 ms (0.18x), cold 7.800 -> 2.053 ms (0.26x); `upsert` warm 0.80x / cold 0.89x.
+* **#808 follow-up** (PR #810) - lazy audit entry construction (`record_audit` builds the entry only when enabled), per-call admission for internal single-collection/single-op producers (`write_batch_admitted`; public `write_batch` and `write_admission_gate` backstop unchanged), borrowed sorted posting probes with sorted union/dedup/linear intersection/page; vs v0.26.13 `patch` 0.68x warm / 0.84x cold (target <=1.02x), `upsert` 0.96x/0.95x, `full_scan` 0.90x/0.90x; all 19-lane checksums identical.
+
+No API break; no FFI change (`hakodb.h` unchanged since v0.26.10,
+`90BABF79...4A61D21`).
+
 ### v0.26.14 - refactor round: one scan candidate stream, one index-family delta, one pre-write admission stage
 
 The **patch** release that carries the three consolidation refactors merged since v0.26.13 (no API break, no behaviour change; `hakodb.h` unchanged, `90BABF79...4A61D21`):
